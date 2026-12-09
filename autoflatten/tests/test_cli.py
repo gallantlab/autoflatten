@@ -256,8 +256,8 @@ class TestCheckFreesurferEnvironment:
             assert success is False
             assert env_vars["SUBJECTS_DIR"] is None
 
-    def test_missing_mri_label2label(self, mock_freesurfer_env):
-        """Should return False when mri_label2label is not in PATH."""
+    def test_missing_mris_flatten(self, mock_freesurfer_env):
+        """Should return False when mris_flatten is not in PATH."""
         with patch.object(shutil, "which", return_value=None):
             success, env_vars = check_freesurfer_environment()
 
@@ -267,8 +267,8 @@ class TestCheckFreesurferEnvironment:
         """Should return False when mri_info is not in PATH."""
 
         def mock_which(cmd):
-            if cmd == "mri_label2label":
-                return "/opt/freesurfer/bin/mri_label2label"
+            if cmd == "mris_flatten":
+                return "/opt/freesurfer/bin/mris_flatten"
             return None
 
         with patch.object(shutil, "which", side_effect=mock_which):
@@ -387,17 +387,38 @@ class TestMainFunction:
                 main()
             assert exc_info.value.code == 2
 
-    def test_path_without_subcommand_inserts_run(self):
-        """A path as first argument should trigger implicit 'run' subcommand."""
-        # Mock check_freesurfer_environment to return False (avoid running pipeline)
-        with patch.object(sys, "argv", ["autoflatten", "/path/to/subject"]):
+    def test_path_without_subcommand_inserts_run_no_freesurfer_check(self):
+        """A path as first arg runs default pyflatten without requiring FreeSurfer."""
+        with patch.object(sys, "argv", ["autoflatten", "/nonexistent/subject"]):
+            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
+                result = main()
+
+        mock_fs_check.assert_not_called()
+        assert result == 1
+
+    def test_run_freesurfer_backend_checks_freesurfer_environment(self):
+        """--backend freesurfer still gates on check_freesurfer_environment()."""
+        with patch.object(
+            sys, "argv", ["autoflatten", "/path/to/subject", "--backend", "freesurfer"]
+        ):
             with patch(
                 "autoflatten.cli.check_freesurfer_environment",
                 return_value=(False, {}),
-            ):
+            ) as mock_fs_check:
                 result = main()
 
-        # Should fail because FreeSurfer check fails, not because of parsing
+        mock_fs_check.assert_called_once()
+        assert result == 1
+
+    def test_project_subcommand_does_not_check_freesurfer_environment(self):
+        """autoflatten project does not require FreeSurfer environment."""
+        with patch.object(
+            sys, "argv", ["autoflatten", "project", "/nonexistent/subject"]
+        ):
+            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
+                result = main()
+
+        mock_fs_check.assert_not_called()
         assert result == 1
 
     def test_flatten_subcommand_parsing(self, tmp_path):

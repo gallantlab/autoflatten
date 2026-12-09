@@ -53,7 +53,8 @@ def load_surface(subject, type, hemi, subjects_dir=None):
     faces : ndarray
         Array of face indices with shape (n_faces, 3)
     """
-    subjects_dir = os.environ.get("SUBJECTS_DIR", subjects_dir)
+    if subjects_dir is None:
+        subjects_dir = os.environ.get("SUBJECTS_DIR")
     if subjects_dir is None:
         raise ValueError("SUBJECTS_DIR environment variable not set")
     subject_surf_dir = os.path.join(subjects_dir, subject, "surf")
@@ -515,7 +516,8 @@ def _resolve_subject_dir(subject, subjects_dir=None):
     FileNotFoundError
         If the subject's surf directory does not exist.
     """
-    subjects_dir = os.environ.get("SUBJECTS_DIR", subjects_dir)
+    if subjects_dir is None:
+        subjects_dir = os.environ.get("SUBJECTS_DIR")
     if not subjects_dir:
         raise ValueError("SUBJECTS_DIR environment variable not set")
     surf_dir = os.path.join(subjects_dir, subject, "surf")

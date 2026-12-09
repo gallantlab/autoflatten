@@ -112,7 +112,7 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
 
 def check_freesurfer_environment():
     """
-    Check if FreeSurfer environment is properly set up.
+    Check if FreeSurfer environment is properly set up (needed for ``--backend freesurfer``).
 
     Returns
     -------
@@ -135,9 +135,9 @@ def check_freesurfer_environment():
         print("Error: SUBJECTS_DIR environment variable is not set.")
         return False, env_vars
 
-    # Check if mri_label2label is available (needed for projection)
-    if shutil.which("mri_label2label") is None:
-        print("Error: mri_label2label not found in PATH.")
+    # Check if mris_flatten is available (needed for freesurfer backend)
+    if shutil.which("mris_flatten") is None:
+        print("Error: mris_flatten not found in PATH.")
         return False, env_vars
 
     # Try to get FreeSurfer version to verify installation
@@ -217,6 +217,7 @@ def run_projection(
         Path to the created patch file
     """
     subject = Path(subject_dir).name
+    subjects_dir = str(Path(os.path.abspath(subject_dir)).parent)
     patch_file = os.path.join(output_dir, f"{hemi}.autoflatten.patch.3d")
     log_base = os.path.join(output_dir, f"{hemi}.autoflatten.projection")
 
@@ -260,10 +261,12 @@ def run_projection(
                 print(f"  {new_key}: {len(value)} vertices")
 
         # Map cuts to target subject
-        print("\nCut Mapping (mri_label2label)")
-        print("-" * 29)
+        print("\nCut Mapping (sphere.reg KDTree)")
+        print("-" * 28)
         step_start = time.time()
-        vertex_dict_mapped = map_cuts_to_subject(vertex_dict, subject, hemi)
+        vertex_dict_mapped = map_cuts_to_subject(
+            vertex_dict, subject, hemi, subjects_dir=subjects_dir
+        )
         step_elapsed = time.time() - step_start
         print(f"Mapping completed in {step_elapsed:.2f}s")
         for key, vertices in vertex_dict_mapped.items():
@@ -276,7 +279,7 @@ def run_projection(
         print("-" * 17)
         step_start = time.time()
         vertex_dict_fixed = ensure_continuous_cuts(
-            vertex_dict_mapped.copy(), subject, hemi
+            vertex_dict_mapped.copy(), subject, hemi, subjects_dir=subjects_dir
         )
         step_elapsed = time.time() - step_start
         print(f"Continuity fixing completed in {step_elapsed:.2f}s")
@@ -301,6 +304,7 @@ def run_projection(
                 subject,
                 hemi,
                 medial_wall_vertices=vertex_dict_fixed.get("mwall"),
+                subjects_dir=subjects_dir,
             )
             step_elapsed = time.time() - step_start
             print(f"Geodesic refinement completed in {step_elapsed:.2f}s")
@@ -322,7 +326,7 @@ def run_projection(
         # Get subject surface data
         print("\nPatch Creation")
         print("-" * 14)
-        pts, polys = load_surface(subject, "inflated", hemi)
+        pts, polys = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
         print(f"Surface loaded: {len(pts)} vertices, {len(polys)} faces")
 
         # Fill holes in patch (detect and exclude hole boundary vertices)
@@ -608,11 +612,12 @@ def cmd_run_full_pipeline(args):
     """Run the full pipeline: projection + flattening."""
     print("Starting Autoflatten Pipeline...")
 
-    # Check FreeSurfer environment (needed for projection)
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
+    # Check FreeSurfer environment (needed only for --backend freesurfer)
+    if args.backend == "freesurfer":
+        fs_check, env_vars = check_freesurfer_environment()
+        if not fs_check:
+            print("FreeSurfer environment is not properly set up. Exiting.")
+            return 1
 
     # Resolve subject directory
     subject_dir = os.path.abspath(args.subject_dir)
@@ -733,12 +738,6 @@ def cmd_run_full_pipeline(args):
 def cmd_project(args):
     """Run projection only (create patch file)."""
     print("Starting Autoflatten Projection...")
-
-    # Check FreeSurfer environment
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
 
     subject_dir = os.path.abspath(args.subject_dir)
     if not os.path.isdir(subject_dir):
