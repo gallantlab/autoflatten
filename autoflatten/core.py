@@ -103,9 +103,18 @@ def _build_surface_graph(pts, polys):
 def _build_surface_csr(pts, polys):
     """Build a deduplicated symmetric weighted CSR adjacency matrix from faces."""
     n_verts = len(pts)
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
     polys = np.asarray(polys)
     if len(polys) == 0:
         return sparse.csr_matrix((n_verts, n_verts), dtype=np.float64)
+    if np.any(polys < 0) or np.any(polys >= n_verts):
+        raise IndexError(
+            f"Face vertex index out of range [0, {n_verts}): "
+            f"min={int(polys.min())}, max={int(polys.max())}"
+        )
 
     e0 = polys[:, [0, 1, 2]].ravel()
     e1 = polys[:, [1, 2, 0]].ravel()
@@ -190,8 +199,8 @@ def _dijkstra_csr_nb(indptr, indices, data, src, dst, n_verts):
                     cap *= 2
                     new_d = np.empty(cap, dtype=np.float64)
                     new_v = np.empty(cap, dtype=np.int64)
-                    new_d[:h_size] = heap_d
-                    new_v[:h_size] = heap_v
+                    new_d[:h_size] = heap_d[:h_size]
+                    new_v[:h_size] = heap_v[:h_size]
                     heap_d = new_d
                     heap_v = new_v
                 cur = h_size
@@ -227,12 +236,37 @@ def _dijkstra_csr_nb(indptr, indices, data, src, dst, n_verts):
 
 def _shortest_path_csr(csr, src, dst):
     """Return shortest vertex path between ``src`` and ``dst`` on ``csr``, or None."""
+    n_verts = csr.shape[0]
     src_i = int(src)
     dst_i = int(dst)
+    if not (0 <= src_i < n_verts and 0 <= dst_i < n_verts):
+        raise IndexError(
+            f"Vertex index out of range [0, {n_verts}): src={src_i}, dst={dst_i}"
+        )
     if src_i == dst_i:
         return [src_i]
+
+    # When NUMBA_DISABLE_JIT=1 (e.g. coverage CI), @njit executes in pure Python;
+    # dispatch to SciPy's C csgraph.dijkstra instead to avoid pure-Python loop cost.
+    if not hasattr(_dijkstra_csr_nb, "signatures"):
+        dist, pred = csgraph.dijkstra(
+            csr, directed=False, indices=src_i, return_predecessors=True
+        )
+        if not np.isfinite(dist[dst_i]):
+            return None
+        path = []
+        cur = dst_i
+        while cur != src_i and cur >= 0:
+            path.append(cur)
+            cur = int(pred[cur])
+        if cur != src_i:
+            return None
+        path.append(src_i)
+        path.reverse()
+        return path
+
     path = _dijkstra_csr_nb(
-        csr.indptr, csr.indices, csr.data, src_i, dst_i, csr.shape[0]
+        csr.indptr, csr.indices, csr.data, src_i, dst_i, n_verts
     )
     if path.size == 0:
         return None
@@ -321,9 +355,13 @@ def ensure_continuous_cuts(
     # Get INFLATED surface geometry instead of fiducial
     if pts_inflated is None or polys is None:
         print("Loading inflated surface...")
-        pts_inflated, polys = load_surface(
+        loaded_pts, loaded_polys = load_surface(
             subject, "inflated", hemi, subjects_dir=subjects_dir
         )
+        if pts_inflated is None:
+            pts_inflated = loaded_pts
+        if polys is None:
+            polys = loaded_polys
 
     # Also get fiducial for accurate path finding
     if pts_fiducial is None:
@@ -363,6 +401,11 @@ def ensure_continuous_cuts(
 
         print(f"Processing {cut_key}...")
         cut_arr = np.unique(np.asarray(list(vertex_dict[cut_key]), dtype=np.int64))
+        if (cut_arr < 0).any() or (cut_arr >= len(pts_fiducial)).any():
+            raise IndexError(
+                f"Cut {cut_key!r} contains out-of-range vertex index for "
+                f"mesh with {len(pts_fiducial)} vertices"
+            )
 
         # Step 1: Find connected components on induced cut subgraph
         sub_csr = csr[cut_arr][:, cut_arr]
@@ -442,9 +485,10 @@ def ensure_continuous_cuts(
         # Initialize with original vertices
         final_vertices = set(cut_arr.tolist())
 
-        # Track connected and remaining components
+        # Track connected, remaining, and unreachable components
         connected = {start_comp}
         remaining = set(range(n_comp)) - connected
+        unreachable = set()
 
         # If start and end are in same component, no need to connect
         if start_comp == end_comp:
@@ -464,6 +508,8 @@ def ensure_continuous_cuts(
                 conn_coords = pts_inflated[conn_verts]
 
                 for remain_idx in remaining:
+                    if remain_idx in unreachable:
+                        continue
                     remain_verts = component_list[remain_idx]
                     remain_coords = pts_inflated[remain_verts]
 
@@ -492,7 +538,10 @@ def ensure_continuous_cuts(
                     print(
                         f"Warning: No path between closest vertices ({closest_v1}, {closest_v2})"
                     )
-                    break
+                    if best_remain == end_comp:
+                        break
+                    unreachable.add(best_remain)
+                    remaining.remove(best_remain)
             else:
                 print("Warning: Could not connect all components")
                 break
@@ -517,7 +566,7 @@ def ensure_continuous_cuts(
                 print("Warning: Could not connect global endpoints")
 
         # Update the vertex dictionary
-        vertex_dict[cut_key] = np.array(sorted(final_vertices))
+        vertex_dict[cut_key] = np.array(sorted(final_vertices), dtype=np.int64)
         print(
             f"Final continuous cut has {len(final_vertices)} vertices "
             f"(originally {len(cut_arr)})"
@@ -607,12 +656,18 @@ def fill_holes_in_patch(faces, excluded_vertices):
     hole_vertices : set
         Additional vertices to exclude to fill holes. Empty set if no holes.
     """
-    # Handle empty faces array
+    # Convert first so Python lists are supported before checking .size
+    faces = np.asarray(faces, dtype=np.int64)
     if faces.size == 0:
         return set()
+    if np.any(faces < 0):
+        raise ValueError(f"Face indices must be non-negative (min={int(faces.min())})")
 
-    faces = np.asarray(faces, dtype=np.int64)
     n_verts = int(faces.max()) + 1
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
 
     in_patch = np.ones(n_verts, dtype=bool)
     for v in excluded_vertices:
@@ -705,7 +760,14 @@ def fill_holes_in_patch(faces, excluded_vertices):
 
 
 def refine_cuts_with_geodesic(
-    vertex_dict, subject, hemi, medial_wall_vertices=None, subjects_dir=None
+    vertex_dict,
+    subject,
+    hemi,
+    medial_wall_vertices=None,
+    subjects_dir=None,
+    pts_inflated=None,
+    polys=None,
+    pts_fiducial=None,
 ):
     """
     Refine cuts by replacing them with geodesic shortest paths between endpoints.
@@ -746,20 +808,31 @@ def refine_cuts_with_geodesic(
     vertex_dict = {k: np.array(v) for k, v in vertex_dict.items()}
 
     # Load fiducial surface for accurate geodesic distances
-    print("Loading fiducial surface...")
-    try:
-        pts_fiducial, polys = load_surface(
-            subject, "fiducial", hemi, subjects_dir=subjects_dir
-        )
-    except FileNotFoundError:
-        print("Fiducial surface not found, computing it from smoothwm and pial.")
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
-        pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
-        pts_fiducial = (pts_wm + pts_pial) / 2.0
-        _, polys = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
+    if pts_fiducial is None or polys is None:
+        print("Loading fiducial surface...")
+        try:
+            loaded_fid, loaded_polys = load_surface(
+                subject, "fiducial", hemi, subjects_dir=subjects_dir
+            )
+        except FileNotFoundError:
+            print("Fiducial surface not found, computing it from smoothwm and pial.")
+            pts_wm, _ = load_surface(
+                subject, "smoothwm", hemi, subjects_dir=subjects_dir
+            )
+            pts_pial, loaded_polys = load_surface(
+                subject, "pial", hemi, subjects_dir=subjects_dir
+            )
+            loaded_fid = (pts_wm + pts_pial) / 2.0
+        if pts_fiducial is None:
+            pts_fiducial = loaded_fid
+        if polys is None:
+            polys = loaded_polys
 
     # Also load inflated for reference
-    pts_inflated, _ = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
+    if pts_inflated is None:
+        pts_inflated, _ = load_surface(
+            subject, "inflated", hemi, subjects_dir=subjects_dir
+        )
 
     # Create surface graph with geodesic weights
     print("Creating surface graph with geodesic weights...")

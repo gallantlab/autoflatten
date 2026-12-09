@@ -470,6 +470,15 @@ def prepare_compact_smoothing_data(faces, n_vertices, cap_degree=8):
     edges in a short sparse overflow list avoids ~65% masked gather waste while
     computing the exact same Jacobi average.
 
+    Parameters
+    ----------
+    faces : ndarray of shape (F, 3)
+        Triangle face indices.
+    n_vertices : int
+        Number of vertices in the mesh.
+    cap_degree : int, default=8
+        Maximum dense neighbor slots per vertex before using overflow arrays.
+
     Returns
     -------
     base_neighbors : ndarray of shape (V, width) of int32

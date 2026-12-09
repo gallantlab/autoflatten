@@ -1240,7 +1240,7 @@ def run_smoothed_optimization(
     smooth_counts_jax: jnp.ndarray,
     avg_nbrs: float,
     iters_per_level: int = 50,
-    print_every: int = 10,
+    print_every: Optional[int] = 10,
     verbose: bool = True,
     base_tol: float = 0.2,
     max_small: int = 50000,
@@ -1295,6 +1295,7 @@ def run_smoothed_optimization(
     )
 
     uv = jnp.asarray(uv_init, dtype=jnp.float32)
+    print_every = 0 if print_every is None else int(print_every)
 
     iteration = 0
     total_small = 0.0
@@ -1544,7 +1545,7 @@ def remove_negative_area(
     convergence_max_small: int = 50000,
     convergence_total_small: int = 15000,
     n_coarse_steps: int = 15,
-    print_every: int = 20,
+    print_every: Optional[int] = 20,
     verbose: bool = True,
     orig_area: Optional[float] = None,
     snapshot_callback: Callable | None = None,
@@ -1600,6 +1601,7 @@ def remove_negative_area(
         return schedule
 
     uv = jnp.asarray(uv_init, dtype=jnp.float32)
+    print_every = 0 if print_every is None else int(print_every)
     total_iterations = 0
     total_small = 0.0
     start_time = time.time()
@@ -1615,6 +1617,8 @@ def remove_negative_area(
     # Check if we can skip NAR entirely (FreeSurfer only checks before starting)
     n_flipped = int(count_flipped_triangles(uv, faces_jax))
     total_faces = len(faces_jax)
+    if total_faces == 0:
+        return np.array(uv)
     pct_neg = 100.0 * n_flipped / total_faces
     if pct_neg <= config.min_area_pct:
         if verbose:
@@ -2416,7 +2420,12 @@ class SurfaceFlattener:
                 f"Initial energies: J_d={float(J_d_init):.4f}, "
                 f"J_a={float(J_a_init):.4f}"
             )
-            print(f"Raw ratio J_d/J_a = {float(J_d_init) / float(J_a_init):.2e}")
+            ratio_str = (
+                f"{float(J_d_init) / float(J_a_init):.2e}"
+                if float(J_a_init) > 0
+                else "inf"
+            )
+            print(f"Raw ratio J_d/J_a = {ratio_str}")
 
         # Phase 0: Negative area removal
         if config.negative_area_removal.enabled:
@@ -2456,6 +2465,7 @@ class SurfaceFlattener:
             c2f is not None
             and c2f.enabled
             and not self._last_coarse_init_used
+            and any(p.enabled for p in phases_to_run)
             and max(
                 (
                     max(p.smoothing_schedule)
@@ -2472,7 +2482,11 @@ class SurfaceFlattener:
                 RuntimeWarning,
                 stacklevel=2,
             )
+            disabled_names = {p.name for p in config.phases if not p.enabled}
             phases_to_run = _default_phases()
+            for p in phases_to_run:
+                if p.name in disabled_names:
+                    p.enabled = False
 
         for phase_idx, phase in enumerate(phases_to_run):
             if not phase.enabled:

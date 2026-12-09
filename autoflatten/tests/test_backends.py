@@ -361,10 +361,22 @@ class TestCoarseToFineBackend:
             cfg_fast = helper._capture_config(
                 tmpdir,
                 coarse_to_fine=True,
-                n_neighbors_per_ring=6,
-                n_coarse_steps=7,
+                fast=True,
+                n_neighbors_per_ring=8,
             )
             assert cfg_fast.coarse_to_fine.enabled is True
-            assert cfg_fast.kring.n_neighbors_per_ring == 6
+            assert cfg_fast.kring.n_neighbors_per_ring == 8
             assert cfg_fast.line_search.n_coarse_steps == 7
+            assert cfg_fast.distance_optimal_scale.n_sources == 80
             assert [p.name for p in cfg_fast.phases] == ["epoch_3"]
+
+            with pytest.warns(UserWarning, match="init_method='freesurfer'"):
+                helper._capture_config(
+                    tmpdir, coarse_to_fine=True, init_method="freesurfer"
+                )
+
+            cfg_json = helper._config_file(tmpdir)
+            with pytest.warns(UserWarning, match="config_path"):
+                helper._capture_config(
+                    tmpdir, config_path=cfg_json, coarse_to_fine=True
+                )

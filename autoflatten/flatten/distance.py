@@ -124,7 +124,7 @@ def distance_optimal_scale(vertices, faces, uv, n_sources=200, seed=0, radius=No
     f = np.ascontiguousarray(faces, dtype=np.int64)
     uv = np.ascontiguousarray(uv, dtype=np.float64)
     n_v = v.shape[0]
-    if n_v == 0:
+    if n_v < 2 or len(f) == 0:
         return 1.0
 
     rng = np.random.default_rng(seed)

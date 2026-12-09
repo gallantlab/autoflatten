@@ -19,7 +19,12 @@ from autoflatten.flatten.config import (
     FinalNegativeAreaRemovalConfig,
     get_kring_cache_filename,
 )
-from autoflatten.flatten import coarse_to_fine_init, count_flipped_triangles, prolongate_intrinsic_numba
+from autoflatten.flatten import (
+    coarse_to_fine_init,
+    count_flipped_triangles,
+    prolongate_intrinsic_numba,
+)
+from autoflatten.flatten.init import scale_to_area
 from autoflatten.flatten.algorithm import (
     remove_small_components,
     count_boundary_loops,
@@ -3105,7 +3110,12 @@ class TestCoarseToFine:
         assert cfg_d.distance_optimal_scale.n_sources == 200
         assert cfg_d.final_negative_area_removal.min_area_pct == 0.0
         assert cfg_d.final_negative_area_removal.base_averages == 16
-        assert cfg_d.final_negative_area_removal.l_dist_ratios == [1e-5, 1e-3, 1e-2, 1e-1]
+        assert cfg_d.final_negative_area_removal.l_dist_ratios == [
+            1e-5,
+            1e-3,
+            1e-2,
+            1e-1,
+        ]
         assert [p.name for p in cfg_d.phases] == ["epoch_2", "epoch_3"]
 
         cfg_f = FlattenConfig.coarse_to_fine_fast(verbose=False)
@@ -3115,18 +3125,35 @@ class TestCoarseToFine:
         assert cfg_f.distance_optimal_scale.n_sources == 80
         assert cfg_f.final_negative_area_removal.min_area_pct == 0.0
         assert cfg_f.final_negative_area_removal.base_averages == 16
-        assert cfg_f.final_negative_area_removal.l_dist_ratios == [1e-5, 1e-3, 1e-2, 1e-1]
+        assert cfg_f.final_negative_area_removal.l_dist_ratios == [
+            1e-5,
+            1e-3,
+            1e-2,
+            1e-1,
+        ]
         assert [p.name for p in cfg_f.phases] == ["epoch_3"]
+
+        # Overriding preset fields via kwargs should not raise duplicate-kwarg TypeError
+        cfg_ov = FlattenConfig.coarse_to_fine_default(
+            kring=KRingConfig(k_ring=5, n_neighbors_per_ring=8),
+            verbose=False,
+        )
+        assert cfg_ov.kring.k_ring == 5
+        assert cfg_ov.kring.n_neighbors_per_ring == 8
 
         reloaded = FlattenConfig.from_json(cfg_d.to_json())
         assert reloaded.coarse_to_fine == cfg_d.coarse_to_fine
         assert reloaded.distance_optimal_scale == cfg_d.distance_optimal_scale
 
-        # Older JSON without coarse_to_fine still loads with enabled=False default
+        # Older JSON without coarse_to_fine or with None sub-configs loads cleanly
         old_dict = cfg_d.to_dict()
         del old_dict["coarse_to_fine"]
+        old_dict["distance_optimal_scale"] = None
+        old_dict["print_every"] = None
         legacy = FlattenConfig.from_dict(old_dict)
         assert legacy.coarse_to_fine.enabled is False
+        assert legacy.distance_optimal_scale.enabled is True
+        assert legacy.print_every == 100
 
     def test_coarse_to_fine_init_small_mesh_fallback_and_full_path(self):
         # Small mesh falls back cleanly to flipfree_init
@@ -3168,3 +3195,87 @@ class TestCoarseToFine:
             - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
         )
         assert float(np.median(signed)) > 0.0
+
+    def test_prolongation_and_distance_scale_edge_cases(self):
+        # prolongate_intrinsic_numba handles disconnected vertex & n_jacobi<=4
+        adj_flat = np.array([1, 0], dtype=np.int32)
+        adj_offsets = np.array([0, 1, 2, 2], dtype=np.int32)
+        uv = prolongate_intrinsic_numba(
+            adj_flat,
+            adj_offsets,
+            np.array([0, -1, 99, 0], dtype=np.int64),
+            np.array([[2.0, 4.0], [0.0, 0.0], [0.0, 0.0], [9.0, 9.0]]),
+            n_fine=3,
+            n_jacobi=2,
+        )
+        assert uv.shape == (3, 2)
+        assert np.all(np.isfinite(uv))
+        # Disconnected vertex 2 receives valid anchor mean rather than (0, 0)
+        np.testing.assert_allclose(uv[2], [2.0, 4.0])
+        assert prolongate_intrinsic_numba(
+            adj_flat,
+            adj_offsets,
+            np.array([0], dtype=np.int64),
+            np.array([[1.0, 1.0]]),
+            n_fine=0,
+            n_jacobi=0,
+        ).shape == (0, 2)
+
+        # scale_to_area ignores NaN target area cleanly
+        verts_s, faces_s = _grid_patch(4)
+        uv_raw = verts_s[:, :2].copy()
+        np.testing.assert_allclose(
+            scale_to_area(uv_raw, faces_s, float("nan")), uv_raw
+        )
+
+        # distance_optimal_scale guards degenerate meshes (<2 verts or empty faces)
+        from autoflatten.flatten.distance import distance_optimal_scale
+
+        assert (
+            distance_optimal_scale(
+                np.zeros((1, 3)), np.empty((0, 3), dtype=np.int64), np.zeros((1, 2))
+            )
+            == 1.0
+        )
+
+    def test_surface_flattener_coarse_to_fine_fallback_preserves_disabled_phases(self):
+        import nibabel as nib
+        from autoflatten.flatten import FlattenConfig, SurfaceFlattener
+        from autoflatten.freesurfer import create_patch_file
+
+        verts, faces = _grid_patch(6)
+        with tempfile.TemporaryDirectory() as td:
+            surf_path = os.path.join(td, "lh.fiducial")
+            patch_path = os.path.join(td, "lh.autoflatten.patch.3d")
+            nib.freesurfer.write_geometry(surf_path, verts, faces.astype(np.int32))
+            create_patch_file(patch_path, verts, faces, {"mwall": [0]})
+
+            cfg = FlattenConfig.coarse_to_fine_default(verbose=True, print_every=None)
+            cfg.coarse_to_fine.target_faces = 1000  # triggers small-mesh fallback
+            cfg.phases[0].enabled = False  # disable epoch_2
+            cfg.final_negative_area_removal.enabled = False
+            cfg.spring_smoothing.enabled = False
+            cfg.distance_optimal_scale.enabled = False
+
+            fl = SurfaceFlattener(cfg)
+            fl.load_data(patch_path, surf_path)
+            fl.compute_kring_distances()
+            fl.prepare_optimization()
+
+            # Short-circuit _default_phases iters to keep unit test fast
+            import unittest.mock as mock
+
+            with (
+                pytest.warns(RuntimeWarning, match="fell back"),
+                mock.patch("autoflatten.flatten.algorithm._default_phases") as dp,
+            ):
+                dp.return_value = [
+                    PhaseConfig("epoch_1", 1.0, 0.1, [1024, 0], iters_per_level=2),
+                    PhaseConfig("epoch_2", 1.0, 1.0, [1024, 0], iters_per_level=2),
+                    PhaseConfig("epoch_3", 0.1, 1.0, [1024, 0], iters_per_level=2),
+                ]
+                uv = fl.run()
+                # epoch_2 must remain disabled despite fallback replacing phases
+                assert dp.return_value[1].enabled is False
+                assert dp.return_value[0].enabled is True
+                assert uv.shape == (len(fl.vertices), 2)

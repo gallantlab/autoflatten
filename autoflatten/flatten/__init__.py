@@ -36,6 +36,7 @@ from ..logging import restore_logging, setup_logging
 from .config import (
     CoarseToFineConfig,
     DistanceOptimalScaleConfig,
+    FinalNegativeAreaRemovalConfig,
     FlattenConfig,
     KRingConfig,
     ConvergenceConfig,
@@ -87,6 +88,7 @@ __all__ = [
     "LineSearchConfig",
     "PhaseConfig",
     "NegativeAreaRemovalConfig",
+    "FinalNegativeAreaRemovalConfig",
     "SpringSmoothingConfig",
     "get_kring_cache_filename",
     # Logging

@@ -89,6 +89,7 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
                 "snapshot_path": args.save_snapshots,
                 "snapshot_every": args.snapshot_every,
                 "coarse_to_fine": args.coarse_to_fine,
+                "fast": args.fast,
             }
         )
     elif args.backend == "freesurfer":
@@ -314,6 +315,8 @@ def run_projection(
                 hemi,
                 medial_wall_vertices=vertex_dict_fixed.get("mwall"),
                 subjects_dir=subjects_dir,
+                pts_inflated=pts,
+                polys=polys,
             )
             step_elapsed = time.time() - step_start
             print(f"Geodesic refinement completed in {step_elapsed:.2f}s")
