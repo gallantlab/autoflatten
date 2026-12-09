@@ -2709,3 +2709,345 @@ class TestVectorizedPatchIO:
         np.testing.assert_allclose(rv4, verts_np, atol=1e-6)
         np.testing.assert_array_equal(ri4, orig_idx)
         np.testing.assert_array_equal(rb4, is_border)
+
+
+class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
+    """Coverage & parity tests for fused optimizer loops, E2E SurfaceFlattener, and fallbacks."""
+
+    def test_return_padded_pure_python_fallback(self):
+        from autoflatten.flatten.distance import (
+            compute_kring_geodesic_distances,
+            compute_kring_geodesic_distances_angular,
+        )
+        from autoflatten.flatten.energy import prepare_metric_data
+
+        verts, faces = _grid_patch(5)
+
+        nb_list, d_list = compute_kring_geodesic_distances(
+            verts, faces, k=2, use_numba=False
+        )
+        nb_pad, d_pad, m_pad, tot = compute_kring_geodesic_distances(
+            verts, faces, k=2, use_numba=False, return_padded=True
+        )
+        exp_nb, exp_d, exp_m = prepare_metric_data(nb_list, d_list)
+        assert tot == int(exp_m.sum())
+        np.testing.assert_array_equal(m_pad, exp_m)
+        np.testing.assert_array_equal(nb_pad[m_pad], exp_nb[exp_m])
+        np.testing.assert_allclose(d_pad[m_pad], exp_d[exp_m], rtol=1e-12, atol=1e-12)
+
+        ang_nb_list, ang_d_list = compute_kring_geodesic_distances_angular(
+            verts, faces, k=2, n_samples_per_ring=4, use_numba=False
+        )
+        ang_nb_pad, ang_d_pad, ang_m_pad, ang_tot = (
+            compute_kring_geodesic_distances_angular(
+                verts,
+                faces,
+                k=2,
+                n_samples_per_ring=4,
+                use_numba=False,
+                return_padded=True,
+            )
+        )
+        exp_ang_nb, exp_ang_d, exp_ang_m = prepare_metric_data(ang_nb_list, ang_d_list)
+        assert ang_tot == int(exp_ang_m.sum())
+        np.testing.assert_array_equal(ang_m_pad, exp_ang_m)
+        np.testing.assert_array_equal(ang_nb_pad[ang_m_pad], exp_ang_nb[exp_ang_m])
+        np.testing.assert_allclose(
+            ang_d_pad[ang_m_pad], exp_ang_d[exp_ang_m], rtol=1e-12, atol=1e-12
+        )
+
+    def test_empty_faces_guards(self):
+        from autoflatten.flatten.energy import (
+            prepare_compact_smoothing_data,
+            prepare_smoothing_data,
+        )
+
+        empty_faces = np.zeros((0, 3), dtype=np.int64)
+        n_loops, loops = count_boundary_loops(empty_faces)
+        assert n_loops == 0
+        assert loops == []
+
+        sn, sm, sc = prepare_smoothing_data(empty_faces, 4)
+        assert sn.shape == (4, 0)
+        assert sm.shape == (4, 0)
+        np.testing.assert_array_equal(sc, np.ones(4, dtype=np.int64))
+
+        bn, bm, od, on, cc = prepare_compact_smoothing_data(empty_faces, 4)
+        assert bn.shape == (4, 0)
+        assert bm.shape == (4, 0)
+        assert len(od) == len(on) == 0
+        np.testing.assert_array_equal(cc, np.ones(4, dtype=np.float32))
+
+    def _prepare_grid_opt_inputs(self, n=5):
+        from autoflatten.flatten.distance import (
+            compute_kring_geodesic_distances_angular,
+        )
+        from autoflatten.flatten.energy import prepare_smoothing_data
+
+        verts, faces = _grid_patch(n)
+        nb, tgt, msk, tot = compute_kring_geodesic_distances_angular(
+            verts, faces, k=2, n_samples_per_ring=4, return_padded=True
+        )
+        s_nb, s_msk, s_cnt = prepare_smoothing_data(faces, len(verts))
+        return (
+            verts,
+            faces,
+            jnp.asarray(nb),
+            jnp.asarray(tgt.astype(np.float32)),
+            jnp.asarray(msk),
+            jnp.asarray(faces),
+            jnp.asarray(s_nb),
+            jnp.asarray(s_msk),
+            jnp.asarray(s_cnt),
+            tot / len(verts),
+        )
+
+    def test_run_smoothed_optimization_single_vs_multi_step_parity(self):
+        from autoflatten.flatten.algorithm import run_smoothed_optimization
+
+        (
+            verts,
+            faces,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            avg_nbrs,
+        ) = self._prepare_grid_opt_inputs(5)
+        uv_init = verts[:, :2].astype(np.float32) * 0.9
+
+        uv_step = run_smoothed_optimization(
+            uv_init,
+            lambda_d=1.0,
+            lambda_a=1.0,
+            smoothing_schedule=[4, 0],
+            neighbors_jax=nb_j,
+            targets_jax=tgt_j,
+            mask_jax=msk_j,
+            faces_jax=faces_j,
+            smooth_neighbors_jax=snb_j,
+            smooth_mask_jax=smsk_j,
+            smooth_counts_jax=scnt_j,
+            avg_nbrs=avg_nbrs,
+            iters_per_level=4,
+            print_every=1,
+            verbose=True,
+            n_coarse_steps=5,
+        )
+        uv_multi_quiet = run_smoothed_optimization(
+            uv_init,
+            lambda_d=1.0,
+            lambda_a=1.0,
+            smoothing_schedule=[4, 0],
+            neighbors_jax=nb_j,
+            targets_jax=tgt_j,
+            mask_jax=msk_j,
+            faces_jax=faces_j,
+            smooth_neighbors_jax=snb_j,
+            smooth_mask_jax=smsk_j,
+            smooth_counts_jax=scnt_j,
+            avg_nbrs=avg_nbrs,
+            iters_per_level=4,
+            print_every=10,
+            verbose=False,
+            n_coarse_steps=5,
+        )
+        uv_multi_verbose = run_smoothed_optimization(
+            uv_init,
+            lambda_d=1.0,
+            lambda_a=1.0,
+            smoothing_schedule=[4, 0],
+            neighbors_jax=nb_j,
+            targets_jax=tgt_j,
+            mask_jax=msk_j,
+            faces_jax=faces_j,
+            smooth_neighbors_jax=snb_j,
+            smooth_mask_jax=smsk_j,
+            smooth_counts_jax=scnt_j,
+            avg_nbrs=avg_nbrs,
+            iters_per_level=4,
+            print_every=2,
+            verbose=True,
+            n_coarse_steps=5,
+        )
+
+        assert np.all(np.isfinite(uv_step))
+        np.testing.assert_allclose(uv_multi_quiet, uv_step, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(uv_multi_verbose, uv_step, rtol=1e-5, atol=1e-5)
+
+    def test_remove_negative_area_single_vs_multi_step_parity(self):
+        from autoflatten.flatten.algorithm import (
+            make_energy_functions,
+            remove_negative_area,
+        )
+
+        (
+            verts,
+            faces,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            avg_nbrs,
+        ) = self._prepare_grid_opt_inputs(5)
+
+        # Swap two interior vertices so multiple triangles start flipped
+        uv_flipped = verts[:, :2].astype(np.float32).copy()
+        uv_flipped[[6, 7]] = uv_flipped[[7, 6]]
+
+        compute_energies_fn, grad_jd_fn, grad_ja_fn = make_energy_functions(
+            nb_j, tgt_j, msk_j, faces_j
+        )
+        nar_cfg = NegativeAreaRemovalConfig(
+            enabled=True,
+            base_averages=4,
+            min_area_pct=0.5,
+            l_nlarea=1.0,
+            l_dist_ratios=[1e-4, 1e-2],
+            iters_per_level=3,
+            base_tol=0.5,
+        )
+
+        uv_step = remove_negative_area(
+            uv_flipped,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            compute_energies_fn,
+            grad_jd_fn,
+            grad_ja_fn,
+            avg_nbrs,
+            nar_cfg,
+            n_coarse_steps=5,
+            print_every=1,
+            verbose=True,
+        )
+        uv_multi_quiet = remove_negative_area(
+            uv_flipped,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            compute_energies_fn,
+            grad_jd_fn,
+            grad_ja_fn,
+            avg_nbrs,
+            nar_cfg,
+            n_coarse_steps=5,
+            print_every=10,
+            verbose=False,
+        )
+        uv_multi_verbose = remove_negative_area(
+            uv_flipped,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            compute_energies_fn,
+            grad_jd_fn,
+            grad_ja_fn,
+            avg_nbrs,
+            nar_cfg,
+            n_coarse_steps=5,
+            print_every=2,
+            verbose=True,
+        )
+        uv_scaled = remove_negative_area(
+            uv_flipped,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            compute_energies_fn,
+            grad_jd_fn,
+            grad_ja_fn,
+            avg_nbrs,
+            nar_cfg,
+            n_coarse_steps=5,
+            print_every=2,
+            verbose=False,
+            orig_area=16.0,
+        )
+
+        assert int(count_flipped_triangles(jnp.asarray(uv_step), faces_j)) < int(
+            count_flipped_triangles(jnp.asarray(uv_flipped), faces_j)
+        )
+        np.testing.assert_allclose(uv_multi_quiet, uv_step, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(uv_multi_verbose, uv_step, rtol=1e-5, atol=1e-5)
+        assert np.all(np.isfinite(uv_scaled))
+
+    def test_surface_flattener_end_to_end_pipeline(self, tmp_path):
+        import nibabel as nib
+        from autoflatten.flatten import FlattenConfig, SurfaceFlattener
+        from autoflatten.freesurfer import create_patch_file, read_patch
+
+        verts, faces = _grid_patch(6)
+        surf_path = tmp_path / "lh.fiducial"
+        patch_path = tmp_path / "lh.autoflatten.patch.3d"
+        out_path = tmp_path / "lh.flat.patch.3d"
+        cache_path = tmp_path / "kring_cache.npz"
+
+        nib.freesurfer.write_geometry(str(surf_path), verts, faces.astype(np.int32))
+        create_patch_file(str(patch_path), verts, faces, {"mwall": [0]})
+
+        cfg = FlattenConfig(verbose=True, print_every=2)
+        cfg.kring.k_ring = 2
+        cfg.kring.n_neighbors_per_ring = None
+        cfg.line_search.n_coarse_steps = 5
+        cfg.phases = [
+            PhaseConfig(
+                name="epoch_1",
+                l_nlarea=1.0,
+                l_dist=0.5,
+                smoothing_schedule=[4, 0],
+                iters_per_level=3,
+            )
+        ]
+        cfg.final_negative_area_removal.base_averages = 2
+        cfg.final_negative_area_removal.l_dist_ratios = [1e-2]
+        cfg.final_negative_area_removal.iters_per_level = 2
+        cfg.spring_smoothing.n_iterations = 2
+        cfg.distance_optimal_scale.n_sources = 5
+
+        # Exercise n_neighbors_per_ring=None + cache save/reload path
+        fl_all = SurfaceFlattener(cfg)
+        fl_all.load_data(str(patch_path), str(surf_path))
+        fl_all.compute_kring_distances(cache_path=str(cache_path))
+        assert cache_path.exists()
+        fl_all.compute_kring_distances(cache_path=str(cache_path))
+
+        # Run full pipeline with angular sampling
+        cfg.kring.n_neighbors_per_ring = 4
+        cfg.verbose = False
+        fl = SurfaceFlattener(cfg)
+        fl.load_data(str(patch_path), str(surf_path))
+        fl.compute_kring_distances()
+        fl.prepare_optimization()
+        uv = fl.run()
+        fl.save_result(uv, str(out_path))
+
+        assert uv.shape == (35, 2)
+        assert np.all(np.isfinite(uv))
+        out_v, out_idx, out_border = read_patch(str(out_path))
+        assert len(out_idx) == 35
+        assert out_v.shape == (35, 3)
+        assert np.any(out_border)
