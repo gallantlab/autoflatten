@@ -1,17 +1,15 @@
 """Core functions for autoflatten."""
 
 import os
-import shutil
-import subprocess
-import tempfile
 import warnings
 from collections import defaultdict, deque
 
 import networkx as nx
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from .freesurfer import create_label_file, load_surface, read_freesurfer_label
+from .freesurfer import load_surface
 from .flatten.algorithm import count_boundary_loops
 
 # Distance thresholds for geodesic refinement anchor selection (mm)
@@ -126,7 +124,9 @@ def _find_farthest_vertex(start, candidates, pts):
     return candidates[idx], dists[idx]
 
 
-def ensure_continuous_cuts(vertex_dict, subject, hemi, solid_keys=None):
+def ensure_continuous_cuts(
+    vertex_dict, subject, hemi, solid_keys=None, subjects_dir=None
+):
     """
     Make cuts continuous using Euclidean distances on the inflated surface for speed.
 
@@ -142,6 +142,8 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi, solid_keys=None):
         Keys that denote *solid* removed regions (2D areas, not 1D cut lines) and should
         be skipped by continuity repair. Defaults to ``_SOLID_REGION_KEYS``
         (``{"mwall", "excluded"}``) when None.
+    subjects_dir : str, optional
+        Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
 
     Returns
     -------
@@ -163,16 +165,20 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi, solid_keys=None):
 
     # Get INFLATED surface geometry instead of fiducial
     print("Loading inflated surface...")
-    pts_inflated, polys = load_surface(subject, "inflated", hemi)
+    pts_inflated, polys = load_surface(
+        subject, "inflated", hemi, subjects_dir=subjects_dir
+    )
 
     # Also get fiducial for accurate path finding
     try:
-        pts_fiducial, _ = load_surface(subject, "fiducial", hemi)
+        pts_fiducial, _ = load_surface(
+            subject, "fiducial", hemi, subjects_dir=subjects_dir
+        )
     except FileNotFoundError:
         print("Fiducial surface not found, computing it from smoothwm and pial.")
         # Need to compute it from smoothwm and pial
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi)
-        pts_pial, _ = load_surface(subject, "pial", hemi)
+        pts_wm, _ = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
+        pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
         pts_fiducial = (pts_wm + pts_pial) / 2.0
 
     # Create surface graph for path finding (using fiducial)
@@ -544,7 +550,9 @@ def fill_holes_in_patch(faces, excluded_vertices):
     return all_hole_vertices
 
 
-def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=None):
+def refine_cuts_with_geodesic(
+    vertex_dict, subject, hemi, medial_wall_vertices=None, subjects_dir=None
+):
     """
     Refine cuts by replacing them with geodesic shortest paths between endpoints.
 
@@ -564,6 +572,8 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     medial_wall_vertices : array-like, optional
         Vertices of the medial wall. If provided, endpoints will be chosen from
         vertices that border the medial wall. If None, uses geometric endpoints.
+    subjects_dir : str, optional
+        Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
 
     Returns
     -------
@@ -578,16 +588,18 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     # Load fiducial surface for accurate geodesic distances
     print("Loading fiducial surface...")
     try:
-        pts_fiducial, polys = load_surface(subject, "fiducial", hemi)
+        pts_fiducial, polys = load_surface(
+            subject, "fiducial", hemi, subjects_dir=subjects_dir
+        )
     except FileNotFoundError:
         print("Fiducial surface not found, computing it from smoothwm and pial.")
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi)
-        pts_pial, _ = load_surface(subject, "pial", hemi)
+        pts_wm, _ = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
+        pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
         pts_fiducial = (pts_wm + pts_pial) / 2.0
-        _, polys = load_surface(subject, "smoothwm", hemi)
+        _, polys = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
 
     # Also load inflated for reference
-    pts_inflated, _ = load_surface(subject, "inflated", hemi)
+    pts_inflated, _ = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
 
     # Create surface graph with geodesic weights
     print("Creating surface graph with geodesic weights...")
@@ -852,97 +864,168 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     return vertex_dict
 
 
-def map_cuts_to_subject(vertex_dict, target_subject, hemi, source_subject="fsaverage"):
-    """
-    Map cutting vertices from a source subject to a target subject using FreeSurfer's
-    mri_label2label.
+def map_label_surface(
+    src_sphere, trg_sphere, src_label_idx, nearest_src=None, trg_tree=None
+):
+    """Map surface vertex indices between subjects via ``sphere.reg`` nearest neighbors.
 
-    Parameters:
-    -----------
+    Reproduces FreeSurfer's ``mri_label2label --regmethod surface`` as the union
+    of two nearest-neighbor passes on the registered sphere:
+
+    - *pull* (target-driven): include every target vertex whose nearest source
+      vertex is in ``src_label_idx``.
+    - *push* (source-driven): include the nearest target vertex for each vertex in
+      ``src_label_idx`` (recovering boundary target vertices when target density
+      differs from source density).
+
+    Parameters
+    ----------
+    src_sphere : ndarray of shape (Ns, 3)
+        Source ``sphere.reg`` coordinates.
+    trg_sphere : ndarray of shape (Nt, 3)
+        Target ``sphere.reg`` coordinates.
+    src_label_idx : array-like of int
+        Source-subject vertex indices to map.
+    nearest_src : ndarray of shape (Nt,), optional
+        Precomputed target-to-nearest-source index array (shared across cuts).
+    trg_tree : scipy.spatial.cKDTree, optional
+        Prebuilt ``cKDTree(trg_sphere)`` (shared across cuts).
+
+    Returns
+    -------
+    ndarray of int64
+        Sorted unique target-subject vertex indices.
+    """
+    src_label = np.unique(np.asarray(src_label_idx, dtype=np.int64))
+    if src_label.size == 0:
+        return np.array([], dtype=np.int64)
+
+    if nearest_src is None:
+        _, nearest_src = cKDTree(src_sphere).query(trg_sphere, k=1)
+    in_label = np.zeros(src_sphere.shape[0], dtype=bool)
+    in_label[src_label] = True
+    pull = np.nonzero(in_label[nearest_src])[0]
+
+    if trg_tree is None:
+        trg_tree = cKDTree(trg_sphere)
+    _, push = trg_tree.query(src_sphere[src_label], k=1)
+
+    return np.union1d(pull, push).astype(np.int64)
+
+
+def _load_sphere_reg(subject, hemi, subjects_dir=None, search_freesurfer_home=False):
+    """Load ``{hemi}.sphere.reg`` coordinates from candidate subjects directories."""
+    candidates = []
+    fs_home = os.environ.get("FREESURFER_HOME")
+    for candidate in (
+        subjects_dir,
+        os.environ.get("SUBJECTS_DIR"),
+        os.path.join(fs_home, "subjects")
+        if (search_freesurfer_home and fs_home)
+        else None,
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    if not candidates:
+        coords, _ = load_surface(subject, "sphere.reg", hemi, subjects_dir=None)
+        return np.asarray(coords, dtype=np.float64)
+
+    checked = []
+    for cand in candidates:
+        try:
+            coords, _ = load_surface(subject, "sphere.reg", hemi, subjects_dir=cand)
+            return np.asarray(coords, dtype=np.float64)
+        except FileNotFoundError:
+            checked.append(os.path.join(cand, subject, "surf", f"{hemi}.sphere.reg"))
+
+    raise FileNotFoundError(
+        f"Could not find {hemi}.sphere.reg for '{subject}'. Checked:\n  - "
+        + "\n  - ".join(checked)
+        + f"\nProvide {subject}/surf/{hemi}.sphere.reg in your subjects directory, "
+        "$SUBJECTS_DIR, or $FREESURFER_HOME/subjects."
+    )
+
+
+def map_cuts_to_subject(
+    vertex_dict,
+    target_subject,
+    hemi,
+    source_subject="fsaverage",
+    subjects_dir=None,
+    src_sphere=None,
+    trg_sphere=None,
+):
+    """Map cutting vertices from a source subject to a target subject via ``sphere.reg``.
+
+    Uses pure-Python ``cKDTree`` ``union(pull, push)`` nearest-neighbor lookup on
+    ``{hemi}.sphere.reg``, matching ``mri_label2label --regmethod surface`` without
+    requiring a FreeSurfer installation.
+
+    Parameters
+    ----------
     vertex_dict : dict
-        Dictionary with keys 'mwall', 'cut1', 'cut2', 'cut3', 'cut4', 'cut5'
-        Each key contains a list/array of vertex IDs from the source subject
+        Dictionary mapping cut names to sequences/arrays of source vertex indices.
     target_subject : str
-        Subject ID for the target subject
+        Subject ID for the target subject.
     hemi : str
-        Hemisphere ('lh' or 'rh')
-    source_subject : str
-        Source subject ID (default: "fsaverage")
+        Hemisphere (``'lh'`` or ``'rh'``).
+    source_subject : str, optional
+        Source subject ID (default: ``"fsaverage"``).
+    subjects_dir : str, optional
+        Subjects directory containing ``target_subject`` (and optionally
+        ``source_subject``). Falls back to ``$SUBJECTS_DIR``, and for
+        ``source_subject`` also ``$FREESURFER_HOME/subjects``.
+    src_sphere : ndarray of shape (Ns, 3), optional
+        Preloaded source ``sphere.reg`` coordinates.
+    trg_sphere : ndarray of shape (Nt, 3), optional
+        Preloaded target ``sphere.reg`` coordinates.
 
-    Returns:
-    --------
-    mapped_cuts : dict
-        Dictionary with the same keys as vertex_dict, but with vertex IDs
-        mapped to the target subject's surface
+    Returns
+    -------
+    dict
+        Dictionary with the same keys as ``vertex_dict``, mapped to target-subject
+        vertex index arrays.
     """
+    if src_sphere is None:
+        src_sphere = _load_sphere_reg(
+            source_subject, hemi, subjects_dir=subjects_dir, search_freesurfer_home=True
+        )
+    else:
+        src_sphere = np.asarray(src_sphere, dtype=np.float64)
+
+    if trg_sphere is None:
+        trg_sphere = _load_sphere_reg(
+            target_subject,
+            hemi,
+            subjects_dir=subjects_dir,
+            search_freesurfer_home=False,
+        )
+    else:
+        trg_sphere = np.asarray(trg_sphere, dtype=np.float64)
+
+    # Precompute KD-tree lookups once and reuse across all cuts
+    _, nearest_src = cKDTree(src_sphere).query(trg_sphere, k=1)
+    trg_tree = cKDTree(trg_sphere)
+
     mapped_cuts = {}
+    for cut_name, vertices in vertex_dict.items():
+        if not isinstance(vertices, (list, np.ndarray)) or len(vertices) == 0:
+            print(f"Warning: No vertices for {cut_name}, skipping")
+            mapped_cuts[cut_name] = np.array([], dtype=np.int64)
+            continue
 
-    # Create a temporary directory for intermediate files
-    temp_dir = tempfile.mkdtemp()
-    try:
-        # Process each cut
-        for cut_name, vertices in vertex_dict.items():
-            if not isinstance(vertices, (list, np.ndarray)) or len(vertices) == 0:
-                print(f"Warning: No vertices for {cut_name}, skipping")
-                mapped_cuts[cut_name] = []
-                continue
-
-            # Convert vertices to array if needed
-            if isinstance(vertices, list):
-                vertices = np.array(vertices)
-
-            # Create source label file in temp directory
-            source_label = os.path.join(temp_dir, f"{cut_name}_{hemi}.label")
-            create_label_file(vertices, source_subject, hemi, source_label)
-
-            # Create target label filename
-            target_label = os.path.join(
-                temp_dir, f"{cut_name}_{hemi}_{target_subject}.label"
-            )
-
-            # Map label from source to target using mri_label2label
-            cmd = [
-                "mri_label2label",
-                "--srcsubject",
-                source_subject,
-                "--trgsubject",
-                target_subject,
-                "--srclabel",
-                source_label,
-                "--trglabel",
-                target_label,
-                "--hemi",
-                hemi,
-                "--regmethod",
-                "surface",
-            ]
-
-            # Run the command
-            try:
-                subprocess.run(
-                    cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-                )
-            except subprocess.CalledProcessError as e:
-                print(f"Error mapping {cut_name}: {e}")
-                print(f"Command: {' '.join(cmd)}")
-                print(f"Stderr: {e.stderr.decode()}")
-                mapped_cuts[cut_name] = []
-                continue
-
-            # Read the target label file to get mapped vertices
-            try:
-                mapped_vertices = read_freesurfer_label(target_label)
-                mapped_cuts[cut_name] = mapped_vertices
-                print(
-                    f"Successfully mapped {len(vertices)} source vertices to "
-                    f"{len(mapped_vertices)} target vertices for {cut_name}"
-                )
-            except Exception as e:
-                print(f"Error reading mapped label for {cut_name}: {e}")
-                mapped_cuts[cut_name] = []
-
-    finally:
-        # Clean up temporary directory
-        shutil.rmtree(temp_dir)
+        mapped_vertices = map_label_surface(
+            src_sphere,
+            trg_sphere,
+            vertices,
+            nearest_src=nearest_src,
+            trg_tree=trg_tree,
+        )
+        mapped_cuts[cut_name] = mapped_vertices
+        print(
+            f"Successfully mapped {len(vertices)} source vertices to "
+            f"{len(mapped_vertices)} target vertices for {cut_name}"
+        )
 
     return mapped_cuts
