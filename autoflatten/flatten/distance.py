@@ -143,7 +143,11 @@ def distance_optimal_scale(vertices, faces, uv, n_sources=200, seed=0, radius=No
     uv_y = uv[:, 1]
     for s in srcs:
         geo = igl.heat_geodesics_solve(data, np.array([s], dtype=np.int64))
-        mask = geo > 1e-6
+        chord = np.linalg.norm(v - v[s], axis=1)
+        # Reject corrupted heat solves that violate the Euclidean chord lower bound
+        if int(((chord > 1e-6) & (geo < 0.5 * chord)).sum()) > 5:
+            continue
+        mask = (geo > 1e-6) & (geo >= 0.5 * chord)
         if radius is not None:
             mask &= geo <= radius
         if not np.any(mask):

@@ -208,6 +208,9 @@ class FinalNegativeAreaRemovalConfig:
         Convergence tolerance (tighter than initial NAR).
     iters_per_level : int
         Maximum iterations per smoothing level.
+    min_area_pct : float or None
+        Target negative area threshold below which final NAR is skipped. When None
+        (default), inherits ``config.negative_area_removal.min_area_pct``.
     """
 
     enabled: bool = True
@@ -219,6 +222,7 @@ class FinalNegativeAreaRemovalConfig:
     )
     base_tol: float = 0.01  # Tighter than initial 0.5
     iters_per_level: int = 30
+    min_area_pct: Optional[float] = None
 
 
 @dataclass
@@ -421,6 +425,7 @@ class FlattenConfig:
                 "l_dist_ratios": self.final_negative_area_removal.l_dist_ratios,
                 "base_tol": self.final_negative_area_removal.base_tol,
                 "iters_per_level": self.final_negative_area_removal.iters_per_level,
+                "min_area_pct": self.final_negative_area_removal.min_area_pct,
             },
             "spring_smoothing": {
                 "n_iterations": self.spring_smoothing.n_iterations,
@@ -514,12 +519,14 @@ class FlattenConfig:
             line_search=LineSearchConfig(n_coarse_steps=15),
             final_negative_area_removal=FinalNegativeAreaRemovalConfig(
                 enabled=True,
-                base_averages=32,
-                iters_per_level=20,
+                base_averages=8,
+                l_dist_ratios=[1e-3, 1e-1],
+                iters_per_level=25,
+                min_area_pct=0.0,
             ),
             distance_optimal_scale=DistanceOptimalScaleConfig(
                 enabled=True,
-                n_sources=40,
+                n_sources=200,
                 seed=0,
             ),
             coarse_to_fine=CoarseToFineConfig(enabled=True),
@@ -550,12 +557,14 @@ class FlattenConfig:
             line_search=LineSearchConfig(n_coarse_steps=7),
             final_negative_area_removal=FinalNegativeAreaRemovalConfig(
                 enabled=True,
-                base_averages=16,
-                iters_per_level=15,
+                base_averages=8,
+                l_dist_ratios=[1e-3, 1e-1],
+                iters_per_level=20,
+                min_area_pct=0.0,
             ),
             distance_optimal_scale=DistanceOptimalScaleConfig(
                 enabled=True,
-                n_sources=40,
+                n_sources=80,
                 seed=0,
             ),
             coarse_to_fine=CoarseToFineConfig(enabled=True),

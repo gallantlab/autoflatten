@@ -2544,7 +2544,11 @@ class SurfaceFlattener:
             # Create a NegativeAreaRemovalConfig using the full ratio schedule
             final_nar_config = NegativeAreaRemovalConfig(
                 base_averages=final_nar.base_averages,
-                min_area_pct=config.negative_area_removal.min_area_pct,
+                min_area_pct=(
+                    final_nar.min_area_pct
+                    if final_nar.min_area_pct is not None
+                    else config.negative_area_removal.min_area_pct
+                ),
                 l_nlarea=final_nar.l_nlarea,
                 l_dist_ratios=final_nar.l_dist_ratios,
                 iters_per_level=final_nar.iters_per_level,
