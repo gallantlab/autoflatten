@@ -18,6 +18,7 @@ from .config import (
     FlattenConfig,
     NegativeAreaRemovalConfig,
     SpringSmoothingConfig,
+    _default_phases,
 )
 from .distance import (
     compute_kring_geodesic_distances,
@@ -37,7 +38,7 @@ from .energy import (
     prepare_undirected_metric_edges,
     smooth_gradient_compact,
 )
-from .init import flipfree_init, scale_to_area
+from .init import coarse_to_fine_init, flipfree_init, scale_to_area
 
 # Import I/O functions from autoflatten.freesurfer
 from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_patch
@@ -1992,6 +1993,8 @@ class SurfaceFlattener:
         self._undirected_edges = None
         self._compact_smooth = None
         self._optimizer_bundle: Optional[_FusedOptimizerBundle] = None
+        self._last_coarse_init_used: bool = False
+        self._last_coarse_init_time_s: float = 0.0
 
     def load_data(self, patch_path: str, surface_path: str) -> None:
         """Load patch and surface data.
@@ -2300,7 +2303,36 @@ class SurfaceFlattener:
         Returns:
             (V, 2) initial UV coordinates
         """
+        self._last_coarse_init_used = False
+        self._last_coarse_init_time_s = 0.0
         method = self.config.init_method
+        c2f = getattr(self.config, "coarse_to_fine", None)
+        if c2f is not None and c2f.enabled:
+            if self.orig_area is None:
+                raise RuntimeError(
+                    "orig_area is not set; call load_data before initial_projection."
+                )
+            fallback = method if method in ("tutte", "lscm") else "tutte"
+            ref_v = (
+                self.fiducial_vertices
+                if self.fiducial_vertices is not None
+                else self.vertices
+            )
+            t0_c2f = time.perf_counter()
+            uv, used_coarse = coarse_to_fine_init(
+                fiducial_vertices=ref_v,
+                patch_vertices=self.vertices,
+                faces=np.asarray(self.faces),
+                orig_area=self.orig_area,
+                c2f_config=c2f,
+                boundary=self._boundary_loop,
+                fallback_method=fallback,
+                verbose=self.config.verbose,
+            )
+            self._last_coarse_init_time_s = time.perf_counter() - t0_c2f
+            self._last_coarse_init_used = used_coarse
+            return uv
+
         if method in ("tutte", "lscm"):
             if self.orig_area is None:
                 raise RuntimeError(
@@ -2418,7 +2450,31 @@ class SurfaceFlattener:
             )
 
         # Main optimization phases
-        for phase_idx, phase in enumerate(config.phases):
+        phases_to_run = config.phases
+        c2f = getattr(config, "coarse_to_fine", None)
+        if (
+            c2f is not None
+            and c2f.enabled
+            and not self._last_coarse_init_used
+            and max(
+                (
+                    max(p.smoothing_schedule)
+                    for p in phases_to_run
+                    if p.enabled and p.smoothing_schedule
+                ),
+                default=0,
+            )
+            < 256
+        ):
+            warnings.warn(
+                "Coarse-to-fine init fell back to single-scale init; running default "
+                "coarse smoothing schedule to guarantee global unfolding.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            phases_to_run = _default_phases()
+
+        for phase_idx, phase in enumerate(phases_to_run):
             if not phase.enabled:
                 continue
 

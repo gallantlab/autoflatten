@@ -74,6 +74,7 @@ class PyflattenBackend(FlattenBackend):
         print_every: Optional[int] = None,
         snapshot_path: Optional[str] = None,
         snapshot_every: int = 10,
+        coarse_to_fine: bool = False,
         **kwargs,
     ) -> str:
         """Flatten a cortical surface patch using pyflatten.
@@ -133,6 +134,10 @@ class PyflattenBackend(FlattenBackend):
         snapshot_every : int
             Save a snapshot every N optimization iterations (default: 10).
             Only used when *snapshot_path* is set.
+        coarse_to_fine : bool
+            If True (and ``config_path`` is None), use the coarse-to-fine
+            multigrid configuration preset (``coarse_to_fine_fast`` when
+            paired with ``--fast``, otherwise ``coarse_to_fine_default``).
         **kwargs
             Additional arguments (ignored)
 
@@ -156,6 +161,13 @@ class PyflattenBackend(FlattenBackend):
         # Load or create configuration
         if config_path is not None:
             config = FlattenConfig.from_json_file(config_path)
+        elif coarse_to_fine:
+            is_fast = n_neighbors_per_ring == 6 and n_coarse_steps == 7
+            config = (
+                FlattenConfig.coarse_to_fine_fast()
+                if is_fast
+                else FlattenConfig.coarse_to_fine_default()
+            )
         else:
             config = FlattenConfig()
 

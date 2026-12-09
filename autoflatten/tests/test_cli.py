@@ -130,6 +130,7 @@ class TestArgumentParsers:
         assert args.neg_area is False
         assert args.init_method is None
         assert args.fast is False
+        assert args.coarse_to_fine is False
         assert args.pyflatten_config is None
         assert args.n_cores == -1
         assert args.debug_save_distances is False
@@ -604,3 +605,16 @@ class TestMainFunction:
                 assert args.subject_dir == str(subject_dir)
                 assert args.hemispheres == "lh"
                 assert args.refine_geodesic is True
+
+    def test_coarse_to_fine_cli_flag(self):
+        """--coarse-to-fine should populate backend_kwargs."""
+        from autoflatten.cli import _build_backend_kwargs
+
+        parser = argparse.ArgumentParser()
+        add_backend_args(parser)
+        add_pyflatten_args(parser)
+
+        args = parser.parse_args(["--coarse-to-fine"])
+        assert args.coarse_to_fine is True
+        kwargs = _build_backend_kwargs(args)
+        assert kwargs["coarse_to_fine"] is True

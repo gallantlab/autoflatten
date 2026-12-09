@@ -8,6 +8,7 @@ import tempfile
 import numpy as np
 
 from autoflatten.flatten.config import (
+    CoarseToFineConfig,
     FlattenConfig,
     KRingConfig,
     PhaseConfig,
@@ -18,7 +19,7 @@ from autoflatten.flatten.config import (
     FinalNegativeAreaRemovalConfig,
     get_kring_cache_filename,
 )
-from autoflatten.flatten import count_flipped_triangles
+from autoflatten.flatten import coarse_to_fine_init, count_flipped_triangles, prolongate_intrinsic_numba
 from autoflatten.flatten.algorithm import (
     remove_small_components,
     count_boundary_loops,
@@ -3091,3 +3092,72 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
         assert len(out_idx) == 35
         assert out_v.shape == (35, 3)
         assert np.any(out_border)
+
+
+class TestCoarseToFine:
+    """Tests for coarse-to-fine configuration, prolongation, and fallback."""
+
+    def test_config_roundtrip_and_presets(self):
+        cfg_d = FlattenConfig.coarse_to_fine_default(verbose=False)
+        assert cfg_d.coarse_to_fine.enabled is True
+        assert cfg_d.kring.n_neighbors_per_ring == 12
+        assert cfg_d.line_search.n_coarse_steps == 15
+        assert cfg_d.distance_optimal_scale.n_sources == 40
+        assert [p.name for p in cfg_d.phases] == ["epoch_2", "epoch_3"]
+
+        cfg_f = FlattenConfig.coarse_to_fine_fast(verbose=False)
+        assert cfg_f.coarse_to_fine.enabled is True
+        assert cfg_f.kring.n_neighbors_per_ring == 6
+        assert cfg_f.line_search.n_coarse_steps == 7
+        assert [p.name for p in cfg_f.phases] == ["epoch_3"]
+
+        reloaded = FlattenConfig.from_json(cfg_d.to_json())
+        assert reloaded.coarse_to_fine == cfg_d.coarse_to_fine
+        assert reloaded.distance_optimal_scale == cfg_d.distance_optimal_scale
+
+        # Older JSON without coarse_to_fine still loads with enabled=False default
+        old_dict = cfg_d.to_dict()
+        del old_dict["coarse_to_fine"]
+        legacy = FlattenConfig.from_dict(old_dict)
+        assert legacy.coarse_to_fine.enabled is False
+
+    def test_coarse_to_fine_init_small_mesh_fallback_and_full_path(self):
+        # Small mesh falls back cleanly to flipfree_init
+        verts_s, faces_s = _grid_patch(6)
+        area_s = compute_3d_surface_area(verts_s, faces_s)
+        c2f_small = CoarseToFineConfig(enabled=True, target_faces=100)
+        uv_s, used_s = coarse_to_fine_init(
+            verts_s, verts_s, faces_s, area_s, c2f_small
+        )
+        assert used_s is False
+        assert uv_s.shape == (len(verts_s), 2)
+        assert np.all(np.isfinite(uv_s))
+
+        # Larger grid (> 1.5 * target_faces) exercises decimation + prolongation
+        verts_l, faces_l = _grid_patch(15)
+        area_l = compute_3d_surface_area(verts_l, faces_l)
+        c2f_run = CoarseToFineConfig(
+            enabled=True,
+            target_faces=100,
+            coarse_k_ring=2,
+            coarse_n_neighbors_per_ring=4,
+            coarse_n_coarse_steps=5,
+            coarse_max_smooth=4,
+            coarse_iters_per_level=5,
+            prolongation_jacobi_iters=10,
+        )
+        uv_l, used_l = coarse_to_fine_init(
+            verts_l, verts_l, faces_l, area_l, c2f_run
+        )
+        assert used_l is True
+        assert uv_l.shape == (len(verts_l), 2)
+        assert np.all(np.isfinite(uv_l))
+        # Ensure positive CCW winding guard worked
+        v0 = uv_l[faces_l[:, 0]]
+        v1 = uv_l[faces_l[:, 1]]
+        v2 = uv_l[faces_l[:, 2]]
+        signed = 0.5 * (
+            (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+            - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
+        )
+        assert float(np.median(signed)) > 0.0

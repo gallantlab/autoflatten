@@ -249,6 +249,44 @@ class DistanceOptimalScaleConfig:
     seed: int = 0
 
 
+@dataclass
+class CoarseToFineConfig:
+    """Configuration for coarse-to-fine multigrid initialization.
+
+    Decimates the cut patch mesh, runs a fast coarse-scale optimization, and
+    intrinsically prolongates the converged layout onto the full-resolution
+    patch before fine local refinement.
+
+    Attributes
+    ----------
+    enabled : bool
+        Whether to initialize via coarse-to-fine multigrid flattening.
+    target_faces : int
+        Target face count for the coarse proxy mesh.
+    coarse_k_ring : int
+        K-ring neighborhood size on the coarse proxy mesh.
+    coarse_n_neighbors_per_ring : int or None
+        Angular samples per ring on the coarse proxy mesh.
+    coarse_n_coarse_steps : int
+        Line-search step count on the coarse proxy mesh.
+    coarse_max_smooth : int
+        Maximum gradient averaging count on the coarse proxy mesh.
+    coarse_iters_per_level : int
+        Iterations per smoothing level for epoch_3 on the coarse proxy mesh.
+    prolongation_jacobi_iters : int
+        Number of intrinsic fine-graph Jacobi harmonic smoothing steps.
+    """
+
+    enabled: bool = False
+    target_faces: int = 16000
+    coarse_k_ring: int = 3
+    coarse_n_neighbors_per_ring: Optional[int] = 6
+    coarse_n_coarse_steps: int = 7
+    coarse_max_smooth: int = 64
+    coarse_iters_per_level: int = 25
+    prolongation_jacobi_iters: int = 30
+
+
 def _default_phases() -> list[PhaseConfig]:
     """Return default optimization phases matching FreeSurfer's 3 epochs.
 
@@ -336,6 +374,7 @@ class FlattenConfig:
     distance_optimal_scale: DistanceOptimalScaleConfig = field(
         default_factory=DistanceOptimalScaleConfig
     )
+    coarse_to_fine: CoarseToFineConfig = field(default_factory=CoarseToFineConfig)
     phases: list[PhaseConfig] = field(default_factory=_default_phases)
     print_every: int = 100
     verbose: bool = True
@@ -394,6 +433,16 @@ class FlattenConfig:
                 "n_sources": self.distance_optimal_scale.n_sources,
                 "seed": self.distance_optimal_scale.seed,
             },
+            "coarse_to_fine": {
+                "enabled": self.coarse_to_fine.enabled,
+                "target_faces": self.coarse_to_fine.target_faces,
+                "coarse_k_ring": self.coarse_to_fine.coarse_k_ring,
+                "coarse_n_neighbors_per_ring": self.coarse_to_fine.coarse_n_neighbors_per_ring,
+                "coarse_n_coarse_steps": self.coarse_to_fine.coarse_n_coarse_steps,
+                "coarse_max_smooth": self.coarse_to_fine.coarse_max_smooth,
+                "coarse_iters_per_level": self.coarse_to_fine.coarse_iters_per_level,
+                "prolongation_jacobi_iters": self.coarse_to_fine.prolongation_jacobi_iters,
+            },
             "phases": [
                 {
                     "name": p.name,
@@ -434,6 +483,7 @@ class FlattenConfig:
         distance_optimal_scale = DistanceOptimalScaleConfig(
             **data.get("distance_optimal_scale", {})
         )
+        coarse_to_fine = CoarseToFineConfig(**data.get("coarse_to_fine", {}))
         phases_data = data.get("phases", _default_phases())
         phases = [
             p if isinstance(p, PhaseConfig) else PhaseConfig(**p) for p in phases_data
@@ -446,6 +496,7 @@ class FlattenConfig:
             final_negative_area_removal=final_negative_area_removal,
             spring_smoothing=spring_smoothing,
             distance_optimal_scale=distance_optimal_scale,
+            coarse_to_fine=coarse_to_fine,
             phases=phases,
             print_every=data.get("print_every", 100),
             verbose=data.get("verbose", True),
@@ -453,6 +504,71 @@ class FlattenConfig:
             initial_scale=data.get("initial_scale", 3.0),
             align_orientation=data.get("align_orientation", True),
             init_method=data.get("init_method", "tutte"),
+        )
+
+    @classmethod
+    def coarse_to_fine_default(cls, **kwargs) -> "FlattenConfig":
+        """Quality-first coarse-to-fine preset preserving default 7-ring/12-nbr fidelity."""
+        return cls(
+            kring=KRingConfig(k_ring=7, n_neighbors_per_ring=12),
+            line_search=LineSearchConfig(n_coarse_steps=15),
+            final_negative_area_removal=FinalNegativeAreaRemovalConfig(
+                enabled=True,
+                base_averages=32,
+                iters_per_level=20,
+            ),
+            distance_optimal_scale=DistanceOptimalScaleConfig(
+                enabled=True,
+                n_sources=40,
+                seed=0,
+            ),
+            coarse_to_fine=CoarseToFineConfig(enabled=True),
+            phases=[
+                PhaseConfig(
+                    name="epoch_2",
+                    l_nlarea=1.0,
+                    l_dist=1.0,
+                    smoothing_schedule=[32, 8],
+                    iters_per_level=15,
+                ),
+                PhaseConfig(
+                    name="epoch_3",
+                    l_nlarea=0.1,
+                    l_dist=1.0,
+                    smoothing_schedule=[16, 4, 1, 0],
+                    iters_per_level=30,
+                ),
+            ],
+            **kwargs,
+        )
+
+    @classmethod
+    def coarse_to_fine_fast(cls, **kwargs) -> "FlattenConfig":
+        """Speed-first coarse-to-fine preset with 6 neighbors/ring and 7 line-search steps."""
+        return cls(
+            kring=KRingConfig(k_ring=7, n_neighbors_per_ring=6),
+            line_search=LineSearchConfig(n_coarse_steps=7),
+            final_negative_area_removal=FinalNegativeAreaRemovalConfig(
+                enabled=True,
+                base_averages=16,
+                iters_per_level=15,
+            ),
+            distance_optimal_scale=DistanceOptimalScaleConfig(
+                enabled=True,
+                n_sources=40,
+                seed=0,
+            ),
+            coarse_to_fine=CoarseToFineConfig(enabled=True),
+            phases=[
+                PhaseConfig(
+                    name="epoch_3",
+                    l_nlarea=0.1,
+                    l_dist=1.0,
+                    smoothing_schedule=[16, 4, 1, 0],
+                    iters_per_level=20,
+                ),
+            ],
+            **kwargs,
         )
 
     @classmethod
