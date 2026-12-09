@@ -71,13 +71,13 @@ class TestArgumentParsers:
             parser.parse_args(["--hemispheres", "invalid"])
 
     def test_add_projection_args(self):
-        """add_projection_args should add template-file and no-refine-geodesic."""
+        """add_projection_args should add template-file and refine-geodesic (off by default)."""
         parser = argparse.ArgumentParser()
         add_projection_args(parser)
 
         args = parser.parse_args([])
         assert args.template_file is None
-        assert args.no_refine_geodesic is False
+        assert args.refine_geodesic is False
 
     def test_add_projection_args_with_values(self):
         """add_projection_args arguments should accept values."""
@@ -85,10 +85,10 @@ class TestArgumentParsers:
         add_projection_args(parser)
 
         args = parser.parse_args(
-            ["--template-file", "/path/to/template.json", "--no-refine-geodesic"]
+            ["--template-file", "/path/to/template.json", "--refine-geodesic"]
         )
         assert args.template_file == "/path/to/template.json"
-        assert args.no_refine_geodesic is True
+        assert args.refine_geodesic is True
 
     def test_add_backend_args(self):
         """add_backend_args should add backend choice with pyflatten default."""
@@ -118,12 +118,18 @@ class TestArgumentParsers:
         add_pyflatten_args(parser)
 
         args = parser.parse_args([])
-        assert args.k_ring == 7
-        assert args.n_neighbors == 12
+        # k_ring/n_neighbors default to None at the parser level so --fast can
+        # supply its own values; _build_backend_kwargs resolves the effective
+        # defaults (7 / 12, or 6 with --fast).
+        assert args.k_ring is None
+        assert args.n_neighbors is None
         assert args.print_every == 1
         assert args.skip_phase is None
         assert args.skip_spring_smoothing is False
         assert args.skip_neg_area is False
+        assert args.neg_area is False
+        assert args.init_method is None
+        assert args.fast is False
         assert args.pyflatten_config is None
         assert args.n_cores == -1
         assert args.debug_save_distances is False
@@ -250,8 +256,8 @@ class TestCheckFreesurferEnvironment:
             assert success is False
             assert env_vars["SUBJECTS_DIR"] is None
 
-    def test_missing_mri_label2label(self, mock_freesurfer_env):
-        """Should return False when mri_label2label is not in PATH."""
+    def test_missing_mris_flatten(self, mock_freesurfer_env):
+        """Should return False when mris_flatten is not in PATH."""
         with patch.object(shutil, "which", return_value=None):
             success, env_vars = check_freesurfer_environment()
 
@@ -261,8 +267,8 @@ class TestCheckFreesurferEnvironment:
         """Should return False when mri_info is not in PATH."""
 
         def mock_which(cmd):
-            if cmd == "mri_label2label":
-                return "/opt/freesurfer/bin/mri_label2label"
+            if cmd == "mris_flatten":
+                return "/opt/freesurfer/bin/mris_flatten"
             return None
 
         with patch.object(shutil, "which", side_effect=mock_which):
@@ -381,17 +387,38 @@ class TestMainFunction:
                 main()
             assert exc_info.value.code == 2
 
-    def test_path_without_subcommand_inserts_run(self):
-        """A path as first argument should trigger implicit 'run' subcommand."""
-        # Mock check_freesurfer_environment to return False (avoid running pipeline)
-        with patch.object(sys, "argv", ["autoflatten", "/path/to/subject"]):
+    def test_path_without_subcommand_inserts_run_no_freesurfer_check(self):
+        """A path as first arg runs default pyflatten without requiring FreeSurfer."""
+        with patch.object(sys, "argv", ["autoflatten", "/nonexistent/subject"]):
+            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
+                result = main()
+
+        mock_fs_check.assert_not_called()
+        assert result == 1
+
+    def test_run_freesurfer_backend_checks_freesurfer_environment(self):
+        """--backend freesurfer still gates on check_freesurfer_environment()."""
+        with patch.object(
+            sys, "argv", ["autoflatten", "/path/to/subject", "--backend", "freesurfer"]
+        ):
             with patch(
                 "autoflatten.cli.check_freesurfer_environment",
                 return_value=(False, {}),
-            ):
+            ) as mock_fs_check:
                 result = main()
 
-        # Should fail because FreeSurfer check fails, not because of parsing
+        mock_fs_check.assert_called_once()
+        assert result == 1
+
+    def test_project_subcommand_does_not_check_freesurfer_environment(self):
+        """autoflatten project does not require FreeSurfer environment."""
+        with patch.object(
+            sys, "argv", ["autoflatten", "project", "/nonexistent/subject"]
+        ):
+            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
+                result = main()
+
+        mock_fs_check.assert_not_called()
         assert result == 1
 
     def test_flatten_subcommand_parsing(self, tmp_path):
@@ -564,7 +591,7 @@ class TestMainFunction:
                 str(subject_dir),
                 "--hemispheres",
                 "lh",
-                "--no-refine-geodesic",
+                "--refine-geodesic",
             ],
         ):
             # Mock the project command to avoid running it
@@ -576,4 +603,4 @@ class TestMainFunction:
                 args = mock_project.call_args[0][0]
                 assert args.subject_dir == str(subject_dir)
                 assert args.hemispheres == "lh"
-                assert args.no_refine_geodesic is True
+                assert args.refine_geodesic is True

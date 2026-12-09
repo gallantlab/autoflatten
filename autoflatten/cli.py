@@ -62,13 +62,26 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
 
     backend_kwargs = {}
     if args.backend == "pyflatten":
+        # --k-ring / --n-neighbors default to None so --fast can supply its own
+        # values without clobbering an explicit user choice. None must never reach
+        # config.kring.n_neighbors_per_ring itself -- there, None means "use all
+        # neighbors" (no angular sampling), a much slower and different behavior.
+        k_ring = args.k_ring if args.k_ring is not None else 7
+        if args.n_neighbors is not None:
+            n_neighbors = args.n_neighbors
+        else:
+            n_neighbors = 6 if args.fast else 12
+        n_coarse_steps = 7 if args.fast else None
         backend_kwargs.update(
             {
-                "k_ring": args.k_ring,
-                "n_neighbors_per_ring": args.n_neighbors,
+                "k_ring": k_ring,
+                "n_neighbors_per_ring": n_neighbors,
                 "skip_phases": args.skip_phase,
                 "skip_spring_smoothing": args.skip_spring_smoothing,
                 "skip_neg_area": args.skip_neg_area,
+                "neg_area": args.neg_area,
+                "init_method": args.init_method,
+                "n_coarse_steps": n_coarse_steps,
                 "config_path": args.pyflatten_config,
                 "n_jobs": n_jobs,
                 "cache_distances": args.debug_save_distances,
@@ -99,7 +112,7 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
 
 def check_freesurfer_environment():
     """
-    Check if FreeSurfer environment is properly set up.
+    Check if FreeSurfer environment is properly set up (needed for ``--backend freesurfer``).
 
     Returns
     -------
@@ -122,9 +135,9 @@ def check_freesurfer_environment():
         print("Error: SUBJECTS_DIR environment variable is not set.")
         return False, env_vars
 
-    # Check if mri_label2label is available (needed for projection)
-    if shutil.which("mri_label2label") is None:
-        print("Error: mri_label2label not found in PATH.")
+    # Check if mris_flatten is available (needed for freesurfer backend)
+    if shutil.which("mris_flatten") is None:
+        print("Error: mris_flatten not found in PATH.")
         return False, env_vars
 
     # Try to get FreeSurfer version to verify installation
@@ -175,7 +188,7 @@ def run_projection(
     output_dir,
     template_file=None,
     overwrite=False,
-    refine_geodesic=True,
+    refine_geodesic=False,
     verbose=True,
 ):
     """
@@ -204,6 +217,7 @@ def run_projection(
         Path to the created patch file
     """
     subject = Path(subject_dir).name
+    subjects_dir = str(Path(os.path.abspath(subject_dir)).parent)
     patch_file = os.path.join(output_dir, f"{hemi}.autoflatten.patch.3d")
     log_base = os.path.join(output_dir, f"{hemi}.autoflatten.projection")
 
@@ -247,10 +261,12 @@ def run_projection(
                 print(f"  {new_key}: {len(value)} vertices")
 
         # Map cuts to target subject
-        print("\nCut Mapping (mri_label2label)")
-        print("-" * 29)
+        print("\nCut Mapping (sphere.reg KDTree)")
+        print("-" * 28)
         step_start = time.time()
-        vertex_dict_mapped = map_cuts_to_subject(vertex_dict, subject, hemi)
+        vertex_dict_mapped = map_cuts_to_subject(
+            vertex_dict, subject, hemi, subjects_dir=subjects_dir
+        )
         step_elapsed = time.time() - step_start
         print(f"Mapping completed in {step_elapsed:.2f}s")
         for key, vertices in vertex_dict_mapped.items():
@@ -263,7 +279,7 @@ def run_projection(
         print("-" * 17)
         step_start = time.time()
         vertex_dict_fixed = ensure_continuous_cuts(
-            vertex_dict_mapped.copy(), subject, hemi
+            vertex_dict_mapped.copy(), subject, hemi, subjects_dir=subjects_dir
         )
         step_elapsed = time.time() - step_start
         print(f"Continuity fixing completed in {step_elapsed:.2f}s")
@@ -288,6 +304,7 @@ def run_projection(
                 subject,
                 hemi,
                 medial_wall_vertices=vertex_dict_fixed.get("mwall"),
+                subjects_dir=subjects_dir,
             )
             step_elapsed = time.time() - step_start
             print(f"Geodesic refinement completed in {step_elapsed:.2f}s")
@@ -302,12 +319,14 @@ def run_projection(
         else:
             print("\nGeodesic Refinement")
             print("-" * 19)
-            print("Skipped (--no-refine-geodesic)")
+            print(
+                "Skipped (continuity-only is the default; use --refine-geodesic to enable)"
+            )
 
         # Get subject surface data
         print("\nPatch Creation")
         print("-" * 14)
-        pts, polys = load_surface(subject, "inflated", hemi)
+        pts, polys = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
         print(f"Surface loaded: {len(pts)} vertices, {len(polys)} faces")
 
         # Fill holes in patch (detect and exclude hole boundary vertices)
@@ -442,7 +461,7 @@ def process_hemisphere(
     template_file=None,
     run_flatten=True,
     overwrite=False,
-    refine_geodesic=True,
+    refine_geodesic=False,
     backend=None,
     verbose=True,
     run_plot=True,
@@ -589,20 +608,16 @@ def process_hemisphere(
 # =============================================================================
 
 
-def cmd_default(args):
-    """Default command: full pipeline (project + flatten)."""
-    return cmd_run_full_pipeline(args)
-
-
 def cmd_run_full_pipeline(args):
     """Run the full pipeline: projection + flattening."""
     print("Starting Autoflatten Pipeline...")
 
-    # Check FreeSurfer environment (needed for projection)
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
+    # Check FreeSurfer environment (needed only for --backend freesurfer)
+    if args.backend == "freesurfer":
+        fs_check, env_vars = check_freesurfer_environment()
+        if not fs_check:
+            print("FreeSurfer environment is not properly set up. Exiting.")
+            return 1
 
     # Resolve subject directory
     subject_dir = os.path.abspath(args.subject_dir)
@@ -670,7 +685,7 @@ def cmd_run_full_pipeline(args):
                     args.template_file,
                     True,  # run_flatten
                     args.overwrite,
-                    not args.no_refine_geodesic,
+                    args.refine_geodesic,
                     args.backend,
                     True,  # verbose
                     True,  # run_plot
@@ -696,7 +711,7 @@ def cmd_run_full_pipeline(args):
                     args.template_file,
                     True,  # run_flatten
                     args.overwrite,
-                    not args.no_refine_geodesic,
+                    args.refine_geodesic,
                     args.backend,
                     True,  # verbose
                     True,  # run_plot
@@ -723,12 +738,6 @@ def cmd_run_full_pipeline(args):
 def cmd_project(args):
     """Run projection only (create patch file)."""
     print("Starting Autoflatten Projection...")
-
-    # Check FreeSurfer environment
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
 
     subject_dir = os.path.abspath(args.subject_dir)
     if not os.path.isdir(subject_dir):
@@ -762,7 +771,7 @@ def cmd_project(args):
                 output_dir=output_dir,
                 template_file=args.template_file,
                 overwrite=args.overwrite,
-                refine_geodesic=not args.no_refine_geodesic,
+                refine_geodesic=args.refine_geodesic,
                 verbose=True,
             )
             results[hemi] = patch_file
@@ -1015,9 +1024,10 @@ def add_projection_args(parser):
         help="Path to custom JSON template file defining cuts",
     )
     parser.add_argument(
-        "--no-refine-geodesic",
+        "--refine-geodesic",
         action="store_true",
-        help="Disable geodesic refinement of projected cuts",
+        help="Enable geodesic refinement of projected cuts (off by default; the "
+        "shipped pipeline is continuity-only, which gives lower distortion)",
     )
 
 
@@ -1037,14 +1047,36 @@ def add_pyflatten_args(parser):
     group.add_argument(
         "--k-ring",
         type=int,
-        default=7,
+        default=None,
         help="K-ring neighborhood size (default: 7)",
     )
     group.add_argument(
         "--n-neighbors",
         type=int,
-        default=12,
-        help="Neighbors per ring for angular sampling (default: 12)",
+        default=None,
+        help="Neighbors per ring for angular sampling (default: 12, or 6 with --fast)",
+    )
+    group.add_argument(
+        "--init",
+        dest="init_method",
+        choices=["tutte", "lscm", "freesurfer"],
+        default=None,
+        help="Initial 2D projection method: 'tutte' (default, flip-free harmonic "
+        "map), 'lscm' (least-squares conformal, not guaranteed flip-free), or "
+        "'freesurfer' (legacy normal-axis projection). Unset leaves the value from "
+        "--pyflatten-config, if any.",
+    )
+    group.add_argument(
+        "--neg-area",
+        action="store_true",
+        help="Run the initial negative-area-removal phase (off by default; only "
+        "useful with --init freesurfer)",
+    )
+    group.add_argument(
+        "--fast",
+        action="store_true",
+        help="Speed preset (robust_fast): 6 neighbors/ring and 7 line-search "
+        "points (~3x faster, slightly higher distortion)",
     )
     group.add_argument(
         "--print-every",
@@ -1071,7 +1103,8 @@ def add_pyflatten_args(parser):
     group.add_argument(
         "--skip-neg-area",
         action="store_true",
-        help="Skip negative area removal phase",
+        help="Skip the initial negative-area-removal phase. This is the default "
+        "behavior; the flag is retained for backward compatibility.",
     )
     group.add_argument(
         "--pyflatten-config",

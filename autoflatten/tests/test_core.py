@@ -2,11 +2,6 @@
 Tests for the core module.
 """
 
-import os
-import subprocess
-import tempfile
-from unittest.mock import MagicMock, call, patch
-
 import networkx as nx
 import numpy as np
 import pytest
@@ -16,13 +11,8 @@ from autoflatten.core import (
     ensure_continuous_cuts,
     fill_holes_in_patch,
     map_cuts_to_subject,
+    map_label_surface,
     refine_cuts_with_geodesic,
-)
-from autoflatten.freesurfer import is_freesurfer_available
-
-# Mark tests to skip if FreeSurfer is not available
-requires_freesurfer = pytest.mark.skipif(
-    not is_freesurfer_available(), reason="FreeSurfer is not installed or not in PATH"
 )
 
 
@@ -249,120 +239,200 @@ def test_ensure_continuous_cuts_with_disconnected_cut(
         assert nx.has_path(subgraph, v1, v2)
 
 
-@requires_freesurfer
-def test_map_cuts_to_subject_with_freesurfer():
-    """
-    Test map_cuts_to_subject with actual FreeSurfer.
+def test_ensure_continuous_cuts_custom_key_and_skips(
+    mock_surface_data_with_disconnected_cut, monkeypatch
+):
+    """Continuity repair applies to any cut key, but skips solid-region/internal keys.
 
-    This test is skipped if FreeSurfer is not available.
+    A custom ``relaxcut`` key (not one of the five shipped anatomical cuts) with two
+    disconnected vertices must be connected -- proving the cut list is no longer hardcoded.
+    A solid-region ``excluded`` key and an internal ``_hole_fill`` key must be left exactly
+    as-is (a 2D removed region is already one blob; repairing it is a meaningless no-op).
     """
-    # Create test vertex dictionary
+
+    def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
+        d = mock_surface_data_with_disconnected_cut
+        if surf_type == "inflated":
+            return d["vertices_inflated"], d["faces"]
+        elif surf_type == "fiducial":
+            return d["vertices_fiducial"], d["faces"]
+        raise ValueError(f"Unexpected surface type: {surf_type}")
+
+    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+
+    excluded = np.array([2, 6])  # solid-region key: must be untouched
+    # Internal bookkeeping key: must be untouched. Disconnected, so it would be
+    # repaired if the underscore skip were removed.
+    hole = np.array([0, 8])
     vertex_dict = {
-        "mwall": np.array([0, 1, 2]),
-        "cut1": np.array([3, 4, 5]),
+        "relaxcut": np.array([0, 8]),  # disconnected custom cut in one component
+        "excluded": excluded,
+        "_hole_fill": hole,
     }
 
-    # Run with actual FreeSurfer (this will be skipped if FreeSurfer is not available)
-    result = map_cuts_to_subject(vertex_dict, "fsaverage", "lh")
+    result = ensure_continuous_cuts(vertex_dict, "test_subject", "lh")
 
-    # Basic validation
-    assert isinstance(result, dict)
-    assert "mwall" in result
-    assert "cut1" in result
+    # Custom cut was repaired: original endpoints retained + connecting vertices added.
+    assert len(result["relaxcut"]) > 2
+    assert 0 in result["relaxcut"] and 8 in result["relaxcut"]
+
+    # Solid-region and internal keys were skipped entirely (unchanged).
+    np.testing.assert_array_equal(result["excluded"], excluded)
+    np.testing.assert_array_equal(result["_hole_fill"], hole)
 
 
-def test_map_cuts_to_subject_mocked():
+def test_ensure_continuous_cuts_custom_solid_keys(
+    mock_surface_data_with_disconnected_cut, monkeypatch
+):
+    """A caller-supplied ``solid_keys`` overrides the module default, not just adds to it.
+
+    A disconnected ``myregion`` key is declared solid via ``solid_keys={"myregion"}`` and
+    must be left untouched, while a ``relaxcut`` key (not in ``solid_keys``) in the same
+    dict is still repaired.
     """
-    Test map_cuts_to_subject with mocked FreeSurfer commands.
 
-    This test mocks the subprocess and FreeSurfer label functions to verify
-    that map_cuts_to_subject correctly interacts with FreeSurfer commands.
-    """
-    # Create test vertex dictionary
+    def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
+        d = mock_surface_data_with_disconnected_cut
+        if surf_type == "inflated":
+            return d["vertices_inflated"], d["faces"]
+        elif surf_type == "fiducial":
+            return d["vertices_fiducial"], d["faces"]
+        raise ValueError(f"Unexpected surface type: {surf_type}")
+
+    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+
+    myregion = np.array([0, 8])  # disconnected, but declared solid: must be untouched
     vertex_dict = {
-        "mwall": np.array([0, 1, 2]),
-        "cut1": np.array([3, 4, 5]),
-        "empty_cut": np.array([]),
+        "relaxcut": np.array([0, 8]),  # disconnected custom cut: still repaired
+        "myregion": myregion,
     }
 
-    # Mock the functions that interact with FreeSurfer
-    with (
-        patch("autoflatten.core.create_label_file") as mock_create_label,
-        patch("autoflatten.core.read_freesurfer_label") as mock_read_label,
-        patch("subprocess.run") as mock_subprocess,
-    ):
-        # Configure mocks
-        mock_create_label.return_value = "/tmp/temp_label.label"
-        mock_read_label.return_value = np.array([10, 11, 12])
-        mock_subprocess.return_value = MagicMock(returncode=0)
+    result = ensure_continuous_cuts(
+        vertex_dict, "test_subject", "lh", solid_keys={"myregion"}
+    )
 
-        # Run the function
-        result = map_cuts_to_subject(vertex_dict, "test_subject", "lh", "fsaverage")
+    # relaxcut is not in solid_keys, so it still gets continuity repair.
+    assert len(result["relaxcut"]) > 2
+    assert 0 in result["relaxcut"] and 8 in result["relaxcut"]
 
-        # Verify the results
-        assert isinstance(result, dict)
-        assert "mwall" in result
-        assert "cut1" in result
-        assert "empty_cut" in result
-
-        # Check mock calls
-        assert (
-            mock_create_label.call_count == 2
-        )  # Called for mwall and cut1, not for empty_cut
-        assert mock_read_label.call_count == 2
-        assert mock_subprocess.call_count == 2
-
-        # Verify first call to mri_label2label (for mwall)
-        first_call = mock_subprocess.call_args_list[0]
-        cmd = first_call[0][0]
-        assert "mri_label2label" in cmd
-        assert "--srcsubject" in cmd
-        assert "fsaverage" in cmd
-        assert "--trgsubject" in cmd
-        assert "test_subject" in cmd
-        assert "--hemi" in cmd
-        assert "lh" in cmd
-
-        # Check the mapped vertices for mwall
-        assert np.array_equal(result["mwall"], np.array([10, 11, 12]))
-
-        # Check that empty_cut is still empty
-        assert len(result["empty_cut"]) == 0
+    # myregion is declared solid via solid_keys and must be left exactly as-is.
+    np.testing.assert_array_equal(result["myregion"], myregion)
 
 
-def test_map_cuts_to_subject_error_handling():
-    """
-    Test error handling in map_cuts_to_subject.
+def _fib_sphere(n, radius=100.0, seed=0):
+    """Deterministic evenly spread points on a sphere (Fibonacci lattice)."""
+    i = np.arange(n) + 0.5
+    phi = np.arccos(1 - 2 * i / n)
+    golden = np.pi * (1 + 5**0.5)
+    theta = golden * i
+    xyz = np.stack(
+        [np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)],
+        axis=1,
+    )
+    return xyz * radius
 
-    This test verifies that the function properly handles errors from
-    subprocess calls and file operations.
-    """
-    # Create test vertex dictionary
+
+def test_map_label_surface_identity_sphere():
+    """Identity sphere mapping recovers the exact source label."""
+    sphere = _fib_sphere(500)
+    label = np.array([3, 7, 42, 128, 499])
+    mapped = map_label_surface(sphere, sphere, label)
+    assert set(mapped.tolist()) == set(label.tolist())
+
+
+def test_map_label_surface_empty_label():
+    """Mapping an empty label returns an empty int64 array."""
+    sphere = _fib_sphere(200)
+    mapped = map_label_surface(sphere, sphere, np.array([], dtype=int))
+    assert mapped.dtype == np.int64
+    assert mapped.size == 0
+
+
+def test_map_label_surface_union_superset_of_pull_and_push():
+    """union(pull, push) equals the exact union of pull-only and push-only passes."""
+    from scipy.spatial import cKDTree
+
+    src = _fib_sphere(300)
+    trg = _fib_sphere(450)
+    label = np.arange(0, 300, 7)
+
+    _, nearest_src = cKDTree(src).query(trg, k=1)
+    in_label = np.zeros(len(src), dtype=bool)
+    in_label[label] = True
+    pull = set(np.nonzero(in_label[nearest_src])[0].tolist())
+    _, push_idx = cKDTree(trg).query(src[label], k=1)
+    push = set(push_idx.tolist())
+
+    mapped = set(map_label_surface(src, trg, label).tolist())
+    assert pull <= mapped and push <= mapped
+    assert mapped == (pull | push)
+
+
+def test_map_cuts_to_subject_kdtree_and_empty_cut():
+    """map_cuts_to_subject maps multiple cuts deterministically and preserves empty cuts."""
+    src = _fib_sphere(300)
+    trg = _fib_sphere(400)
     vertex_dict = {
-        "mwall": np.array([0, 1, 2]),
-        "cut1": np.array([3, 4, 5]),
+        "mwall": np.arange(100, 200),
+        "cut1": np.arange(0, 300, 5),
+        "empty_cut": np.array([], dtype=np.int64),
     }
 
-    # Test subprocess error
-    with (
-        patch("autoflatten.core.create_label_file") as mock_create_label,
-        patch("subprocess.run") as mock_subprocess,
-    ):
-        # Configure mocks
-        mock_create_label.return_value = "/tmp/temp_label.label"
-        mock_subprocess.side_effect = subprocess.CalledProcessError(
-            cmd=["mri_label2label"], returncode=1, output=b"", stderr=b"Test error"
-        )
+    res1 = map_cuts_to_subject(
+        vertex_dict, "sub-01", "lh", "fsaverage", src_sphere=src, trg_sphere=trg
+    )
+    res2 = map_cuts_to_subject(
+        vertex_dict, "sub-01", "lh", "fsaverage", src_sphere=src, trg_sphere=trg
+    )
 
-        # Run the function
-        result = map_cuts_to_subject(vertex_dict, "test_subject", "lh", "fsaverage")
+    assert set(res1.keys()) == {"mwall", "cut1", "empty_cut"}
+    np.testing.assert_array_equal(res1["mwall"], res2["mwall"])
+    np.testing.assert_array_equal(res1["cut1"], res2["cut1"])
+    assert len(res1["mwall"]) > 0
+    assert len(res1["cut1"]) > 0
+    assert res1["empty_cut"].dtype == np.int64
+    assert len(res1["empty_cut"]) == 0
 
-        # Verify that we get empty arrays for the cuts due to the error
-        assert isinstance(result, dict)
-        assert "mwall" in result
-        assert "cut1" in result
-        assert len(result["mwall"]) == 0
-        assert len(result["cut1"]) == 0
+
+def test_map_cuts_to_subject_resolves_freesurfer_home_and_missing_error(
+    tmp_path, monkeypatch
+):
+    """Finds target in study_dir and fsaverage in FREESURFER_HOME/subjects; errors clearly if missing."""
+    import nibabel as nib
+
+    study_dir = tmp_path / "study_subjects"
+    fs_home = tmp_path / "freesurfer_home"
+    trg_surf = study_dir / "sub-01" / "surf"
+    src_surf = fs_home / "subjects" / "fsaverage" / "surf"
+    trg_surf.mkdir(parents=True)
+    src_surf.mkdir(parents=True)
+
+    sphere_src = _fib_sphere(120)
+    sphere_trg = _fib_sphere(160)
+    dummy_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    nib.freesurfer.write_geometry(
+        str(src_surf / "lh.sphere.reg"), sphere_src, dummy_faces
+    )
+    nib.freesurfer.write_geometry(
+        str(trg_surf / "lh.sphere.reg"), sphere_trg, dummy_faces
+    )
+
+    monkeypatch.delenv("SUBJECTS_DIR", raising=False)
+    monkeypatch.setenv("FREESURFER_HOME", str(fs_home))
+
+    vd = {"mwall": np.array([1, 5, 10]), "cut1": np.array([20, 30])}
+    res = map_cuts_to_subject(vd, "sub-01", "lh", subjects_dir=str(study_dir))
+    np.testing.assert_array_equal(
+        res["mwall"], map_label_surface(sphere_src, sphere_trg, vd["mwall"])
+    )
+    np.testing.assert_array_equal(
+        res["cut1"], map_label_surface(sphere_src, sphere_trg, vd["cut1"])
+    )
+
+    # Without FREESURFER_HOME or study_dir/fsaverage, FileNotFoundError lists checked paths
+    monkeypatch.delenv("FREESURFER_HOME", raising=False)
+    with pytest.raises(FileNotFoundError, match=r"fsaverage.*lh\.sphere\.reg"):
+        map_cuts_to_subject(vd, "sub-01", "lh", subjects_dir=str(study_dir))
 
 
 @pytest.fixture
@@ -474,9 +544,9 @@ def test_refine_cuts_no_mwall_border(mock_grid_surface, monkeypatch):
     mwall_border = {5, 6, 7, 8, 9}
     has_mwall_connection = any(v in mwall_border for v in cut_vertices)
 
-    assert has_mwall_connection, (
-        f"Refined cut {list(cut_vertices)} does not connect to medial wall border"
-    )
+    assert (
+        has_mwall_connection
+    ), f"Refined cut {list(cut_vertices)} does not connect to medial wall border"
 
 
 def test_refine_cuts_does_not_modify_input(mock_grid_surface, monkeypatch):
@@ -502,9 +572,9 @@ def test_refine_cuts_does_not_modify_input(mock_grid_surface, monkeypatch):
     )
 
     # Input should be unchanged
-    assert np.array_equal(vertex_dict["calcarine"], original_calcarine), (
-        "Input vertex_dict was modified in-place"
-    )
+    assert np.array_equal(
+        vertex_dict["calcarine"], original_calcarine
+    ), "Input vertex_dict was modified in-place"
 
     # Result should be a different object
     assert result is not vertex_dict
@@ -687,14 +757,14 @@ def test_fill_holes_in_patch_with_tjunction():
     # This mesh has T-junctions at vertices where the horizontal bar meets
     # the vertical bars. The T-junction detection should find and exclude them.
     # Key assertion: T-junction vertices should be detected
-    assert len(result) > 0, (
-        "Expected T-junction vertices to be detected in H-shaped mesh"
-    )
+    assert (
+        len(result) > 0
+    ), "Expected T-junction vertices to be detected in H-shaped mesh"
     # The T-junctions are at the connection points
     possible_tjunctions = {4, 5, 6, 8, 9}
-    assert result & possible_tjunctions, (
-        f"Expected some T-junction vertices from {possible_tjunctions}, got {result}"
-    )
+    assert (
+        result & possible_tjunctions
+    ), f"Expected some T-junction vertices from {possible_tjunctions}, got {result}"
 
 
 def test_fill_holes_in_patch_simple_hole():
@@ -728,6 +798,6 @@ def test_fill_holes_in_patch_simple_hole():
     inner_ring = {6, 7, 8}
     assert len(result) > 0, "Expected hole to be detected in annulus mesh"
     # The result should include at least some inner ring vertices
-    assert result & inner_ring, (
-        f"Expected inner ring vertices {inner_ring} to be in result, got {result}"
-    )
+    assert (
+        result & inner_ring
+    ), f"Expected inner ring vertices {inner_ring} to be in result, got {result}"
