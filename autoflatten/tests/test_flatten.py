@@ -3104,8 +3104,8 @@ class TestCoarseToFine:
         assert cfg_d.line_search.n_coarse_steps == 15
         assert cfg_d.distance_optimal_scale.n_sources == 200
         assert cfg_d.final_negative_area_removal.min_area_pct == 0.0
-        assert cfg_d.final_negative_area_removal.base_averages == 8
-        assert cfg_d.final_negative_area_removal.l_dist_ratios == [1e-3, 1e-1]
+        assert cfg_d.final_negative_area_removal.base_averages == 16
+        assert cfg_d.final_negative_area_removal.l_dist_ratios == [1e-5, 1e-3, 1e-2, 1e-1]
         assert [p.name for p in cfg_d.phases] == ["epoch_2", "epoch_3"]
 
         cfg_f = FlattenConfig.coarse_to_fine_fast(verbose=False)
@@ -3114,8 +3114,8 @@ class TestCoarseToFine:
         assert cfg_f.line_search.n_coarse_steps == 7
         assert cfg_f.distance_optimal_scale.n_sources == 80
         assert cfg_f.final_negative_area_removal.min_area_pct == 0.0
-        assert cfg_f.final_negative_area_removal.base_averages == 8
-        assert cfg_f.final_negative_area_removal.l_dist_ratios == [1e-3, 1e-1]
+        assert cfg_f.final_negative_area_removal.base_averages == 16
+        assert cfg_f.final_negative_area_removal.l_dist_ratios == [1e-5, 1e-3, 1e-2, 1e-1]
         assert [p.name for p in cfg_f.phases] == ["epoch_3"]
 
         reloaded = FlattenConfig.from_json(cfg_d.to_json())

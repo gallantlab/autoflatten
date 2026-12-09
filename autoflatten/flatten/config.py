@@ -519,9 +519,9 @@ class FlattenConfig:
             line_search=LineSearchConfig(n_coarse_steps=15),
             final_negative_area_removal=FinalNegativeAreaRemovalConfig(
                 enabled=True,
-                base_averages=8,
-                l_dist_ratios=[1e-3, 1e-1],
-                iters_per_level=25,
+                base_averages=16,
+                l_dist_ratios=[1e-5, 1e-3, 1e-2, 1e-1],
+                iters_per_level=20,
                 min_area_pct=0.0,
             ),
             distance_optimal_scale=DistanceOptimalScaleConfig(
@@ -557,9 +557,9 @@ class FlattenConfig:
             line_search=LineSearchConfig(n_coarse_steps=7),
             final_negative_area_removal=FinalNegativeAreaRemovalConfig(
                 enabled=True,
-                base_averages=8,
-                l_dist_ratios=[1e-3, 1e-1],
-                iters_per_level=20,
+                base_averages=16,
+                l_dist_ratios=[1e-5, 1e-3, 1e-2, 1e-1],
+                iters_per_level=15,
                 min_area_pct=0.0,
             ),
             distance_optimal_scale=DistanceOptimalScaleConfig(
