@@ -157,6 +157,21 @@ class TestPyflattenBackendConfigResolution:
             fast = self._capture_config(tmpdir, n_coarse_steps=7)
             assert fast.line_search.n_coarse_steps == 7
 
+    def test_print_every_defaults_and_config_preservation(self):
+        """``print_every`` defaults to FlattenConfig (100) and respects config JSON."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            assert self._capture_config(tmpdir).print_every == 100
+            config_path = self._config_file(tmpdir, print_every=25)
+            assert (
+                self._capture_config(tmpdir, config_path=config_path).print_every == 25
+            )
+            assert (
+                self._capture_config(
+                    tmpdir, config_path=config_path, print_every=1
+                ).print_every
+                == 1
+            )
+
 
 class TestFreeSurferBackend:
     """Tests for the FreeSurferBackend class."""

@@ -2874,9 +2874,29 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
             n_coarse_steps=5,
         )
 
+        uv_multi_zero_print = run_smoothed_optimization(
+            uv_init,
+            lambda_d=1.0,
+            lambda_a=1.0,
+            smoothing_schedule=[4, 0],
+            neighbors_jax=nb_j,
+            targets_jax=tgt_j,
+            mask_jax=msk_j,
+            faces_jax=faces_j,
+            smooth_neighbors_jax=snb_j,
+            smooth_mask_jax=smsk_j,
+            smooth_counts_jax=scnt_j,
+            avg_nbrs=avg_nbrs,
+            iters_per_level=4,
+            print_every=0,
+            verbose=True,
+            n_coarse_steps=5,
+        )
+
         assert np.all(np.isfinite(uv_step))
         np.testing.assert_allclose(uv_multi_quiet, uv_step, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(uv_multi_verbose, uv_step, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(uv_multi_zero_print, uv_step, rtol=1e-5, atol=1e-5)
 
     def test_remove_negative_area_single_vs_multi_step_parity(self):
         from autoflatten.flatten.algorithm import (
@@ -2988,11 +3008,31 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
             orig_area=16.0,
         )
 
+        uv_zero_print = remove_negative_area(
+            uv_flipped,
+            nb_j,
+            tgt_j,
+            msk_j,
+            faces_j,
+            snb_j,
+            smsk_j,
+            scnt_j,
+            compute_energies_fn,
+            grad_jd_fn,
+            grad_ja_fn,
+            avg_nbrs,
+            nar_cfg,
+            n_coarse_steps=5,
+            print_every=0,
+            verbose=True,
+        )
+
         assert int(count_flipped_triangles(jnp.asarray(uv_step), faces_j)) < int(
             count_flipped_triangles(jnp.asarray(uv_flipped), faces_j)
         )
         np.testing.assert_allclose(uv_multi_quiet, uv_step, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(uv_multi_verbose, uv_step, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(uv_zero_print, uv_step, rtol=1e-5, atol=1e-5)
         assert np.all(np.isfinite(uv_scaled))
 
     def test_surface_flattener_end_to_end_pipeline(self, tmp_path):

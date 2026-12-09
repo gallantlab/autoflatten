@@ -1081,8 +1081,9 @@ def add_pyflatten_args(parser):
     group.add_argument(
         "--print-every",
         type=int,
-        default=1,
-        help="Print progress every N iterations (default: 1 = every iteration)",
+        default=None,
+        help="Print progress every N iterations (default: 100, or value from "
+        "--pyflatten-config; use 1 for per-iteration logging)",
     )
     group.add_argument(
         "--skip-phase",

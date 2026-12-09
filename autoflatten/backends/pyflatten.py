@@ -71,7 +71,7 @@ class PyflattenBackend(FlattenBackend):
         n_jobs: int = -1,
         cache_distances: bool = False,
         tqdm_position: int = 0,
-        print_every: int = 1,
+        print_every: Optional[int] = None,
         snapshot_path: Optional[str] = None,
         snapshot_every: int = 10,
         **kwargs,
@@ -123,8 +123,10 @@ class PyflattenBackend(FlattenBackend):
             Whether to cache computed k-ring distances
         tqdm_position : int
             Position of tqdm progress bar (for stacking bars in parallel execution)
-        print_every : int
-            Print progress every N iterations (default: 1 = every iteration)
+        print_every : int, optional
+            Print progress every N iterations. If None, uses the config default
+            (100), keeping batched XLA multi-step execution active and
+            preserving any value from ``config_path``.
         snapshot_path : str, optional
             If provided, save intermediate UV snapshots to this ``.npz``
             file for animation. See :class:`autoflatten.animation.SnapshotCollector`.
@@ -161,7 +163,8 @@ class PyflattenBackend(FlattenBackend):
         config.kring.k_ring = k_ring
         config.kring.n_neighbors_per_ring = n_neighbors_per_ring
         config.verbose = verbose
-        config.print_every = print_every
+        if print_every is not None:
+            config.print_every = print_every
         if init_method is not None:
             config.init_method = init_method
         if n_coarse_steps is not None:

@@ -123,7 +123,7 @@ class TestArgumentParsers:
         # defaults (7 / 12, or 6 with --fast).
         assert args.k_ring is None
         assert args.n_neighbors is None
-        assert args.print_every == 1
+        assert args.print_every is None
         assert args.skip_phase is None
         assert args.skip_spring_smoothing is False
         assert args.skip_neg_area is False

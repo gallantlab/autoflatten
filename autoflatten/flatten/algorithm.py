@@ -1299,7 +1299,7 @@ def run_smoothed_optimization(
     total_small = 0.0
     start_time = time.time()
 
-    use_single_step = snapshot_callback is not None or (verbose and print_every <= 1)
+    use_single_step = snapshot_callback is not None or (verbose and print_every == 1)
 
     if verbose:
         print(
@@ -1346,7 +1346,9 @@ def run_smoothed_optimization(
                         total_small = max(0, total_small - 0.25)
                         nsmall = 0
 
-                should_print = verbose and (iteration % print_every == 0 or i == 0)
+                should_print = verbose and (
+                    (print_every > 0 and iteration % print_every == 0) or i == 0
+                )
                 if should_print:
                     print(
                         f"{iteration:5d} {n_avg:6d} {current_sse:12.4f} {float(J_d):10.4f} "
@@ -1392,9 +1394,11 @@ def run_smoothed_optimization(
                 if verbose:
                     if first_in_level:
                         chunk = 1
-                    else:
+                    elif print_every > 0:
                         until_print = print_every - (iteration % print_every)
                         chunk = min(remaining, until_print)
+                    else:
+                        chunk = remaining
                 else:
                     chunk = remaining
 
@@ -1438,7 +1442,10 @@ def run_smoothed_optimization(
                 if (
                     verbose
                     and steps_done_i > 0
-                    and (first_in_level or iteration % print_every == 0)
+                    and (
+                        first_in_level
+                        or (print_every > 0 and iteration % print_every == 0)
+                    )
                 ):
                     n_flipped, pct_err = bundle.stats(uv)
                     print(
@@ -1616,7 +1623,7 @@ def remove_negative_area(
     use_single_step = (
         orig_area is not None
         or snapshot_callback is not None
-        or (verbose and print_every <= 1)
+        or (verbose and print_every == 1)
     )
     smoothing_schedule = make_schedule(config.base_averages)
 
@@ -1688,7 +1695,7 @@ def remove_negative_area(
                             total_small = max(0, total_small - 0.25)
                             nsmall = 0
 
-                    if verbose and iteration % print_every == 0:
+                    if verbose and print_every > 0 and iteration % print_every == 0:
                         print(
                             f"  {iteration:5d} {n_avg:6d} {float(J_d):10.4f} "
                             f"{float(J_a):10.4f} {rel_change:10.2e} {alpha_val:10.2e} "
@@ -1712,7 +1719,7 @@ def remove_negative_area(
             else:
                 remaining = config.iters_per_level
                 while remaining > 0:
-                    if verbose:
+                    if verbose and print_every > 0:
                         until_print = print_every - (iteration % print_every)
                         chunk = min(remaining, until_print)
                     else:
@@ -1756,7 +1763,12 @@ def remove_negative_area(
                     old_sse = float(old_sse_j) if bool(has_old_sse_j) else None
                     stop_reason = int(stop_reason_j)
 
-                    if verbose and steps_done_i > 0 and iteration % print_every == 0:
+                    if (
+                        verbose
+                        and steps_done_i > 0
+                        and print_every > 0
+                        and iteration % print_every == 0
+                    ):
                         n_flipped, pct_err = bundle.stats(uv)
                         print(
                             f"  {iteration:5d} {n_avg:6d} {float(last_jd_j):10.4f} "
