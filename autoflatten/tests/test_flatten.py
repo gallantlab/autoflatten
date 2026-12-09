@@ -487,9 +487,9 @@ class TestRemoveSmallComponents:
             )
 
         # Medium component not removed (too big), warning logged
-        assert "secondary" in caplog.text.lower(), (
-            "Expected warning about secondary component"
-        )
+        assert (
+            "secondary" in caplog.text.lower()
+        ), "Expected warning about secondary component"
         assert len(new_verts) == len(vertices), "Medium component should not be removed"
 
     def test_raises_topology_error_for_large_secondary(self):
@@ -1153,9 +1153,9 @@ class TestBoundaryVertexPreservation:
             flattener.load_data(patch_path, surface_path)
 
             # Verify is_border was stored
-            assert hasattr(flattener, "is_border"), (
-                "SurfaceFlattener should have is_border attribute"
-            )
+            assert hasattr(
+                flattener, "is_border"
+            ), "SurfaceFlattener should have is_border attribute"
             assert flattener.is_border is not None, "is_border should not be None"
 
             # Create output UV (just use XY coordinates as simple "flat" result)
@@ -1378,21 +1378,27 @@ class TestGetKRing:
 
         # Verify specific adjacencies based on mesh topology
         # Vertex 0: adjacent to 1 (shared edge) and 2 (shared edge)
-        assert set(k_rings[0]) == {1, 2}, (
-            f"Vertex 0 should be adjacent to {{1, 2}}, got {set(k_rings[0])}"
-        )
+        assert set(k_rings[0]) == {
+            1,
+            2,
+        }, f"Vertex 0 should be adjacent to {{1, 2}}, got {set(k_rings[0])}"
         # Vertex 1: adjacent to 0, 2 (from face [0,1,2]) and 3 (from face [1,3,2])
-        assert set(k_rings[1]) == {0, 2, 3}, (
-            f"Vertex 1 should be adjacent to {{0, 2, 3}}, got {set(k_rings[1])}"
-        )
+        assert set(k_rings[1]) == {
+            0,
+            2,
+            3,
+        }, f"Vertex 1 should be adjacent to {{0, 2, 3}}, got {set(k_rings[1])}"
         # Vertex 2: adjacent to 0, 1 (from face [0,1,2]) and 3 (from face [1,3,2])
-        assert set(k_rings[2]) == {0, 1, 3}, (
-            f"Vertex 2 should be adjacent to {{0, 1, 3}}, got {set(k_rings[2])}"
-        )
+        assert set(k_rings[2]) == {
+            0,
+            1,
+            3,
+        }, f"Vertex 2 should be adjacent to {{0, 1, 3}}, got {set(k_rings[2])}"
         # Vertex 3: adjacent to 1 and 2 (from face [1,3,2])
-        assert set(k_rings[3]) == {1, 2}, (
-            f"Vertex 3 should be adjacent to {{1, 2}}, got {set(k_rings[3])}"
-        )
+        assert set(k_rings[3]) == {
+            1,
+            2,
+        }, f"Vertex 3 should be adjacent to {{1, 2}}, got {set(k_rings[3])}"
 
     def test_2_ring_includes_more_vertices(self, triangle_strip_mesh):
         """Test that 2-ring includes more vertices than 1-ring."""
@@ -1430,17 +1436,17 @@ class TestSelectAngularSamples:
         selected = select_angular_samples(angles, n_samples=8)
 
         # With uniform distribution, should get exactly 8 samples
-        assert len(selected) == 8, (
-            f"Expected 8 samples from 16 uniform angles, got {len(selected)}"
-        )
+        assert (
+            len(selected) == 8
+        ), f"Expected 8 samples from 16 uniform angles, got {len(selected)}"
         # Selected indices should be valid
-        assert all(0 <= idx < 16 for idx in selected), (
-            f"Selected indices out of range: {selected}"
-        )
+        assert all(
+            0 <= idx < 16 for idx in selected
+        ), f"Selected indices out of range: {selected}"
         # No duplicates
-        assert len(set(selected)) == len(selected), (
-            f"Selected indices contain duplicates: {selected}"
-        )
+        assert len(set(selected)) == len(
+            selected
+        ), f"Selected indices contain duplicates: {selected}"
 
     def test_empty_input(self):
         """Test with empty input returns empty array of correct type."""
@@ -1449,9 +1455,9 @@ class TestSelectAngularSamples:
         angles = np.array([])
         selected = select_angular_samples(angles, n_samples=8)
 
-        assert isinstance(selected, np.ndarray), (
-            f"Expected ndarray, got {type(selected)}"
-        )
+        assert isinstance(
+            selected, np.ndarray
+        ), f"Expected ndarray, got {type(selected)}"
         assert len(selected) == 0, f"Expected empty array, got {len(selected)} elements"
 
 
@@ -1470,9 +1476,9 @@ class TestAngularKernelParity:
                 angles = rng.uniform(-np.pi, np.pi, size=m)
                 exp = select_angular_samples(angles, n_samples=n_samples)
                 got = _select_angular_samples_njit(angles, n_samples)
-                assert np.array_equal(np.asarray(exp), np.asarray(got)), (
-                    f"m={m} n={n_samples}: {exp} vs {got}"
-                )
+                assert np.array_equal(
+                    np.asarray(exp), np.asarray(got)
+                ), f"m={m} n={n_samples}: {exp} vs {got}"
 
     def _small_mesh(self):
         # A subdivided plane with a little z-relief so tangent frames are nontrivial.
@@ -1847,12 +1853,12 @@ class TestLimitedDijkstra:
 
         # Vertex 0 is at (0,0,0), vertex 1 at (1,0,0), vertex 2 at (0,1,0)
         # Direct distance 0->1 = 1.0, 0->2 = 1.0
-        assert np.isclose(distances[0], 1.0, rtol=1e-5), (
-            f"Distance to vertex 1 should be 1.0, got {distances[0]}"
-        )
-        assert np.isclose(distances[1], 1.0, rtol=1e-5), (
-            f"Distance to vertex 2 should be 1.0, got {distances[1]}"
-        )
+        assert np.isclose(
+            distances[0], 1.0, rtol=1e-5
+        ), f"Distance to vertex 1 should be 1.0, got {distances[0]}"
+        assert np.isclose(
+            distances[1], 1.0, rtol=1e-5
+        ), f"Distance to vertex 2 should be 1.0, got {distances[1]}"
 
     def test_empty_k_ring_returns_empty(self, simple_quad_mesh):
         """Test that empty k_ring returns empty array."""
@@ -1864,9 +1870,9 @@ class TestLimitedDijkstra:
         k_ring = np.array([], dtype=np.int64)
         distances = _limited_dijkstra(0, k_ring, graph, correction=1.0)
 
-        assert len(distances) == 0, (
-            f"Expected empty array, got {len(distances)} elements"
-        )
+        assert (
+            len(distances) == 0
+        ), f"Expected empty array, got {len(distances)} elements"
 
     def test_correction_factor_applied(self, simple_quad_mesh):
         """Test that correction factor is applied as a divisor.
@@ -1888,9 +1894,9 @@ class TestLimitedDijkstra:
 
         # Correction is a divisor: result = dist / correction
         expected = dist_no_corr[0] / 2.0
-        assert np.isclose(dist_with_corr[0], expected, rtol=1e-5), (
-            f"Expected corrected distance {expected}, got {dist_with_corr[0]}"
-        )
+        assert np.isclose(
+            dist_with_corr[0], expected, rtol=1e-5
+        ), f"Expected corrected distance {expected}, got {dist_with_corr[0]}"
 
 
 # =============================================================================
@@ -1962,12 +1968,12 @@ class TestInvalidInputHandling:
 
         total_area, neg_area = compute_2d_areas(uv, faces)
 
-        assert np.isclose(float(total_area), 0.5), (
-            f"Expected area 0.5 for unit right triangle, got {float(total_area)}"
-        )
-        assert np.isclose(float(neg_area), 0.0), (
-            f"Expected no negative area for CCW triangle, got {float(neg_area)}"
-        )
+        assert np.isclose(
+            float(total_area), 0.5
+        ), f"Expected area 0.5 for unit right triangle, got {float(total_area)}"
+        assert np.isclose(
+            float(neg_area), 0.0
+        ), f"Expected no negative area for CCW triangle, got {float(neg_area)}"
 
 
 # =============================================================================
@@ -2011,9 +2017,9 @@ class TestFlippedTriangleMesh:
 
         # One triangle has positive area (~0.5), one has negative (~0.5)
         # Total absolute area should be ~1.0, negative area should be ~0.5
-        assert float(neg_area) > 0.4, (
-            f"Expected significant negative area from flipped triangle, got {float(neg_area)}"
-        )
+        assert (
+            float(neg_area) > 0.4
+        ), f"Expected significant negative area from flipped triangle, got {float(neg_area)}"
 
     def test_area_energy_higher_with_flip(
         self, mesh_with_flipped_triangle, simple_quad_mesh
@@ -2114,14 +2120,14 @@ class TestIsolatedVertexMesh:
         neighbors, mask, counts = prepare_smoothing_data(faces, len(vertices))
 
         # Isolated vertex should have count=1 (degree 0 + 1)
-        assert counts[3] == 1, (
-            f"Isolated vertex should have count=1 (degree+1), got {counts[3]}"
-        )
+        assert (
+            counts[3] == 1
+        ), f"Isolated vertex should have count=1 (degree+1), got {counts[3]}"
 
         # Isolated vertex should have all-False mask (no valid neighbors)
-        assert not mask[3].any(), (
-            "Isolated vertex should have no valid neighbors in mask"
-        )
+        assert not mask[
+            3
+        ].any(), "Isolated vertex should have no valid neighbors in mask"
 
     def test_get_vertices_with_negative_area_ignores_isolated(
         self, mesh_with_isolated_vertex
@@ -2150,12 +2156,12 @@ class TestIsolatedVertexMesh:
 
         # Single CCW triangle with vertices at (0,0), (1,0), (0.5, 1)
         # Area = 0.5 * |1 * 1 - 0 * 0.5| = 0.5
-        assert np.isclose(float(total_area), 0.5, atol=0.01), (
-            f"Expected area ~0.5 for single triangle, got {float(total_area)}"
-        )
-        assert np.isclose(float(neg_area), 0.0), (
-            f"Expected no negative area, got {float(neg_area)}"
-        )
+        assert np.isclose(
+            float(total_area), 0.5, atol=0.01
+        ), f"Expected area ~0.5 for single triangle, got {float(total_area)}"
+        assert np.isclose(
+            float(neg_area), 0.0
+        ), f"Expected no negative area, got {float(neg_area)}"
 
 
 def _grid_patch(n=8):
@@ -2391,3 +2397,315 @@ class TestSurfaceFlattenerInitialProjectionDispatch:
         # orig_area left at its __init__ default of None (load_data not called).
         with pytest.raises(RuntimeError, match="load_data"):
             flattener.initial_projection()
+
+
+class TestChunkedKRingParity:
+    """Parity tests for chunked Numba k-ring kernels and padded outputs."""
+
+    def test_get_rings_by_level_numba_chunk_parity(self):
+        from autoflatten.flatten.distance import (
+            _build_adj_csr,
+            _get_rings_by_level_numba,
+            get_rings_by_level,
+        )
+
+        verts, faces = _grid_patch(8)
+        n_v = len(verts)
+        k = 3
+        adj_flat, adj_offsets = _build_adj_csr(faces, n_v)
+        py_rings = get_rings_by_level(faces, n_v, k)
+
+        for n_chunks in (1, 4):
+            rings_flat, level_offsets = _get_rings_by_level_numba(
+                adj_flat, adj_offsets, k, n_chunks
+            )
+            for v in range(n_v):
+                for lvl in range(k):
+                    got = np.sort(
+                        rings_flat[level_offsets[v, lvl] : level_offsets[v, lvl + 1]]
+                    )
+                    np.testing.assert_array_equal(got, py_rings[v][lvl])
+
+    def test_return_padded_matches_prepare_metric_data(self):
+        from autoflatten.flatten.distance import (
+            compute_kring_geodesic_distances,
+            compute_kring_geodesic_distances_angular,
+        )
+        from autoflatten.flatten.energy import prepare_metric_data
+
+        verts, faces = _grid_patch(8)
+
+        nb_list, d_list = compute_kring_geodesic_distances(
+            verts, faces, k=3, use_numba=True
+        )
+        nb_pad, d_pad, m_pad, tot = compute_kring_geodesic_distances(
+            verts, faces, k=3, use_numba=True, return_padded=True
+        )
+        exp_nb, exp_d, exp_m = prepare_metric_data(nb_list, d_list)
+        assert tot == int(exp_m.sum())
+        np.testing.assert_array_equal(m_pad, exp_m)
+        np.testing.assert_array_equal(nb_pad[m_pad], exp_nb[exp_m])
+        np.testing.assert_allclose(d_pad[m_pad], exp_d[exp_m], rtol=1e-12, atol=1e-12)
+
+        ang_nb_list, ang_d_list = compute_kring_geodesic_distances_angular(
+            verts, faces, k=3, n_samples_per_ring=6, use_numba=True
+        )
+        ang_nb_pad, ang_d_pad, ang_m_pad, ang_tot = (
+            compute_kring_geodesic_distances_angular(
+                verts,
+                faces,
+                k=3,
+                n_samples_per_ring=6,
+                use_numba=True,
+                return_padded=True,
+            )
+        )
+        exp_ang_nb, exp_ang_d, exp_ang_m = prepare_metric_data(ang_nb_list, ang_d_list)
+        assert ang_tot == int(exp_ang_m.sum())
+        np.testing.assert_array_equal(ang_m_pad, exp_ang_m)
+        np.testing.assert_array_equal(ang_nb_pad[ang_m_pad], exp_ang_nb[exp_ang_m])
+        np.testing.assert_allclose(
+            ang_d_pad[ang_m_pad], exp_ang_d[exp_ang_m], rtol=1e-12, atol=1e-12
+        )
+
+
+class TestUndirectedMetricEdgesParity:
+    """Parity tests for deduplicated undirected metric energy, grad, and %err."""
+
+    def test_energy_grad_and_error_parity(self):
+        import jax
+        from autoflatten.flatten.algorithm import _compute_distance_error_jit
+        from autoflatten.flatten.energy import (
+            compute_metric_energy,
+            prepare_undirected_metric_edges,
+        )
+
+        # Include a one-way pair (0->1), a symmetric pair (1<->2), a masked slot,
+        # and a zero-target edge (3->4).
+        neighbors = np.array(
+            [
+                [1, 3, 0],
+                [2, 0, 0],
+                [1, 0, 0],
+                [4, 0, 0],
+                [0, 0, 0],
+            ],
+            dtype=np.int32,
+        )
+        targets = np.array(
+            [
+                [1.2, 0.9, 0.0],
+                [0.8, 0.0, 0.0],
+                [0.8, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        mask = np.array(
+            [
+                [True, True, False],
+                [True, False, False],
+                [True, False, False],
+                [True, False, False],
+                [False, False, False],
+            ],
+            dtype=bool,
+        )
+        uv = jnp.array(
+            [[0.0, 0.0], [1.0, 0.2], [1.9, 0.5], [0.4, 1.1], [0.9, 1.3]],
+            dtype=jnp.float32,
+        )
+
+        eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
+            neighbors, targets, mask
+        )
+        eu_j, ev_j = jnp.asarray(eu), jnp.asarray(ev)
+        et_j, ew_j = jnp.asarray(et), jnp.asarray(ew)
+        err_w_j = jnp.asarray(err_w)
+
+        def undir_jd(u):
+            diff = u[ev_j] - u[eu_j]
+            dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
+            return jnp.sum(ew_j * (dists - et_j) ** 2)
+
+        nbr_j, tgt_j, msk_j = (
+            jnp.asarray(neighbors),
+            jnp.asarray(targets),
+            jnp.asarray(mask),
+        )
+        e_pad, g_pad = jax.value_and_grad(compute_metric_energy)(
+            uv, nbr_j, tgt_j, msk_j
+        )
+        e_und, g_und = jax.value_and_grad(undir_jd)(uv)
+
+        assert float(e_und) == pytest.approx(float(e_pad), rel=1e-6, abs=1e-6)
+        np.testing.assert_allclose(g_und, g_pad, rtol=1e-6, atol=1e-6)
+
+        diff = uv[ev_j] - uv[eu_j]
+        dists = jnp.sqrt(jnp.sum(diff * diff, axis=1))
+        pct_und = 100.0 * float(jnp.sum(err_w_j * jnp.abs(dists - et_j))) / tot_err
+        pct_pad = float(_compute_distance_error_jit(uv, nbr_j, tgt_j, msk_j))
+        assert pct_und == pytest.approx(pct_pad, rel=1e-5, abs=1e-5)
+
+    def test_empty_mask_returns_empty_edges(self):
+        from autoflatten.flatten.energy import prepare_undirected_metric_edges
+
+        neighbors = np.zeros((4, 2), dtype=np.int32)
+        targets = np.zeros((4, 2), dtype=np.float32)
+        mask = np.zeros((4, 2), dtype=bool)
+        eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
+            neighbors, targets, mask
+        )
+        assert len(eu) == len(ev) == len(et) == len(ew) == len(err_w) == 0
+        assert tot_err == 0.0
+
+
+class TestCompactGradientSmoothingParity:
+    """Parity tests for compact-adjacency gradient smoothing with overflow."""
+
+    def test_compact_matches_padded_across_iters(self):
+        from autoflatten.flatten.energy import (
+            prepare_compact_smoothing_data,
+            prepare_smoothing_data,
+            smooth_gradient,
+            smooth_gradient_compact,
+        )
+
+        verts, faces = _grid_patch(8)
+        n_v = len(verts)
+        s_nb, s_msk, s_cnt = prepare_smoothing_data(faces, n_v)
+        # Force cap_degree=3 so degree-6 interior grid vertices spill into overflow
+        bn, bm, od, on, cnt = prepare_compact_smoothing_data(faces, n_v, cap_degree=3)
+        assert len(od) > 0
+
+        rng = np.random.default_rng(42)
+        grad = jnp.asarray(rng.standard_normal((n_v, 2)), dtype=jnp.float32)
+        s_nb_j, s_msk_j, s_cnt_j = (
+            jnp.asarray(s_nb),
+            jnp.asarray(s_msk),
+            jnp.asarray(s_cnt),
+        )
+        bn_j, bm_j, od_j, on_j, cnt_j = (
+            jnp.asarray(bn),
+            jnp.asarray(bm),
+            jnp.asarray(od),
+            jnp.asarray(on),
+            jnp.asarray(cnt),
+        )
+
+        for n_iters in (0, 1, 4, 16):
+            ref = smooth_gradient(grad, s_nb_j, s_msk_j, s_cnt_j, n_iters)
+            got = smooth_gradient_compact(
+                grad, bn_j, bm_j, od_j, on_j, cnt_j, jnp.int32(n_iters)
+            )
+            np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
+
+
+class TestOptimalScaleGridParity:
+    """Parity tests for exact O(N) _optimal_scale_grid & distance_optimal_scale."""
+
+    def test_optimal_scale_grid_matches_bruteforce(self):
+        from autoflatten.flatten.distance import _optimal_scale_grid
+
+        rng = np.random.default_rng(123)
+        scales = np.linspace(0.85, 1.20, 71)
+        for target_scale in (0.7, 0.92, 1.06, 1.35):
+            dg = rng.uniform(0.5, 50.0, size=5000)
+            d2 = (dg / target_scale) * rng.uniform(0.92, 1.08, size=5000)
+            errs = np.array([np.mean(np.abs(s * d2 - dg) / dg) for s in scales])
+            expected = float(scales[int(np.argmin(errs))])
+            got = _optimal_scale_grid(d2, dg, scales=scales)
+            assert got == pytest.approx(expected, abs=1e-12)
+
+    def test_distance_optimal_scale_matches_bruteforce_and_shrink_ratio(self):
+        import igl
+        from autoflatten.flatten.distance import distance_optimal_scale
+
+        verts, faces = _disk_mesh(24)
+        uv = verts[:, :2].copy()
+        s_orig = distance_optimal_scale(verts, faces, uv, n_sources=25, seed=0)
+        s_shrunk = distance_optimal_scale(verts, faces, uv / 1.06, n_sources=25, seed=0)
+        assert s_shrunk / s_orig == pytest.approx(1.06, abs=0.01)
+
+        # Verify exact match against explicit 71-scale brute-force evaluation (with radius)
+        v_grid, f_grid = _grid_patch(10)
+        uv_grid = v_grid[:, :2] / 1.06
+        data = igl.HeatGeodesicsData()
+        igl.heat_geodesics_precompute(v_grid, f_grid, data)
+        rng = np.random.default_rng(0)
+        srcs = np.sort(rng.choice(len(v_grid), size=15, replace=False))
+        d2_list, dg_list = [], []
+        for s in srcs:
+            geo = igl.heat_geodesics_solve(data, np.array([s], dtype=np.int64))
+            m = (geo > 1e-6) & (geo <= 5.0)
+            d2_list.append(
+                np.hypot(uv_grid[m, 0] - uv_grid[s, 0], uv_grid[m, 1] - uv_grid[s, 1])
+            )
+            dg_list.append(geo[m])
+        d2_all = np.concatenate(d2_list)
+        dg_all = np.concatenate(dg_list)
+        scales = np.linspace(0.85, 1.20, 71)
+        errs = np.array(
+            [np.mean(np.abs(sc * d2_all - dg_all) / dg_all) for sc in scales]
+        )
+        expected = float(scales[int(np.argmin(errs))])
+        got = distance_optimal_scale(
+            v_grid, f_grid, uv_grid, n_sources=15, seed=0, radius=5.0
+        )
+        assert got == pytest.approx(expected, abs=1e-12)
+
+
+class TestVectorizedPatchIO:
+    """Round-trip and edge-case tests for vectorized read_patch/write_patch."""
+
+    def test_roundtrip_mixed_border_none_list_empty_and_uint32(self, tmp_path):
+        from autoflatten.freesurfer import read_patch, write_patch
+
+        verts_np = np.array(
+            [
+                [1.5, -2.25, 0.0],
+                [3.0, 4.5, -1.25],
+                [0.125, 0.25, 0.5],
+                [-5.0, 6.0, 7.5],
+            ],
+            dtype=np.float64,
+        )
+        orig_idx = np.array([0, 12, 500, 147777], dtype=np.int32)
+        is_border = np.array([True, False, True, False], dtype=bool)
+
+        p1 = tmp_path / "mixed.patch.3d"
+        write_patch(str(p1), verts_np, orig_idx, is_border)
+        rv, ri, rb = read_patch(str(p1))
+        np.testing.assert_allclose(rv, verts_np, atol=1e-6)
+        np.testing.assert_array_equal(ri, orig_idx)
+        np.testing.assert_array_equal(rb, is_border)
+
+        # is_border=None and Python list vertices
+        p2 = tmp_path / "list_none.patch.3d"
+        write_patch(str(p2), verts_np.tolist(), orig_idx, None)
+        rv2, ri2, rb2 = read_patch(str(p2))
+        np.testing.assert_allclose(rv2, verts_np, atol=1e-6)
+        np.testing.assert_array_equal(ri2, orig_idx)
+        assert not np.any(rb2)
+
+        # Empty patch
+        p3 = tmp_path / "empty.patch.3d"
+        write_patch(
+            str(p3),
+            np.zeros((0, 3), dtype=np.float64),
+            np.zeros(0, dtype=np.int32),
+            np.zeros(0, dtype=bool),
+        )
+        rv3, ri3, rb3 = read_patch(str(p3))
+        assert rv3.shape == (0, 3)
+        assert ri3.shape == (0,)
+        assert rb3.shape == (0,)
+
+        # uint32 original_indices with border vertices must not underflow
+        p4 = tmp_path / "uint32.patch.3d"
+        write_patch(str(p4), verts_np, orig_idx.astype(np.uint32), is_border)
+        rv4, ri4, rb4 = read_patch(str(p4))
+        np.testing.assert_allclose(rv4, verts_np, atol=1e-6)
+        np.testing.assert_array_equal(ri4, orig_idx)
+        np.testing.assert_array_equal(rb4, is_border)

@@ -9,6 +9,8 @@ import tempfile
 import nibabel as nib
 import numpy as np
 
+_PATCH_RECORD_DTYPE = np.dtype([("raw_idx", ">i4"), ("xyz", ">f4", (3,))])
+
 
 def read_surface(filepath):
     """Read FreeSurfer surface file.
@@ -250,24 +252,20 @@ def create_patch_file(filename, vertices, faces, vertex_dict, coords=None):
         col_verts = border_faces[:, col]
         border_mask[col_verts[~excluded_mask[col_verts]]] = True
 
-    # Build patch vertices list (preserving original return format)
+    # Write the patch file using vectorized binary packing
+    n_patch = len(included_vertex_indices)
     patch_vertices = [(int(v), coords[v]) for v in included_vertex_indices]
 
-    # Write the patch file using batched I/O
-    n_patch = len(patch_vertices)
-    buf = bytearray(8 + 16 * n_patch)
-    struct.pack_into(">2i", buf, 0, -1, n_patch)
+    idx64 = included_vertex_indices.astype(np.int64)
+    raw_idx = np.where(border_mask[idx64], -(idx64 + 1), idx64 + 1).astype(">i4")
+    records = np.empty(n_patch, dtype=_PATCH_RECORD_DTYPE)
+    records["raw_idx"] = raw_idx
+    records["xyz"] = np.asarray(coords[idx64], dtype=">f4")
 
-    for i, (idx, coord) in enumerate(patch_vertices):
-        # FreeSurfer convention: negative = border, positive = interior
-        if border_mask[idx]:
-            raw_idx = -(idx + 1)
-        else:
-            raw_idx = idx + 1
-        struct.pack_into(">i3f", buf, 8 + i * 16, raw_idx, *coord)
-
+    header = struct.pack(">2i", -1, n_patch)
     with open(filename, "wb") as fp:
-        fp.write(buf)
+        fp.write(header)
+        fp.write(records.tobytes())
 
     n_border = int(border_mask[included_vertex_indices].sum())
     print(f"Created patch file {filename} with {n_patch} vertices")
@@ -858,25 +856,12 @@ def read_patch(filepath):
                 f"out of {n_vertices})"
             )
 
-    # Parse vertex data from pre-read buffer (single I/O read, per-vertex unpacking)
-    vertices = np.zeros((n_vertices, 3), dtype=np.float64)
-    original_indices = np.zeros(n_vertices, dtype=np.int32)
-    is_border = np.zeros(n_vertices, dtype=bool)
-
-    for i in range(n_vertices):
-        data = struct.unpack_from(">i3f", raw_data, i * 16)
-        raw_idx = data[0]
-
-        # Decode index: negative = border, positive = interior
-        # (FreeSurfer convention: border vertices use -(vno+1))
-        if raw_idx < 0:
-            original_indices[i] = -raw_idx - 1  # Convert to 0-based
-            is_border[i] = True
-        else:
-            original_indices[i] = raw_idx - 1  # Convert to 0-based
-            is_border[i] = False
-
-        vertices[i] = data[1:4]
+    # Parse vertex data from pre-read buffer (vectorized zero-copy structured view)
+    records = np.frombuffer(raw_data, dtype=_PATCH_RECORD_DTYPE, count=n_vertices)
+    raw_idx = records["raw_idx"].astype(np.int64)
+    is_border = raw_idx < 0
+    original_indices = np.where(is_border, -raw_idx - 1, raw_idx - 1).astype(np.int32)
+    vertices = records["xyz"].astype(np.float64)
 
     return vertices, original_indices, is_border
 
@@ -921,25 +906,21 @@ def write_patch(filepath, vertices, original_indices, is_border=None):
 
     if is_border is None:
         is_border = np.zeros(n_vertices, dtype=bool)
+    else:
+        is_border = np.asarray(is_border, dtype=bool)
 
-    # Build entire buffer in memory, then write at once
-    buf = bytearray(8 + 16 * n_vertices)
-    struct.pack_into(">2i", buf, 0, -1, n_vertices)
+    # Convert to int64 before negating so uint32 inputs never wrap around
+    idx64 = np.asarray(original_indices, dtype=np.int64)
+    raw_idx = np.where(is_border, -(idx64 + 1), idx64 + 1).astype(">i4")
 
-    for i in range(n_vertices):
-        # Convert to Python int to avoid unsigned integer overflow
-        # (numpy uint32 indices would wrap around when negated)
-        idx = int(original_indices[i])
-        # FreeSurfer convention: negative = border, positive = interior
-        if is_border[i]:
-            raw_idx = -(idx + 1)  # Negative for border
-        else:
-            raw_idx = idx + 1  # Positive for interior
+    records = np.empty(n_vertices, dtype=_PATCH_RECORD_DTYPE)
+    records["raw_idx"] = raw_idx
+    records["xyz"] = np.asarray(vertices, dtype=">f4")
 
-        struct.pack_into(">i3f", buf, 8 + i * 16, raw_idx, *vertices[i])
-
+    header = struct.pack(">2i", -1, n_vertices)
     with open(filepath, "wb") as fp:
-        fp.write(buf)
+        fp.write(header)
+        fp.write(records.tobytes())
 
 
 def extract_patch_faces(faces, patch_indices):

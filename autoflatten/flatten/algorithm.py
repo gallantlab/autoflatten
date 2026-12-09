@@ -31,9 +31,11 @@ from .energy import (
     compute_metric_energy,
     compute_spring_displacement,
     get_vertices_with_negative_area,
+    prepare_compact_smoothing_data,
     prepare_metric_data,
     prepare_smoothing_data,
-    smooth_gradient,
+    prepare_undirected_metric_edges,
+    smooth_gradient_compact,
 )
 from .init import flipfree_init, scale_to_area
 
@@ -197,8 +199,7 @@ def remove_small_components(
 
     # Get faces that are entirely within kept vertices (vectorized)
     keep_mask = ~remove_mask
-    kept_indices = np.where(keep_mask)[0]
-    face_mask = np.all(np.isin(faces, kept_indices), axis=1)
+    face_mask = np.all(keep_mask[faces], axis=1)
     new_faces = faces[face_mask]
 
     # Reindex to remove gaps
@@ -273,22 +274,32 @@ def count_boundary_loops(faces: np.ndarray) -> tuple[int, list[np.ndarray]]:
     """
     from collections import defaultdict
 
-    # Count how many faces each edge belongs to
-    edge_face_count = defaultdict(int)
-    for face in faces:
-        for i in range(3):
-            edge = tuple(sorted([int(face[i]), int(face[(i + 1) % 3])]))
-            edge_face_count[edge] += 1
+    if len(faces) == 0:
+        return 0, []
 
-    # Boundary edges appear in exactly 1 face
-    boundary_edges = {e for e, count in edge_face_count.items() if count == 1}
+    # Extract boundary edges (edges appearing in exactly 1 face) via vectorized int64 packing
+    f = np.asarray(faces, dtype=np.int64)
+    e0 = f[:, [0, 1, 2]].ravel()
+    e1 = f[:, [1, 2, 0]].ravel()
+    u = np.minimum(e0, e1)
+    v = np.maximum(e0, e1)
+    keys = np.sort((u << 32) | v)
+    diff_prev = np.empty(len(keys), dtype=bool)
+    diff_prev[0] = True
+    diff_prev[1:] = keys[1:] != keys[:-1]
+    diff_next = np.empty(len(keys), dtype=bool)
+    diff_next[:-1] = keys[:-1] != keys[1:]
+    diff_next[-1] = True
+    boundary_keys = keys[diff_prev & diff_next]
 
-    if not boundary_edges:
+    if boundary_keys.size == 0:
         return 0, []
 
     # Build adjacency from boundary edges
     boundary_adj = defaultdict(set)
-    for v1, v2 in boundary_edges:
+    for v1, v2 in zip(
+        (boundary_keys >> 32).tolist(), (boundary_keys & 0xFFFFFFFF).tolist()
+    ):
         boundary_adj[v1].add(v2)
         boundary_adj[v2].add(v1)
 
@@ -601,6 +612,22 @@ def make_weighted_gradient_fn(
 # =============================================================================
 
 
+@jax.jit
+def _fit_quadratic_minimum(x0, x1, x2, y0, y1, y2):
+    """Fit a quadratic through 3 points and find its minimum."""
+    denom0 = (x0 - x1) * (x0 - x2)
+    denom1 = (x1 - x0) * (x1 - x2)
+    denom2 = (x2 - x0) * (x2 - x1)
+
+    a = y0 / denom0 + y1 / denom1 + y2 / denom2
+    b = -y0 * (x1 + x2) / denom0 - y1 * (x0 + x2) / denom1 - y2 * (x0 + x1) / denom2
+
+    x_min = -b / (2 * a + 1e-20)
+    valid = (a > 1e-12) & (x_min > x0) & (x_min < x2)
+
+    return jnp.where(valid, x_min, x1)
+
+
 def make_vectorized_line_search(energy_fn, n_coarse_steps: int = 15):
     """Create a vectorized line search function with quadratic refinement.
 
@@ -632,21 +659,6 @@ def make_vectorized_line_search(energy_fn, n_coarse_steps: int = 15):
         ),
         in_axes=(None, None, 0),
     )
-
-    @jax.jit
-    def _fit_quadratic_minimum(x0, x1, x2, y0, y1, y2):
-        """Fit a quadratic through 3 points and find its minimum."""
-        denom0 = (x0 - x1) * (x0 - x2)
-        denom1 = (x1 - x0) * (x1 - x2)
-        denom2 = (x2 - x0) * (x2 - x1)
-
-        a = y0 / denom0 + y1 / denom1 + y2 / denom2
-        b = -y0 * (x1 + x2) / denom0 - y1 * (x0 + x2) / denom1 - y2 * (x0 + x1) / denom2
-
-        x_min = -b / (2 * a + 1e-20)
-        valid = (a > 1e-12) & (x_min > x0) & (x_min < x2)
-
-        return jnp.where(valid, x_min, x1)
 
     @jax.jit
     def vectorized_line_search(uv, grad, max_mm=1000.0, min_mm=0.001):
@@ -718,6 +730,457 @@ def make_vectorized_line_search(energy_fn, n_coarse_steps: int = 15):
 
 
 # =============================================================================
+# Fused Single-Compile Optimizer Bundle
+# =============================================================================
+
+
+class _FusedOptimizerBundle:
+    """Single-compile fused gradient + smoothing + pre-gathered ray line search.
+
+    Holds static mesh/edge JAX arrays and lazily compiles either ``step_fn``
+    (single iteration) or ``multi_step_fn`` (``lax.while_loop`` across multiple
+    iterations) keyed only by ``n_coarse_steps``, so changing ``(lambda_d,
+    lambda_a, n_avg)`` across epochs and NAR passes never triggers XLA
+    recompilation.
+    """
+
+    def __init__(
+        self,
+        neighbors_jax: jnp.ndarray,
+        targets_jax: jnp.ndarray,
+        mask_jax: jnp.ndarray,
+        faces_jax: jnp.ndarray,
+        avg_nbrs: float,
+        undirected_edges: Optional[tuple] = None,
+        compact_smooth: Optional[tuple] = None,
+        smooth_neighbors_jax: Optional[jnp.ndarray] = None,
+        smooth_mask_jax: Optional[jnp.ndarray] = None,
+        smooth_counts_jax: Optional[jnp.ndarray] = None,
+    ):
+        self.neighbors_jax = neighbors_jax
+        self.targets_jax = targets_jax
+        self.mask_jax = mask_jax
+        self.faces_jax = faces_jax
+        self.avg_nbrs = float(avg_nbrs)
+
+        if undirected_edges is None:
+            eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
+                np.asarray(neighbors_jax),
+                np.asarray(targets_jax),
+                np.asarray(mask_jax),
+            )
+            self.edge_u_jax = jnp.asarray(eu)
+            self.edge_v_jax = jnp.asarray(ev)
+            self.edge_targets_jax = jnp.asarray(et)
+            self.edge_weights_jax = jnp.asarray(ew)
+            self.err_weights_jax = jnp.asarray(err_w)
+            self.total_err_target = float(tot_err)
+        else:
+            (
+                self.edge_u_jax,
+                self.edge_v_jax,
+                self.edge_targets_jax,
+                self.edge_weights_jax,
+                self.err_weights_jax,
+                self.total_err_target,
+            ) = undirected_edges
+
+        if compact_smooth is not None:
+            self.bn_jax, self.bm_jax, self.od_jax, self.on_jax, self.sc_jax = (
+                compact_smooth
+            )
+        else:
+            empty_i = jnp.empty(0, dtype=jnp.int32)
+            self.bn_jax = smooth_neighbors_jax
+            self.bm_jax = smooth_mask_jax
+            self.od_jax = empty_i
+            self.on_jax = empty_i
+            self.sc_jax = jnp.asarray(smooth_counts_jax, dtype=jnp.float32)
+
+        self._step_cache: dict[int, Callable] = {}
+        self._multi_step_cache: dict[int, Callable] = {}
+        self._stats_fn: Optional[Callable] = None
+
+    def stats(self, uv: jnp.ndarray) -> tuple[int, float]:
+        """Return ``(n_flipped, pct_err)`` using deduplicated undirected edges."""
+        if self._stats_fn is None:
+            faces_j = self.faces_jax
+            eu_j = self.edge_u_jax
+            ev_j = self.edge_v_jax
+            et_j = self.edge_targets_jax
+            err_w_j = self.err_weights_jax
+            tot_err = jnp.float32(self.total_err_target)
+
+            @jax.jit
+            def _stats(u):
+                v0, v1, v2 = u[faces_j[:, 0]], u[faces_j[:, 1]], u[faces_j[:, 2]]
+                areas = 0.5 * (
+                    (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+                    - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
+                )
+                n_flip = jnp.sum(areas <= 0)
+
+                diff = u[ev_j] - u[eu_j]
+                dists = jnp.sqrt(jnp.sum(diff * diff, axis=1))
+                abs_err = jnp.sum(err_w_j * jnp.abs(dists - et_j))
+                pct = jnp.where(
+                    tot_err > 0.0,
+                    100.0 * abs_err / jnp.maximum(tot_err, 1e-20),
+                    0.0,
+                )
+                return n_flip, pct
+
+            self._stats_fn = _stats
+
+        n_flip, pct = self._stats_fn(uv)
+        return int(n_flip), float(pct)
+
+    def _make_eval_one_step(self, n_coarse_steps: int) -> Callable:
+        """Build un-jitted single-step computation shared by step & multi_step."""
+        nbr_j = self.neighbors_jax
+        tgt_j = self.targets_jax
+        msk_j = self.mask_jax
+        faces_j = self.faces_jax
+        eu_j = self.edge_u_jax
+        ev_j = self.edge_v_jax
+        et_j = self.edge_targets_jax
+        ew_j = self.edge_weights_jax
+        bn_j, bm_j, od_j, on_j, sc_j = (
+            self.bn_jax,
+            self.bm_jax,
+            self.od_jax,
+            self.on_jax,
+            self.sc_jax,
+        )
+        avg_nbrs_f32 = jnp.float32(self.avg_nbrs)
+
+        def _val_grad_jd(u):
+            return compute_metric_energy(u, nbr_j, tgt_j, msk_j)
+
+        def _val_grad_ja(u):
+            return compute_area_energy_fs_v6(u, faces_j)
+
+        def _eval_one_step(uv, l_dist, l_nlarea, n_avg, max_mm, min_mm):
+            g_d = jax.grad(_val_grad_jd)(uv)
+            g_a = jax.grad(_val_grad_ja)(uv)
+
+            grad = l_dist * (g_d / avg_nbrs_f32) + l_nlarea * g_a
+            grad_smooth = jax.lax.cond(
+                n_avg > 0,
+                lambda g: smooth_gradient_compact(
+                    g, bn_j, bm_j, od_j, on_j, sc_j, n_avg
+                ),
+                lambda g: g,
+                grad,
+            )
+
+            d = grad_smooth / (jnp.linalg.norm(grad_smooth) + 1e-20)
+            max_grad = jnp.max(jnp.abs(d))
+            mean_grad = jnp.mean(jnp.abs(d))
+            max_dt = max_mm / (max_grad + 1e-20)
+            min_dt = jnp.minimum(min_mm / (mean_grad + 1e-20), max_dt / 1000.0)
+            alphas = jnp.logspace(jnp.log10(min_dt), jnp.log10(max_dt), n_coarse_steps)
+
+            # Gather edge and triangle vectors ONCE per step
+            du = uv[ev_j] - uv[eu_j]
+            dd = d[ev_j] - d[eu_j]
+            v0, v1, v2 = uv[faces_j[:, 0]], uv[faces_j[:, 1]], uv[faces_j[:, 2]]
+            e1 = v1 - v0
+            e2 = v2 - v0
+            d0, d1, d2 = d[faces_j[:, 0]], d[faces_j[:, 1]], d[faces_j[:, 2]]
+            dd1 = d1 - d0
+            dd2 = d2 - d0
+
+            def _eval_ray(alpha):
+                diff = du - alpha * dd
+                dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
+                jd = jnp.sum(ew_j * (dists - et_j) ** 2)
+                a1 = e1 - alpha * dd1
+                a2 = e2 - alpha * dd2
+                areas = 0.5 * (a1[:, 0] * a2[:, 1] - a2[:, 0] * a1[:, 1])
+                ratio = jnp.clip(areas, -40.0, 40.0)
+                ja = jnp.sum(jax.nn.softplus(10.0 * ratio) / 10.0 - ratio)
+                return l_dist * jd + l_nlarea * ja, (jd, ja)
+
+            energy_0, (J_d_0, J_a_0) = _eval_ray(jnp.float32(0.0))
+            energies, (jds, jas) = jax.lax.map(_eval_ray, alphas, batch_size=3)
+
+            best_idx = jnp.argmin(energies)
+            best_e = energies[best_idx]
+            best_a = alphas[best_idx]
+            best_jd = jds[best_idx]
+            best_ja = jas[best_idx]
+
+            idx_l = jnp.maximum(best_idx - 1, 0)
+            idx_r = jnp.minimum(best_idx + 1, n_coarse_steps - 1)
+            a_quad = _fit_quadratic_minimum(
+                alphas[idx_l],
+                alphas[best_idx],
+                alphas[idx_r],
+                energies[idx_l],
+                energies[best_idx],
+                energies[idx_r],
+            )
+            e_quad, (jd_quad, ja_quad) = _eval_ray(a_quad)
+
+            use_quad = e_quad < best_e
+            cand_e = jnp.where(use_quad, e_quad, best_e)
+            cand_a = jnp.where(use_quad, a_quad, best_a)
+            cand_jd = jnp.where(use_quad, jd_quad, best_jd)
+            cand_ja = jnp.where(use_quad, ja_quad, best_ja)
+
+            use_start = energy_0 <= cand_e
+            final_e = jnp.where(use_start, energy_0, cand_e)
+            final_a = jnp.where(use_start, jnp.float32(0.0), cand_a)
+            final_jd = jnp.where(use_start, J_d_0, cand_jd)
+            final_ja = jnp.where(use_start, J_a_0, cand_ja)
+            final_uv = jnp.where(use_start, uv, uv - final_a * d)
+
+            fa1 = e1 - final_a * dd1
+            fa2 = e2 - final_a * dd2
+            fdiff = du - final_a * dd
+            return final_uv, final_e, final_a, final_jd, final_ja, fa1, fa2, fdiff
+
+        return _eval_one_step
+
+    def step(
+        self,
+        uv: jnp.ndarray,
+        lambda_d: float,
+        lambda_a: float,
+        n_avg: int,
+        n_coarse_steps: int,
+        max_mm: float = 1000.0,
+        min_mm: float = 0.001,
+    ):
+        """Run one fused step and return stats computed from ray vectors."""
+        if n_coarse_steps not in self._step_cache:
+            _eval_one_step = self._make_eval_one_step(n_coarse_steps)
+            et_j = self.edge_targets_jax
+            err_w_j = self.err_weights_jax
+            tot_err = jnp.float32(self.total_err_target)
+
+            @jax.jit
+            def _step_jit(u, ld, la, na, mx, mn):
+                (
+                    final_uv,
+                    final_e,
+                    final_a,
+                    final_jd,
+                    final_ja,
+                    fa1,
+                    fa2,
+                    fdiff,
+                ) = _eval_one_step(u, ld, la, na, mx, mn)
+                areas = 0.5 * (fa1[:, 0] * fa2[:, 1] - fa2[:, 0] * fa1[:, 1])
+                n_flip = jnp.sum(areas <= 0)
+                dists = jnp.sqrt(jnp.sum(fdiff * fdiff, axis=1))
+                abs_err = jnp.sum(err_w_j * jnp.abs(dists - et_j))
+                pct = jnp.where(
+                    tot_err > 0.0,
+                    100.0 * abs_err / jnp.maximum(tot_err, 1e-20),
+                    0.0,
+                )
+                return final_uv, final_e, final_a, final_jd, final_ja, n_flip, pct
+
+            self._step_cache[n_coarse_steps] = _step_jit
+
+        return self._step_cache[n_coarse_steps](
+            uv,
+            jnp.float32(lambda_d),
+            jnp.float32(lambda_a),
+            jnp.int32(n_avg),
+            jnp.float32(max_mm),
+            jnp.float32(min_mm),
+        )
+
+    def multi_step(
+        self,
+        uv: jnp.ndarray,
+        lambda_d: float,
+        lambda_a: float,
+        n_avg: int,
+        n_coarse_steps: int,
+        max_steps: int,
+        scaled_tol: float,
+        max_small: int,
+        total_small_limit: float,
+        nsmall_init: int,
+        total_small_init: float,
+        old_sse_init: float,
+        has_old_sse_init: bool,
+        max_mm: float = 1000.0,
+        min_mm: float = 0.001,
+    ):
+        """Run up to ``max_steps`` fused steps inside XLA ``lax.while_loop``."""
+        if n_coarse_steps not in self._multi_step_cache:
+            _eval_one_step = self._make_eval_one_step(n_coarse_steps)
+
+            @jax.jit
+            def _multi_step_jit(
+                u_init,
+                ld,
+                la,
+                na,
+                mx,
+                mn,
+                m_steps,
+                s_tol,
+                m_small,
+                t_small_lim,
+                ns_init,
+                ts_init,
+                os_init,
+                has_os_init,
+            ):
+                def cond_fn(state):
+                    _, sc, _, _, _, _, stop_r, _, _, _, _, _ = state
+                    return (sc < m_steps) & (stop_r == 0)
+
+                def body_fn(state):
+                    (
+                        u_cur,
+                        sc,
+                        ns_cur,
+                        ts_cur,
+                        os_cur,
+                        has_os_cur,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                    ) = state
+
+                    next_uv, energy, alpha, jd, ja, _, _, _ = _eval_one_step(
+                        u_cur, ld, la, na, mx, mn
+                    )
+
+                    valid_old = has_os_cur & (os_cur > 0.0)
+                    rel_change = jnp.where(
+                        valid_old,
+                        (os_cur - energy) / jnp.maximum(os_cur, 1e-20),
+                        jnp.float32(0.0),
+                    )
+                    is_small = valid_old & (rel_change < (s_tol / 100.0))
+                    ns_next = jnp.where(
+                        valid_old, jnp.where(is_small, ns_cur + 1, jnp.int32(0)), ns_cur
+                    )
+                    ts_next = jnp.where(
+                        valid_old,
+                        jnp.where(
+                            is_small,
+                            ts_cur + 1.0,
+                            jnp.maximum(jnp.float32(0.0), ts_cur - 0.25),
+                        ),
+                        ts_cur,
+                    )
+
+                    stop_1 = ns_next > m_small
+                    stop_2 = ts_next > t_small_lim
+                    stop_3 = (
+                        has_os_cur
+                        & (energy > 0.0)
+                        & (
+                            (100.0 * (os_cur - energy) / jnp.maximum(energy, 1e-20))
+                            < s_tol
+                        )
+                    )
+                    stop_4 = alpha == 0.0
+
+                    stop_r = jnp.where(
+                        stop_1,
+                        jnp.int32(1),
+                        jnp.where(
+                            stop_2,
+                            jnp.int32(2),
+                            jnp.where(
+                                stop_3,
+                                jnp.int32(3),
+                                jnp.where(stop_4, jnp.int32(4), jnp.int32(0)),
+                            ),
+                        ),
+                    )
+
+                    return (
+                        next_uv,
+                        sc + 1,
+                        ns_next,
+                        ts_next,
+                        energy,
+                        jnp.bool_(True),
+                        stop_r,
+                        energy,
+                        alpha,
+                        jd,
+                        ja,
+                        rel_change,
+                    )
+
+                init_state = (
+                    u_init,
+                    jnp.int32(0),
+                    ns_init,
+                    ts_init,
+                    os_init,
+                    has_os_init,
+                    jnp.int32(0),
+                    jnp.float32(0.0),
+                    jnp.float32(0.0),
+                    jnp.float32(0.0),
+                    jnp.float32(0.0),
+                    jnp.float32(0.0),
+                )
+                return jax.lax.while_loop(cond_fn, body_fn, init_state)
+
+            self._multi_step_cache[n_coarse_steps] = _multi_step_jit
+
+        return self._multi_step_cache[n_coarse_steps](
+            uv,
+            jnp.float32(lambda_d),
+            jnp.float32(lambda_a),
+            jnp.int32(n_avg),
+            jnp.float32(max_mm),
+            jnp.float32(min_mm),
+            jnp.int32(max_steps),
+            jnp.float32(scaled_tol),
+            jnp.int32(max_small),
+            jnp.float32(total_small_limit),
+            jnp.int32(nsmall_init),
+            jnp.float32(total_small_init),
+            jnp.float32(old_sse_init if old_sse_init is not None else 0.0),
+            jnp.bool_(has_old_sse_init),
+        )
+
+
+def _get_optimizer_bundle(
+    neighbors_jax,
+    targets_jax,
+    mask_jax,
+    faces_jax,
+    smooth_neighbors_jax,
+    smooth_mask_jax,
+    smooth_counts_jax,
+    avg_nbrs,
+    optimizer_bundle=None,
+) -> _FusedOptimizerBundle:
+    """Return existing optimizer bundle or construct one from standalone arrays."""
+    if optimizer_bundle is not None:
+        return optimizer_bundle
+    return _FusedOptimizerBundle(
+        neighbors_jax=neighbors_jax,
+        targets_jax=targets_jax,
+        mask_jax=mask_jax,
+        faces_jax=faces_jax,
+        avg_nbrs=avg_nbrs,
+        smooth_neighbors_jax=smooth_neighbors_jax,
+        smooth_mask_jax=smooth_mask_jax,
+        smooth_counts_jax=smooth_counts_jax,
+    )
+
+
+# =============================================================================
 # Snapshot callback helpers
 # =============================================================================
 
@@ -785,6 +1248,7 @@ def run_smoothed_optimization(
     grad_J_d_fn=None,
     grad_J_a_fn=None,
     snapshot_callback: Callable | None = None,
+    _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
 ) -> np.ndarray:
     """Run gradient descent with FreeSurfer-style gradient smoothing.
 
@@ -811,45 +1275,31 @@ def run_smoothed_optimization(
         max_small: Max consecutive small steps
         total_small_limit: Max total small steps
         n_coarse_steps: Number of line search steps
-        grad_J_d_fn: Pre-compiled JIT gradient for distance energy. If None, created internally.
-        grad_J_a_fn: Pre-compiled JIT gradient for area energy. If None, created internally.
+        grad_J_d_fn: Deprecated/kept for API compatibility.
+        grad_J_a_fn: Deprecated/kept for API compatibility.
 
     Returns:
         Optimized UV coordinates
     """
-    energy_fn = make_energy_fn(
-        lambda_d, lambda_a, neighbors_jax, targets_jax, mask_jax, faces_jax
+    bundle = _get_optimizer_bundle(
+        neighbors_jax,
+        targets_jax,
+        mask_jax,
+        faces_jax,
+        smooth_neighbors_jax,
+        smooth_mask_jax,
+        smooth_counts_jax,
+        avg_nbrs,
+        optimizer_bundle=_optimizer_bundle,
     )
 
-    # Use pre-compiled gradient functions if provided, otherwise create them
-    if grad_J_d_fn is None:
-
-        @jax.jit
-        def grad_J_d_fn(uv):
-            return jax.grad(
-                lambda u: compute_metric_energy(u, neighbors_jax, targets_jax, mask_jax)
-            )(uv)
-
-    if grad_J_a_fn is None:
-
-        @jax.jit
-        def grad_J_a_fn(uv):
-            return jax.grad(lambda u: compute_area_energy_fs_v6(u, faces_jax))(uv)
-
-    # FreeSurfer-style gradient: lambda_d * (g_d / avg_nbrs) + lambda_a * g_a
-    compute_weighted_gradient = make_weighted_gradient_fn(
-        grad_J_d_fn, grad_J_a_fn, avg_nbrs
-    )
-
-    line_search_fn = make_vectorized_line_search(
-        energy_fn, n_coarse_steps=n_coarse_steps
-    )
-
-    uv = jnp.asarray(uv_init)
+    uv = jnp.asarray(uv_init, dtype=jnp.float32)
 
     iteration = 0
     total_small = 0.0
     start_time = time.time()
+
+    use_single_step = snapshot_callback is not None or (verbose and print_every <= 1)
 
     if verbose:
         print(
@@ -860,104 +1310,169 @@ def run_smoothed_optimization(
 
     for n_avg in smoothing_schedule:
         # FreeSurfer-style tolerance scaling (tighter at low n_avg)
-        scaled_tol = base_tol * np.sqrt((n_avg + 1.0) / 1024.0)
+        scaled_tol = float(base_tol * np.sqrt((n_avg + 1.0) / 1024.0))
 
         nsmall = 0
         old_sse = None
 
-        for i in range(iters_per_level):
-            # FreeSurfer-style gradient: lambda_d * (g_d / avg_nbrs) + lambda_a * g_a
-            grad = compute_weighted_gradient(uv, lambda_d, lambda_a)
-
-            if n_avg > 0:
-                grad_smooth = smooth_gradient(
-                    grad,
-                    smooth_neighbors_jax,
-                    smooth_mask_jax,
-                    smooth_counts_jax,
-                    n_avg,
-                )
-            else:
-                grad_smooth = grad
-
-            uv, energy, alpha, (J_d, J_a) = line_search_fn(uv, grad_smooth)
-
-            iteration += 1
-            current_sse = float(energy)
-            alpha_val = float(alpha)
-
-            snapshot_callback = _emit_snapshot(
-                snapshot_callback,
-                uv,
-                J_d=float(J_d),
-                J_a=float(J_a),
-                iteration=iteration,
-            )
-
-            # FreeSurfer convergence: 100 * rel_change < tol, i.e., rel_change < tol/100
-            rel_change = 0.0
-            if old_sse is not None and old_sse > 0:
-                rel_change = (old_sse - current_sse) / old_sse
-
-                # Divide scaled_tol by 100 to match FreeSurfer's formula
-                if rel_change < scaled_tol / 100.0:
-                    nsmall += 1
-                    total_small += 1
-                else:
-                    total_small = max(0, total_small - 0.25)
-                    nsmall = 0
-
-            should_print = verbose and (iteration % print_every == 0 or i == 0)
-            if should_print:
-                n_flipped = int(count_flipped_triangles(uv, faces_jax))
-                pct_err = float(
-                    _compute_distance_error_jit(
-                        uv, neighbors_jax, targets_jax, mask_jax
-                    )
-                )
-                print(
-                    f"{iteration:5d} {n_avg:6d} {current_sse:12.4f} {float(J_d):10.4f} "
-                    f"{float(J_a):10.4f} {rel_change:10.2e} {alpha_val:10.2e} "
-                    f"{n_flipped:8d} {pct_err:6.1f}%"
+        if use_single_step:
+            for i in range(iters_per_level):
+                uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
+                    uv, lambda_d, lambda_a, n_avg, n_coarse_steps
                 )
 
-            if nsmall > max_small:
-                if verbose:
+                iteration += 1
+                current_sse = float(energy)
+                alpha_val = float(alpha)
+
+                snapshot_callback = _emit_snapshot(
+                    snapshot_callback,
+                    uv,
+                    J_d=float(J_d),
+                    J_a=float(J_a),
+                    iteration=iteration,
+                )
+
+                # FreeSurfer convergence: 100 * rel_change < tol, i.e., rel_change < tol/100
+                rel_change = 0.0
+                if old_sse is not None and old_sse > 0:
+                    rel_change = (old_sse - current_sse) / old_sse
+
+                    # Divide scaled_tol by 100 to match FreeSurfer's formula
+                    if rel_change < scaled_tol / 100.0:
+                        nsmall += 1
+                        total_small += 1
+                    else:
+                        total_small = max(0, total_small - 0.25)
+                        nsmall = 0
+
+                should_print = verbose and (iteration % print_every == 0 or i == 0)
+                if should_print:
                     print(
-                        f"  -> Converged at n_avg={n_avg}: {nsmall} consecutive "
-                        f"small steps (>{max_small})"
+                        f"{iteration:5d} {n_avg:6d} {current_sse:12.4f} {float(J_d):10.4f} "
+                        f"{float(J_a):10.4f} {rel_change:10.2e} {alpha_val:10.2e} "
+                        f"{int(n_flipped_j):8d} {float(pct_err_j):6.1f}%"
                     )
-                break
 
-            if total_small > total_small_limit:
-                if verbose:
-                    print(
-                        f"  -> Converged: total_small={total_small:.0f} > "
-                        f"{total_small_limit}"
-                    )
-                break
-
-            if old_sse is not None and current_sse > 0:
-                if 100 * (old_sse - current_sse) / current_sse < scaled_tol:
+                if nsmall > max_small:
                     if verbose:
                         print(
-                            f"  -> Converged at n_avg={n_avg}: relative change < "
-                            f"{scaled_tol:.2e}"
+                            f"  -> Converged at n_avg={n_avg}: {nsmall} consecutive "
+                            f"small steps (>{max_small})"
                         )
                     break
 
-            if alpha_val == 0:
-                if verbose:
-                    print(f"  -> At minimum (alpha=0) at n_avg={n_avg}")
-                break
+                if total_small > total_small_limit:
+                    if verbose:
+                        print(
+                            f"  -> Converged: total_small={total_small:.0f} > "
+                            f"{total_small_limit}"
+                        )
+                    break
 
-            old_sse = current_sse
+                if old_sse is not None and current_sse > 0:
+                    if 100 * (old_sse - current_sse) / current_sse < scaled_tol:
+                        if verbose:
+                            print(
+                                f"  -> Converged at n_avg={n_avg}: relative change < "
+                                f"{scaled_tol:.2e}"
+                            )
+                        break
+
+                if alpha_val == 0:
+                    if verbose:
+                        print(f"  -> At minimum (alpha=0) at n_avg={n_avg}")
+                    break
+
+                old_sse = current_sse
+        else:
+            remaining = iters_per_level
+            first_in_level = True
+            while remaining > 0:
+                if verbose:
+                    if first_in_level:
+                        chunk = 1
+                    else:
+                        until_print = print_every - (iteration % print_every)
+                        chunk = min(remaining, until_print)
+                else:
+                    chunk = remaining
+
+                (
+                    uv,
+                    steps_done,
+                    nsmall_j,
+                    total_small_j,
+                    old_sse_j,
+                    has_old_sse_j,
+                    stop_reason_j,
+                    last_e_j,
+                    last_a_j,
+                    last_jd_j,
+                    last_ja_j,
+                    last_rel_j,
+                ) = bundle.multi_step(
+                    uv,
+                    lambda_d,
+                    lambda_a,
+                    n_avg,
+                    n_coarse_steps,
+                    chunk,
+                    scaled_tol,
+                    max_small,
+                    total_small_limit,
+                    nsmall,
+                    total_small,
+                    old_sse,
+                    old_sse is not None,
+                )
+
+                steps_done_i = int(steps_done)
+                iteration += steps_done_i
+                remaining -= steps_done_i
+                nsmall = int(nsmall_j)
+                total_small = float(total_small_j)
+                old_sse = float(old_sse_j) if bool(has_old_sse_j) else None
+                stop_reason = int(stop_reason_j)
+
+                if (
+                    verbose
+                    and steps_done_i > 0
+                    and (first_in_level or iteration % print_every == 0)
+                ):
+                    n_flipped, pct_err = bundle.stats(uv)
+                    print(
+                        f"{iteration:5d} {n_avg:6d} {float(last_e_j):12.4f} "
+                        f"{float(last_jd_j):10.4f} {float(last_ja_j):10.4f} "
+                        f"{float(last_rel_j):10.2e} {float(last_a_j):10.2e} "
+                        f"{n_flipped:8d} {pct_err:6.1f}%"
+                    )
+
+                first_in_level = False
+
+                if stop_reason != 0:
+                    if verbose:
+                        if stop_reason == 1:
+                            print(
+                                f"  -> Converged at n_avg={n_avg}: {nsmall} consecutive "
+                                f"small steps (>{max_small})"
+                            )
+                        elif stop_reason == 2:
+                            print(
+                                f"  -> Converged: total_small={total_small:.0f} > "
+                                f"{total_small_limit}"
+                            )
+                        elif stop_reason == 3:
+                            print(
+                                f"  -> Converged at n_avg={n_avg}: relative change < "
+                                f"{scaled_tol:.2e}"
+                            )
+                        elif stop_reason == 4:
+                            print(f"  -> At minimum (alpha=0) at n_avg={n_avg}")
+                    break
 
         if verbose:
-            n_flipped = int(count_flipped_triangles(uv, faces_jax))
-            pct_err = float(
-                _compute_distance_error_jit(uv, neighbors_jax, targets_jax, mask_jax)
-            )
+            n_flipped, pct_err = bundle.stats(uv)
             print(
                 f"  -> Level n_avg={n_avg} done: {n_flipped} flipped, {pct_err:.1f}% err, "
                 f"nsmall={nsmall}, total_small={total_small:.0f}"
@@ -1025,6 +1540,7 @@ def remove_negative_area(
     verbose: bool = True,
     orig_area: Optional[float] = None,
     snapshot_callback: Callable | None = None,
+    _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
 ) -> np.ndarray:
     """FreeSurfer-style negative area removal with vectorized line search.
 
@@ -1054,8 +1570,16 @@ def remove_negative_area(
     Returns:
         UV coordinates with reduced negative area
     """
-    compute_weighted_gradient = make_weighted_gradient_fn(
-        grad_J_d_fn, grad_J_a_fn, avg_nbrs
+    bundle = _get_optimizer_bundle(
+        neighbors_jax,
+        targets_jax,
+        mask_jax,
+        faces_jax,
+        smooth_neighbors_jax,
+        smooth_mask_jax,
+        smooth_counts_jax,
+        avg_nbrs,
+        optimizer_bundle=_optimizer_bundle,
     )
 
     def make_schedule(base):
@@ -1067,7 +1591,7 @@ def remove_negative_area(
         schedule.append(0)
         return schedule
 
-    uv = jnp.asarray(uv_init)
+    uv = jnp.asarray(uv_init, dtype=jnp.float32)
     total_iterations = 0
     total_small = 0.0
     start_time = time.time()
@@ -1089,41 +1613,30 @@ def remove_negative_area(
             print(f"\nSkipping NAR: {pct_neg:.2f}% <= {config.min_area_pct}% target")
         return np.array(uv)
 
+    use_single_step = (
+        orig_area is not None
+        or snapshot_callback is not None
+        or (verbose and print_every <= 1)
+    )
+    smoothing_schedule = make_schedule(config.base_averages)
+
     # Run through ALL l_dist_ratios (FreeSurfer always runs all 5, no early stopping)
     n_ratios = len(config.l_dist_ratios)
     for pass_idx in range(n_ratios):
         l_dist = config.l_dist_ratios[pass_idx]
 
-        n_flipped = int(count_flipped_triangles(uv, faces_jax))
-        total_faces = len(faces_jax)
-        pct_neg = 100.0 * n_flipped / total_faces
-
         if verbose:
+            n_flipped = int(count_flipped_triangles(uv, faces_jax))
+            pct_neg = 100.0 * n_flipped / total_faces
             print(
                 f"\n--- Pass {pass_idx + 1}/{n_ratios}: "
                 f"l_nlarea={config.l_nlarea}, l_dist={l_dist:.0e}, "
                 f"flipped={n_flipped} ({pct_neg:.2f}%) ---"
             )
-
-        J_d_curr, J_a_curr = compute_energies_fn(uv)
-        J_d_curr, J_a_curr = float(J_d_curr), float(J_a_curr)
-
-        smoothing_schedule = make_schedule(config.base_averages)
-
-        # Use fixed FreeSurfer-style weights directly
-        lambda_d = l_dist
-        lambda_a = config.l_nlarea
-        combined_energy_fn = make_energy_fn(
-            lambda_d, lambda_a, neighbors_jax, targets_jax, mask_jax, faces_jax
-        )
-
-        line_search_fn = make_vectorized_line_search(
-            combined_energy_fn, n_coarse_steps=n_coarse_steps
-        )
-
-        if verbose:
+            J_d_curr, J_a_curr = compute_energies_fn(uv)
             print(
-                f"  J_d={J_d_curr:.4f}, J_a={J_a_curr:.6f}, schedule={smoothing_schedule}"
+                f"  J_d={float(J_d_curr):.4f}, J_a={float(J_a_curr):.6f}, "
+                f"schedule={smoothing_schedule}"
             )
             print(
                 f"  {'Iter':>5} {'n_avg':>6} {'J_d':>10} {'J_a':>10} {'relΔSSE':>10} "
@@ -1131,96 +1644,131 @@ def remove_negative_area(
             )
             print("  " + "-" * 88)
 
+        lambda_d = float(l_dist)
+        lambda_a = float(config.l_nlarea)
         iteration = 0
 
         for n_avg in smoothing_schedule:
             # FreeSurfer-style tolerance scaling (tighter at low n_avg)
-            scaled_tol = config.base_tol * np.sqrt((n_avg + 1.0) / 1024.0)
+            scaled_tol = float(config.base_tol * np.sqrt((n_avg + 1.0) / 1024.0))
             nsmall = 0
             old_sse = None
 
-            for i in range(config.iters_per_level):
-                # Area-preserving scaling (FreeSurfer mrisurf.c:6260-6264)
-                # Maintains original patch area to prevent shrinkage and keep
-                # spring forces balanced
-                if orig_area is not None:
-                    uv = _apply_area_preserving_scale(uv, faces_jax, orig_area)
+            if use_single_step:
+                for _ in range(config.iters_per_level):
+                    if orig_area is not None:
+                        uv = _apply_area_preserving_scale(uv, faces_jax, orig_area)
 
-                # FreeSurfer-style gradient: l_dist * (g_d / avg_nbrs) + l_nlarea * g_a
-                grad = compute_weighted_gradient(uv, l_dist, config.l_nlarea)
-
-                if n_avg > 0:
-                    grad_smooth = smooth_gradient(
-                        grad,
-                        smooth_neighbors_jax,
-                        smooth_mask_jax,
-                        smooth_counts_jax,
-                        n_avg,
+                    uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
+                        uv, lambda_d, lambda_a, n_avg, n_coarse_steps
                     )
-                else:
-                    grad_smooth = grad
 
-                uv, energy, alpha, (J_d, J_a) = line_search_fn(uv, grad_smooth)
+                    iteration += 1
+                    total_iterations += 1
+                    current_sse = float(energy)
+                    alpha_val = float(alpha)
 
-                iteration += 1
-                total_iterations += 1
-                current_sse = float(energy)
-                alpha_val = float(alpha)
+                    snapshot_callback = _emit_snapshot(
+                        snapshot_callback,
+                        uv,
+                        J_d=float(J_d),
+                        J_a=float(J_a),
+                        iteration=iteration,
+                    )
 
-                snapshot_callback = _emit_snapshot(
-                    snapshot_callback,
-                    uv,
-                    J_d=float(J_d),
-                    J_a=float(J_a),
-                    iteration=iteration,
-                )
+                    # FreeSurfer convergence: 100 * rel_change < tol
+                    rel_change = 0.0
+                    if old_sse is not None and old_sse > 0:
+                        rel_change = (old_sse - current_sse) / old_sse
 
-                # FreeSurfer convergence: 100 * rel_change < tol, i.e., rel_change < tol/100
-                rel_change = 0.0
-                if old_sse is not None and old_sse > 0:
-                    rel_change = (old_sse - current_sse) / old_sse
+                        if rel_change < scaled_tol / 100.0:
+                            nsmall += 1
+                            total_small += 1
+                        else:
+                            total_small = max(0, total_small - 0.25)
+                            nsmall = 0
 
-                    # Divide scaled_tol by 100 to match FreeSurfer's formula
-                    if rel_change < scaled_tol / 100.0:
-                        nsmall += 1
-                        total_small += 1
-                    else:
-                        total_small = max(0, total_small - 0.25)
-                        nsmall = 0
-
-                if verbose and iteration % print_every == 0:
-                    n_flipped = int(count_flipped_triangles(uv, faces_jax))
-                    pct_err = float(
-                        _compute_distance_error_jit(
-                            uv, neighbors_jax, targets_jax, mask_jax
+                    if verbose and iteration % print_every == 0:
+                        print(
+                            f"  {iteration:5d} {n_avg:6d} {float(J_d):10.4f} "
+                            f"{float(J_a):10.4f} {rel_change:10.2e} {alpha_val:10.2e} "
+                            f"{int(n_flipped_j):8d} {float(pct_err_j):6.1f}%"
                         )
-                    )
-                    print(
-                        f"  {iteration:5d} {n_avg:6d} {float(J_d):10.4f} "
-                        f"{float(J_a):10.4f} {rel_change:10.2e} {alpha_val:10.2e} "
-                        f"{n_flipped:8d} {pct_err:6.1f}%"
-                    )
 
-                if (
-                    nsmall > convergence_max_small
-                    or total_small > convergence_total_small
-                ):
-                    break
-
-                if old_sse is not None and current_sse > 0:
-                    if 100 * (old_sse - current_sse) / current_sse < scaled_tol:
+                    if (
+                        nsmall > convergence_max_small
+                        or total_small > convergence_total_small
+                    ):
                         break
 
-                if alpha_val == 0:
-                    break
+                    if old_sse is not None and current_sse > 0:
+                        if 100 * (old_sse - current_sse) / current_sse < scaled_tol:
+                            break
 
-                old_sse = current_sse
+                    if alpha_val == 0:
+                        break
+
+                    old_sse = current_sse
+            else:
+                remaining = config.iters_per_level
+                while remaining > 0:
+                    if verbose:
+                        until_print = print_every - (iteration % print_every)
+                        chunk = min(remaining, until_print)
+                    else:
+                        chunk = remaining
+
+                    (
+                        uv,
+                        steps_done,
+                        nsmall_j,
+                        total_small_j,
+                        old_sse_j,
+                        has_old_sse_j,
+                        stop_reason_j,
+                        _,
+                        last_a_j,
+                        last_jd_j,
+                        last_ja_j,
+                        last_rel_j,
+                    ) = bundle.multi_step(
+                        uv,
+                        lambda_d,
+                        lambda_a,
+                        n_avg,
+                        n_coarse_steps,
+                        chunk,
+                        scaled_tol,
+                        convergence_max_small,
+                        convergence_total_small,
+                        nsmall,
+                        total_small,
+                        old_sse,
+                        old_sse is not None,
+                    )
+
+                    steps_done_i = int(steps_done)
+                    iteration += steps_done_i
+                    total_iterations += steps_done_i
+                    remaining -= steps_done_i
+                    nsmall = int(nsmall_j)
+                    total_small = float(total_small_j)
+                    old_sse = float(old_sse_j) if bool(has_old_sse_j) else None
+                    stop_reason = int(stop_reason_j)
+
+                    if verbose and steps_done_i > 0 and iteration % print_every == 0:
+                        n_flipped, pct_err = bundle.stats(uv)
+                        print(
+                            f"  {iteration:5d} {n_avg:6d} {float(last_jd_j):10.4f} "
+                            f"{float(last_ja_j):10.4f} {float(last_rel_j):10.2e} "
+                            f"{float(last_a_j):10.2e} {n_flipped:8d} {pct_err:6.1f}%"
+                        )
+
+                    if stop_reason != 0:
+                        break
 
         if verbose:
-            n_flipped = int(count_flipped_triangles(uv, faces_jax))
-            pct_err = float(
-                _compute_distance_error_jit(uv, neighbors_jax, targets_jax, mask_jax)
-            )
+            n_flipped, pct_err = bundle.stats(uv)
             print(
                 f"  Pass {pass_idx + 1} done: {n_flipped} flipped, {pct_err:.1f}% err, "
                 f"total_small={total_small:.0f}"
@@ -1228,10 +1776,7 @@ def remove_negative_area(
 
     elapsed = time.time() - start_time
     if verbose:
-        n_flipped_final = int(count_flipped_triangles(uv, faces_jax))
-        pct_err_final = float(
-            _compute_distance_error_jit(uv, neighbors_jax, targets_jax, mask_jax)
-        )
+        n_flipped_final, pct_err_final = bundle.stats(uv)
         print(
             f"\nNegative area removal complete: {total_iterations} iterations "
             f"in {elapsed:.1f}s"
@@ -1405,6 +1950,7 @@ class SurfaceFlattener:
         self.fiducial_vertices: Optional[np.ndarray] = None
         self.orig_indices: Optional[np.ndarray] = None
         self.orig_area: Optional[float] = None  # Original 3D patch surface area
+        self._boundary_loop: Optional[np.ndarray] = None
 
         # K-ring data (set by compute_kring_distances)
         self.k_rings: Optional[list] = None
@@ -1412,6 +1958,10 @@ class SurfaceFlattener:
         self.avg_neighbors: Optional[float] = (
             None  # For FreeSurfer-style gradient normalization
         )
+        self._padded_neighbors: Optional[np.ndarray] = None
+        self._padded_targets: Optional[np.ndarray] = None
+        self._padded_mask: Optional[np.ndarray] = None
+        self._padded_k_rings_ref: Optional[list] = None
 
         # JAX arrays (set by prepare_optimization)
         self.neighbors_jax: Optional[jnp.ndarray] = None
@@ -1423,10 +1973,13 @@ class SurfaceFlattener:
         self.smooth_counts_jax: Optional[jnp.ndarray] = None
         self.is_boundary_jax: Optional[jnp.ndarray] = None
 
-        # JIT-compiled functions (set by prepare_optimization)
+        # JIT-compiled functions & fused optimizer bundle (set by prepare_optimization)
         self._compute_energies = None
         self._grad_J_d = None
         self._grad_J_a = None
+        self._undirected_edges = None
+        self._compact_smooth = None
+        self._optimizer_bundle: Optional[_FusedOptimizerBundle] = None
 
     def load_data(self, patch_path: str, surface_path: str) -> None:
         """Load patch and surface data.
@@ -1477,6 +2030,7 @@ class SurfaceFlattener:
             self.vertices, self.faces, strict=self.config.strict_topology
         )
         boundary = igl.boundary_loop(self.faces)
+        self._boundary_loop = boundary
 
         # Validate single boundary loop (no holes)
         n_loops, loops = count_boundary_loops(self.faces)
@@ -1522,6 +2076,11 @@ class SurfaceFlattener:
 
         kring_config = self.config.kring
 
+        self._padded_neighbors = None
+        self._padded_targets = None
+        self._padded_mask = None
+        self._padded_k_rings_ref = None
+
         if kring_config.n_neighbors_per_ring is None:
             # Use all neighbors
             if cache_path and os.path.exists(cache_path):
@@ -1530,18 +2089,29 @@ class SurfaceFlattener:
                 cached = np.load(cache_path, allow_pickle=True)
                 self.k_rings = list(cached["k_rings"])
                 self.target_distances = list(cached["target_distances"])
+                total_neighbors = sum(len(n) for n in self.k_rings)
             else:
                 if self.config.verbose:
                     print(
                         f"Computing {kring_config.k_ring}-ring geodesic distances "
                         f"(all neighbors)..."
                     )
-                self.k_rings, self.target_distances = compute_kring_geodesic_distances(
-                    self.fiducial_vertices,
-                    self.faces,
-                    kring_config.k_ring,
-                    tqdm_position=tqdm_position,
+                neighbors_p, targets_p, mask_p, total_neighbors = (
+                    compute_kring_geodesic_distances(
+                        self.fiducial_vertices,
+                        self.faces,
+                        kring_config.k_ring,
+                        tqdm_position=tqdm_position,
+                        return_padded=True,
+                    )
                 )
+                counts = mask_p.sum(axis=1)
+                self.k_rings = [neighbors_p[v, :c] for v, c in enumerate(counts)]
+                self.target_distances = [targets_p[v, :c] for v, c in enumerate(counts)]
+                self._padded_neighbors = neighbors_p
+                self._padded_targets = targets_p
+                self._padded_mask = mask_p
+                self._padded_k_rings_ref = self.k_rings
                 if cache_path:
                     if self.config.verbose:
                         print(f"Caching to {cache_path}...")
@@ -1561,21 +2131,30 @@ class SurfaceFlattener:
                 cached = np.load(cache_path, allow_pickle=True)
                 self.k_rings = list(cached["k_rings"])
                 self.target_distances = list(cached["target_distances"])
+                total_neighbors = sum(len(n) for n in self.k_rings)
             else:
                 if self.config.verbose:
                     print(
                         f"Computing {kring_config.k_ring}-ring geodesic distances "
                         f"with angular sampling ({kring_config.n_neighbors_per_ring}/ring)..."
                     )
-                self.k_rings, self.target_distances = (
+                neighbors_p, targets_p, mask_p, total_neighbors = (
                     compute_kring_geodesic_distances_angular(
                         self.fiducial_vertices,
                         self.faces,
                         kring_config.k_ring,
                         n_samples_per_ring=kring_config.n_neighbors_per_ring,
                         tqdm_position=tqdm_position,
+                        return_padded=True,
                     )
                 )
+                counts = mask_p.sum(axis=1)
+                self.k_rings = [neighbors_p[v, :c] for v, c in enumerate(counts)]
+                self.target_distances = [targets_p[v, :c] for v, c in enumerate(counts)]
+                self._padded_neighbors = neighbors_p
+                self._padded_targets = targets_p
+                self._padded_mask = mask_p
+                self._padded_k_rings_ref = self.k_rings
                 if cache_path:
                     if self.config.verbose:
                         print(f"Caching to {cache_path}...")
@@ -1589,7 +2168,6 @@ class SurfaceFlattener:
                     )
 
         # Compute and store average neighbors (used for FreeSurfer-style gradient normalization)
-        total_neighbors = sum(len(n) for n in self.k_rings)
         self.avg_neighbors = total_neighbors / len(self.k_rings)
 
         if self.config.verbose:
@@ -1608,12 +2186,20 @@ class SurfaceFlattener:
                 "Must call compute_kring_distances before prepare_optimization"
             )
 
-        # Prepare metric data
-        neighbors, targets, mask = prepare_metric_data(
-            self.k_rings, self.target_distances
-        )
+        # Prepare metric data (reuse pre-padded arrays when available)
+        if (
+            self._padded_neighbors is not None
+            and self._padded_k_rings_ref is self.k_rings
+        ):
+            neighbors = self._padded_neighbors
+            targets = self._padded_targets
+            mask = self._padded_mask
+        else:
+            neighbors, targets, mask = prepare_metric_data(
+                self.k_rings, self.target_distances
+            )
         self.neighbors_jax = jnp.asarray(neighbors)
-        self.targets_jax = jnp.asarray(targets)
+        self.targets_jax = jnp.asarray(targets.astype(np.float32, copy=False))
         self.mask_jax = jnp.asarray(mask)
 
         # Prepare smoothing data
@@ -1632,8 +2218,35 @@ class SurfaceFlattener:
         # Faces
         self.faces_jax = jnp.asarray(self.faces)
 
-        # Boundary mask for spring smoothing
-        boundary = igl.boundary_loop(self.faces)
+        # Compact smoothing & deduplicated undirected edges for fused optimizer
+        bn, bm, od, on, sc = prepare_compact_smoothing_data(
+            self.faces, len(self.vertices), cap_degree=8
+        )
+        self._compact_smooth = (
+            jnp.asarray(bn),
+            jnp.asarray(bm),
+            jnp.asarray(od),
+            jnp.asarray(on),
+            jnp.asarray(sc),
+        )
+        eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
+            neighbors, targets, mask
+        )
+        self._undirected_edges = (
+            jnp.asarray(eu),
+            jnp.asarray(ev),
+            jnp.asarray(et),
+            jnp.asarray(ew),
+            jnp.asarray(err_w),
+            float(tot_err),
+        )
+
+        # Boundary mask for spring smoothing (reuse cached boundary loop when valid)
+        boundary = (
+            self._boundary_loop
+            if self._boundary_loop is not None
+            else igl.boundary_loop(self.faces)
+        )
         is_boundary = np.zeros(len(self.vertices), dtype=bool)
         is_boundary[boundary] = True
         self.is_boundary_jax = jnp.asarray(is_boundary)
@@ -1649,6 +2262,15 @@ class SurfaceFlattener:
             self.targets_jax,
             self.mask_jax,
             self.faces_jax,
+        )
+        self._optimizer_bundle = _FusedOptimizerBundle(
+            neighbors_jax=self.neighbors_jax,
+            targets_jax=self.targets_jax,
+            mask_jax=self.mask_jax,
+            faces_jax=self.faces_jax,
+            avg_nbrs=self.avg_neighbors,
+            undirected_edges=self._undirected_edges,
+            compact_smooth=self._compact_smooth,
         )
 
     def initial_projection(self) -> np.ndarray:
@@ -1672,7 +2294,12 @@ class SurfaceFlattener:
                 raise RuntimeError(
                     "orig_area is not set; call load_data before initial_projection."
                 )
-            uv = flipfree_init(self.vertices, self.faces, method=method)
+            uv = flipfree_init(
+                self.vertices,
+                self.faces,
+                method=method,
+                boundary=self._boundary_loop,
+            )
             uv = scale_to_area(uv, np.asarray(self.faces), self.orig_area)
             return uv
         elif method == "freesurfer":
@@ -1775,6 +2402,7 @@ class SurfaceFlattener:
                 verbose=verbose,
                 orig_area=scale_orig_area,
                 snapshot_callback=_wrap_callback(snapshot_callback, "nar"),
+                _optimizer_bundle=self._optimizer_bundle,
             )
 
         # Main optimization phases
@@ -1790,12 +2418,12 @@ class SurfaceFlattener:
                 )
                 print("=" * 85)
 
-            J_d_curr, J_a_curr = self._compute_energies(jnp.asarray(uv))
             # Use fixed FreeSurfer-style weights directly
             lambda_d = phase.l_dist
             lambda_a = phase.l_nlarea
 
             if verbose:
+                J_d_curr, J_a_curr = self._compute_energies(jnp.asarray(uv))
                 print(f"  J_d={float(J_d_curr):.4f}, J_a={float(J_a_curr):.6f}")
                 print(f"  l_dist={lambda_d:.2e}, l_nlarea={lambda_a:.2e}")
 
@@ -1830,6 +2458,7 @@ class SurfaceFlattener:
                 grad_J_d_fn=self._grad_J_d,
                 grad_J_a_fn=self._grad_J_a,
                 snapshot_callback=phase_callback,
+                _optimizer_bundle=self._optimizer_bundle,
             )
 
         # Final negative area removal (FreeSurfer step 3)
@@ -1877,6 +2506,7 @@ class SurfaceFlattener:
                 verbose=verbose,
                 orig_area=None,  # No area-preserving scaling for final NAR
                 snapshot_callback=_wrap_callback(snapshot_callback, "final_nar"),
+                _optimizer_bundle=self._optimizer_bundle,
             )
 
         # Final spring smoothing

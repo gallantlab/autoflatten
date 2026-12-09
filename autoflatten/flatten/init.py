@@ -18,7 +18,10 @@ import numpy as np
 
 
 def flipfree_init(
-    vertices: np.ndarray, faces: np.ndarray, method: str = "tutte"
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    method: str = "tutte",
+    boundary: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute a flip-free 2D embedding of a disk-topology patch.
 
@@ -33,6 +36,9 @@ def flipfree_init(
         injective (Tutte's theorem) → no flipped triangles.
         ``lscm`` — least-squares conformal map (2 pinned boundary vertices). Lower angle
         distortion but *not* guaranteed flip-free.
+    boundary : ndarray of int, optional
+        Precomputed boundary loop vertex indices (from ``igl.boundary_loop``).
+        If None, computed from ``faces``.
 
     Returns
     -------
@@ -43,7 +49,7 @@ def flipfree_init(
 
     v = np.ascontiguousarray(vertices, dtype=np.float64)
     f = np.ascontiguousarray(faces, dtype=np.int64)
-    bnd = igl.boundary_loop(f)
+    bnd = igl.boundary_loop(f) if boundary is None else np.asarray(boundary)
     if bnd is None or len(bnd) == 0:
         raise ValueError("No boundary loop found; patch is not a disk.")
 
