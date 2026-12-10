@@ -1,0 +1,4889 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoFlatten Interactive Studio</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-panel: #111827;
+      --bg-card: #161f30;
+      --bg-elev: #1d283d;
+      --border: #26334d;
+      --border-hi: #384a6e;
+      --text: #e5e7eb;
+      --text-dim: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.16);
+      --green: #22c55e;
+      --green-dim: rgba(34, 197, 94, 0.15);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-dim: rgba(239, 68, 68, 0.16);
+      --gold: #fbbf24;
+      --magenta: #ff3df0;
+      --cyan: #22d3ee;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.4;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* ---------------- HEADER ---------------- */
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      min-height: 52px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      color: #f8fafc;
+      white-space: nowrap;
+    }
+
+    .subject-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-hi);
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1 1 240px;
+      max-width: 420px;
+      min-width: 180px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .status-pill.ready {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: var(--green-dim);
+      color: #86efac;
+    }
+    .status-pill.ready .dot {
+      background: var(--green);
+    }
+
+    .status-pill.running {
+      border-color: rgba(56, 189, 248, 0.45);
+      background: var(--accent-dim);
+      color: #7dd3fc;
+    }
+    .status-pill.running .dot {
+      background: var(--accent);
+      animation: pulseDot 1s ease-in-out infinite;
+    }
+
+    .status-pill.warn {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--amber-dim);
+      color: #fcd34d;
+    }
+    .status-pill.warn .dot {
+      background: var(--amber);
+    }
+
+    .status-pill.error {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: var(--red-dim);
+      color: #fca5a5;
+    }
+    .status-pill.error .dot {
+      background: var(--red);
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .progress-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 90px;
+    }
+
+    .progress-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: #090d14;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #0ea5e9, #22d3ee);
+      transition: width 0.08s linear;
+    }
+
+    .progress-pct {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      min-width: 36px;
+      text-align: right;
+    }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tele-badge {
+      display: flex;
+      flex-direction: column;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      min-width: 68px;
+    }
+
+    .tele-label {
+      font-size: 9px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+
+    .tele-val {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .tele-val.good { color: #86efac; }
+    .tele-val.warn { color: #fcd34d; }
+    .tele-val.bad  { color: #fca5a5; }
+
+    /* ---------------- WORKSPACE ---------------- */
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* ---------------- SIDEBAR ---------------- */
+    aside.sidebar {
+      width: 288px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    aside.sidebar::-webkit-scrollbar {
+      width: 6px;
+    }
+    aside.sidebar::-webkit-scrollbar-thumb {
+      background: var(--border-hi);
+      border-radius: 999px;
+    }
+
+    .panel-section {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+    }
+
+    .count-chip {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-elev);
+      color: var(--text-dim);
+      border: 1px solid var(--border);
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-elev);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.12s, border-color 0.12s, transform 0.06s;
+      user-select: none;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: #25334d;
+      border-color: #4b618b;
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: #0284c7;
+      border-color: #0ea5e9;
+      color: #f8fafc;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: #0369a1;
+      border-color: #38bdf8;
+    }
+
+    .btn-active {
+      background: rgba(34, 211, 238, 0.18);
+      border-color: var(--cyan);
+      color: #67e8f9;
+      box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.25) inset;
+    }
+
+    .btn-danger {
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.08);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.6);
+    }
+
+    .btn-sm {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .btn-row-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
+    }
+
+    .btn-emerald {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: rgba(52, 211, 153, 0.72);
+      color: #6ee7b7;
+    }
+    .btn-emerald:hover:not(:disabled) {
+      background: rgba(16, 185, 129, 0.34);
+      border-color: #34d399;
+    }
+
+    .select-input {
+      width: 100%;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+      cursor: pointer;
+    }
+    .select-input:focus {
+      border-color: var(--accent);
+    }
+
+    .slider-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: #0d1422;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .slider-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+    .slider-head strong {
+      font-family: var(--mono);
+      color: #34d399;
+    }
+    .slider-wrap input[type="range"] {
+      width: 100%;
+      accent-color: #34d399;
+      cursor: pointer;
+    }
+
+    .editor-card {
+      background: #0d1628;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 7px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .editor-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #7dd3fc;
+    }
+    .editor-head .chip-mono {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--cyan);
+      background: rgba(34, 211, 238, 0.12);
+      border: 1px solid rgba(34, 211, 238, 0.3);
+      border-radius: 4px;
+      padding: 1px 6px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .check-row input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+
+    .hint-text {
+      font-size: 11px;
+      color: var(--text-dim);
+      line-height: 1.35;
+    }
+
+    .input-text {
+      width: 100%;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+    }
+    .input-text:focus {
+      border-color: var(--accent);
+    }
+
+    .pending-box {
+      background: #0d1422;
+      border: 1px dashed var(--border-hi);
+      border-radius: 6px;
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .pending-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--cyan);
+      font-family: var(--mono);
+    }
+
+    .pending-actions {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr 1fr;
+      gap: 4px;
+    }
+
+    /* Cuts List */
+    .cuts-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .cuts-list::-webkit-scrollbar {
+      width: 5px;
+    }
+    .cuts-list::-webkit-scrollbar-thumb {
+      background: var(--border-hi);
+      border-radius: 999px;
+    }
+
+    .cuts-empty {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      text-align: center;
+      padding: 12px 6px;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+    }
+
+    .cut-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: #0f1624;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: opacity 0.12s, border-color 0.12s, background 0.12s;
+    }
+
+    .cut-item:hover {
+      border-color: var(--border-hi);
+      background: #141d30;
+    }
+
+    .cut-item.selected {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.28);
+    }
+
+    .cut-item.disabled {
+      opacity: 0.52;
+    }
+
+    .cut-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      border: 1px solid rgba(255,255,255,0.25);
+    }
+
+    .cut-meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .cut-name {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cut-sub {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10px;
+      color: var(--text-dim);
+      font-family: var(--mono);
+    }
+
+    .source-tag {
+      font-family: var(--sans);
+      font-size: 9.5px;
+      padding: 0px 5px;
+      border-radius: 4px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+      text-transform: lowercase;
+    }
+    .source-tag.custom {
+      color: #67e8f9;
+      border-color: rgba(34, 211, 238, 0.35);
+    }
+
+    .cut-toggle {
+      accent-color: var(--accent);
+      cursor: pointer;
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .cut-del {
+      appearance: none;
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 4px;
+      flex-shrink: 0;
+    }
+    .cut-del:hover {
+      color: #fca5a5;
+      background: var(--red-dim);
+    }
+
+    /* Segmented control */
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .segmented label {
+      text-align: center;
+      padding: 4px 6px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-weight: 550;
+      color: var(--text-dim);
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.12s, color 0.12s;
+    }
+
+    .segmented input {
+      display: none;
+    }
+
+    .segmented input:checked + span {
+      display: block;
+    }
+
+    .segmented label.active {
+      background: var(--bg-elev);
+      color: #f8fafc;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+    }
+
+    .legend-box {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .legend-bar {
+      height: 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: linear-gradient(90deg, #440154 0%, #3b528b 25%, #21918c 50%, #5ec962 75%, #fde725 100%);
+    }
+
+    .legend-ticks {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-dim);
+    }
+
+    /* ---------------- SPLIT VIEWPORT ---------------- */
+    .viewports {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      min-width: 0;
+      min-height: 0;
+      background: #070a10;
+    }
+
+    .pane {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 45%, #111929 0%, #080c14 78%);
+    }
+
+    .pane + .pane {
+      border-left: 1px solid var(--border);
+    }
+
+    .pane canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    #hud3dCanvas {
+      pointer-events: none;
+    }
+
+    .pane.pick-cursor #glCanvas {
+      cursor: crosshair;
+    }
+
+    .pane-overlay-tl {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      z-index: 4;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .pane-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: rgba(11, 15, 23, 0.78);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #e2e8f0;
+      width: fit-content;
+    }
+
+    .hover-readout {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #f9a8d4;
+      background: rgba(11, 15, 23, 0.8);
+      border: 1px solid rgba(255, 61, 240, 0.35);
+      border-radius: 5px;
+      padding: 2px 7px;
+      width: fit-content;
+      display: none;
+    }
+
+    .pane-overlay-tr {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      z-index: 4;
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .cam-btn {
+      appearance: none;
+      background: rgba(17, 24, 39, 0.82);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border-hi);
+      color: var(--text-dim);
+      font-size: 11px;
+      font-weight: 550;
+      padding: 3px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .cam-btn:hover {
+      color: #f8fafc;
+      border-color: var(--accent);
+      background: rgba(30, 41, 59, 0.92);
+    }
+
+    .pane-overlay-bl {
+      position: absolute;
+      bottom: 10px;
+      left: 12px;
+      z-index: 4;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(11, 15, 23, 0.74);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 10.5px;
+      color: var(--text-dim);
+    }
+
+    .swatch-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .pane-overlay-br {
+      position: absolute;
+      bottom: 10px;
+      right: 12px;
+      z-index: 4;
+      pointer-events: none;
+      font-size: 10.5px;
+      color: var(--text-muted);
+      background: rgba(11, 15, 23, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+    }
+
+    .empty-2d {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      pointer-events: none;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      text-align: center;
+      padding: 24px;
+      z-index: 2;
+    }
+
+    /* ---------------- TOAST ---------------- */
+    .toast-stack {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(640px, 92vw);
+      pointer-events: none;
+    }
+
+    .toast {
+      pointer-events: auto;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: #131c2e;
+      border: 1px solid var(--border-hi);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .toast.success { border-color: rgba(34, 197, 94, 0.5); }
+    .toast.error   { border-color: rgba(239, 68, 68, 0.6); background: #221319; }
+
+    .toast-body {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      word-break: break-all;
+    }
+
+    .toast-title {
+      font-weight: 650;
+      font-size: 12.5px;
+    }
+
+    .toast-mono {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .toast-close {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      cursor: pointer;
+      font-size: 16px;
+      line-height: 1;
+    }
+
+    @media (max-width: 960px) {
+      .viewports {
+        grid-template-columns: 1fr;
+        grid-template-rows: 1fr 1fr;
+      }
+      .pane + .pane {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      aside.sidebar {
+        width: 256px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP HEADER -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-title">AutoFlatten Interactive Studio</span>
+        <span class="subject-badge" id="badgeSubjectHemi">loading...</span>
+      </div>
+
+      <div class="status-group">
+        <span class="status-pill warn" id="statusPill">
+          <span class="dot"></span>
+          <span id="statusText">Connecting</span>
+        </span>
+        <div class="progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill" id="progressBarFill"></div>
+          </div>
+          <span class="progress-pct" id="progressPct">0%</span>
+        </div>
+        <button class="btn btn-sm" id="btnReconnect" style="display:none;">Reconnect</button>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="tele-badge" title="Backend startup & mesh decimation time">
+          <span class="tele-label">Startup</span>
+          <span class="tele-val" id="teleStartup">--</span>
+        </div>
+        <div class="tele-badge" title="Latest geodesic cut routing time">
+          <span class="tele-label">Route</span>
+          <span class="tele-val" id="teleRoute">--</span>
+        </div>
+        <div class="tele-badge" id="teleSolveCard" title="Interactive flattening solve time">
+          <span class="tele-label">Solve</span>
+          <span class="tele-val" id="teleSolve">--</span>
+        </div>
+        <div class="tele-badge" title="Mean geodesic distance % error">
+          <span class="tele-label">Mean % Error</span>
+          <span class="tele-val" id="teleError">--</span>
+        </div>
+        <div class="tele-badge" title="Number of inverted (flipped) triangles in 2D UV">
+          <span class="tele-label">Flipped Tris</span>
+          <span class="tele-val" id="teleFlips">--</span>
+        </div>
+        <div class="tele-badge" id="teleVertsCard" title="Coarse vertex count">
+          <span class="tele-label">Coarse Verts</span>
+          <span class="tele-val" id="teleVerts">--</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="workspace">
+      <!-- LEFT SIDEBAR -->
+      <aside class="sidebar">
+        <!-- Workflow Actions -->
+        <section class="panel-section">
+          <div class="section-header"><span>Workflow Actions</span></div>
+          <button class="btn" id="btnLoadTemplate">Load 5 Template Cuts</button>
+          <button class="btn btn-primary" id="btnFlattenNow">Flatten Now</button>
+          <label class="check-row">
+            <input type="checkbox" id="chkAutoFlatten" checked />
+            <span>Auto-Flatten on Edit</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="chkWarmStart" checked />
+            <span>Warm-Start UV</span>
+          </label>
+          <div class="btn-row">
+            <button class="btn btn-danger btn-sm" id="btnClearCuts">Clear All Cuts</button>
+            <button class="btn btn-sm" id="btnExport">Export .patch.3d</button>
+          </div>
+        </section>
+
+        <!-- Patch Region (Sub-Patch) -->
+        <section class="panel-section">
+          <div class="section-header">
+            <span>Patch Region</span>
+            <span class="count-chip" id="patchVertBadge">Full</span>
+          </div>
+          <select class="select-input" id="selPatchPreset">
+            <option value="full">Full Hemisphere</option>
+            <option value="atl">Anterior Temporal Lobe</option>
+            <option value="vtc">Ventral Temporal (VTC)</option>
+            <option value="occipital">Occipital / Early Visual</option>
+            <option value="sensorimotor">Sensorimotor Cortex</option>
+            <option value="frontal">Anterior Prefrontal</option>
+          </select>
+          <div class="btn-row-3">
+            <button class="btn btn-sm" id="btnPatchSeedMode" title="Click 3D cortex to place seed center">Seed+Radius</button>
+            <button class="btn btn-sm" id="btnPatchBoundaryMode" title="Pick waypoints along region border">Draw Border</button>
+            <button class="btn btn-sm" id="btnPatchReset" disabled>Reset Full</button>
+          </div>
+          <div class="slider-wrap" id="patchRadiusBox" style="display:none;">
+            <div class="slider-head">
+              <span>Geodesic Radius</span>
+              <strong id="lblPatchRadiusVal">55 mm</strong>
+            </div>
+            <input type="range" id="rngPatchRadius" min="20" max="105" step="5" value="55" />
+            <div class="hint-text">Drag the emerald seed ring in 3D or scrub radius.</div>
+          </div>
+          <div class="pending-box" id="patchBoundaryBox" style="display:none;">
+            <div class="pending-top" style="color:#34d399;">
+              <span id="patchPendingCount">Border: 0 pts</span>
+              <span style="color:var(--text-muted);font-size:10px;">Min 2–3 pts</span>
+            </div>
+            <label class="check-row">
+              <input type="checkbox" id="chkFenceMwall" checked />
+              <span>Fence Ends to Medial Wall</span>
+            </label>
+            <div class="btn-row">
+              <button class="btn btn-emerald btn-sm" id="btnCommitPatchBoundary" disabled>Create Patch</button>
+              <button class="btn btn-sm" id="btnFlipPatchSide" disabled>Flip Side</button>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm" id="btnUndoPatchPt" disabled>Undo Pt</button>
+              <button class="btn btn-sm" id="btnCancelPatchPt" disabled>Cancel</button>
+            </div>
+          </div>
+          <label class="check-row" id="rowExcludeMwall">
+            <input type="checkbox" id="chkExcludeMwall" checked />
+            <span>Exclude Medial Wall</span>
+          </label>
+          <label class="check-row" id="rowApplyCutsSubpatch" style="display:none;">
+            <input type="checkbox" id="chkApplyCutsSubpatch" />
+            <span>Apply Active Cuts Inside Patch</span>
+          </label>
+        </section>
+
+        <!-- Cut Tool -->
+        <section class="panel-section">
+          <div class="section-header"><span>Cut Tool</span></div>
+          <button class="btn" id="btnDrawMode">Draw Cut Mode: OFF</button>
+          <div class="hint-text">Click vertices in 3D when ON, or <b>Shift/Alt-click</b> anytime to pick!</div>
+
+          <label class="check-row">
+            <input type="checkbox" id="chkInstantCut" checked />
+            <span>2-Click Instant Cut</span>
+          </label>
+
+          <div class="pending-box">
+            <div class="pending-top">
+              <span id="pendingCount">Pending: 0 pts</span>
+              <span style="color:var(--text-muted);font-size:10px;">Enter / Bksp / Esc</span>
+            </div>
+            <div class="pending-actions">
+              <button class="btn btn-primary btn-sm" id="btnCommitCut" disabled>Commit Cut</button>
+              <button class="btn btn-sm" id="btnUndoPt" disabled>Undo</button>
+              <button class="btn btn-sm" id="btnCancelPts" disabled>Cancel</button>
+            </div>
+          </div>
+
+          <label class="check-row">
+            <input type="checkbox" id="chkSnapMwall" checked />
+            <span id="lblSnapMwall">Snap 1st Waypoint to Medial Wall</span>
+          </label>
+
+          <input type="text" class="input-text" id="inputCutName" placeholder="Optional cut name..." maxlength="48" />
+        </section>
+
+        <!-- Active Cuts List -->
+        <section class="panel-section">
+          <div class="section-header">
+            <span>Active Cuts</span>
+            <span class="count-chip" id="cutsCountBadge">0</span>
+          </div>
+          <div class="cuts-list" id="cutsList">
+            <div class="cuts-empty">No cuts loaded yet.</div>
+          </div>
+          <div class="editor-card" id="selectedCutEditor" style="display:none;">
+            <div class="editor-head">
+              <span id="lblEditCutName">Selected Cut</span>
+              <span class="chip-mono" id="lblEditCutHandle">Pt 1 / 5</span>
+            </div>
+            <label class="check-row">
+              <input type="checkbox" id="chkEditSnapMwall" />
+              <span id="lblEditSnapMwall">Snap Root (#1) to Medial Wall</span>
+            </label>
+            <div class="btn-row-3">
+              <button class="btn btn-sm" id="btnCutSubdivide" title="Insert intermediate control vertices along cut">+ Subdivide</button>
+              <button class="btn btn-sm" id="btnCutExtend" title="Click 3D surface to append tip waypoint">+ Extend</button>
+              <button class="btn btn-sm" id="btnCutDeletePt" title="Remove active handle (Del/Right-click)">Del Pt</button>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm" id="btnCutDone">Done Editing</button>
+              <button class="btn btn-sm" id="btnCutFocus">Inspect Vertices</button>
+            </div>
+            <div class="hint-text">
+              Drag numbered handles (or curve) on 3D brain. Tap <b>Arrow keys</b> to nudge active vertex by 1 step; Right-click handle to remove.
+            </div>
+          </div>
+        </section>
+
+        <!-- 2D Display Controls -->
+        <section class="panel-section">
+          <div class="section-header"><span>2D Display Controls</span></div>
+          <div class="segmented" id="colorModeSeg">
+            <label class="active" id="lblModeCurv">
+              <input type="radio" name="colorMode" value="curv" checked />
+              <span>Curvature</span>
+            </label>
+            <label id="lblModeDist">
+              <input type="radio" name="colorMode" value="distortion" />
+              <span>Metric Distortion %</span>
+            </label>
+          </div>
+
+          <div class="legend-box" id="distortionLegend">
+            <div class="legend-bar"></div>
+            <div class="legend-ticks">
+              <span>0%</span>
+              <span>17.5%</span>
+              <span>35%+</span>
+            </div>
+          </div>
+
+          <label class="check-row">
+            <input type="checkbox" id="chkShowFlips" checked />
+            <span>Show Flips (Red)</span>
+          </label>
+
+          <label class="check-row">
+            <input type="checkbox" id="chkMatch3dScale" />
+            <span>Match 3D Inflated Size (1:1)</span>
+          </label>
+
+          <button class="btn btn-sm" id="btnResetView">Reset Camera / Fit View</button>
+        </section>
+      </aside>
+
+      <!-- SPLIT VIEWPORT -->
+      <main class="viewports">
+        <!-- LEFT 50%: 3D INFLATED BRAIN (WEBGL1) -->
+        <section class="pane" id="pane3d">
+          <canvas id="glCanvas"></canvas>
+          <canvas id="hud3dCanvas"></canvas>
+
+          <div class="pane-overlay-tl">
+            <div class="pane-title">3D Inflated Surface (Coarse)</div>
+            <div class="hover-readout" id="hoverReadout3d"></div>
+          </div>
+
+          <div class="pane-overlay-tr">
+            <button class="cam-btn" data-cam="medial">Medial</button>
+            <button class="cam-btn" data-cam="lateral">Lateral</button>
+            <button class="cam-btn" data-cam="ventral">Ventral</button>
+            <button class="cam-btn" data-cam="occipital">Occipital</button>
+            <button class="cam-btn" data-cam="reset">Reset</button>
+          </div>
+
+          <div class="pane-overlay-bl">
+            <span><span class="swatch-dot" style="background:var(--gold)"></span>Medial Wall</span>
+            <span><span class="swatch-dot" style="background:#34d399"></span>Sub-Patch</span>
+            <span><span class="swatch-dot" style="background:var(--cyan)"></span>Pending</span>
+            <span><span class="swatch-dot" style="background:var(--magenta)"></span>Sync Cursor</span>
+          </div>
+
+          <div class="pane-overlay-br">
+            Drag: Orbit / Drag Handle · Arrows: 1-Vert Nudge · Scroll: Zoom · Shift/Alt+Click: Pick
+          </div>
+        </section>
+
+        <!-- RIGHT 50%: 2D LIVE FLATMAP (CANVAS2D) -->
+        <section class="pane" id="pane2d">
+          <canvas id="flatCanvas"></canvas>
+          <div class="empty-2d" id="empty2d">
+            <div style="font-weight:600;color:var(--text-dim);">2D Live Flatmap</div>
+            <div>Load template cuts or draw cuts in 3D, then flatten to watch live UV unfolding.</div>
+          </div>
+
+          <div class="pane-overlay-tl">
+            <div class="pane-title">
+              <span>2D Live Flatmap</span>
+              <span class="count-chip" id="flatStatsChip">0 tris</span>
+            </div>
+            <div class="hover-readout" id="hoverReadout2d"></div>
+          </div>
+
+          <div class="pane-overlay-tr">
+            <button class="cam-btn" id="btnActualSize2d" title="Match 2D flatmap scale 1:1 to 3D inflated surface">1:1 Inflated Size</button>
+            <button class="cam-btn" id="btnFit2d">Fit View</button>
+          </div>
+
+          <div class="pane-overlay-br">
+            Drag: Pan · Scroll: Zoom · Double-Click: Fit View
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ================================================================
+       * APPLICATION STATE
+       * ================================================================ */
+      const state = {
+        ws: null,
+        connected: false,
+        optimizing: false,
+        subject: "",
+        hemi: "lh",
+        nFineVerts: 0,
+        nCoarseVerts: 0,
+        nCoarseFaces: 0,
+
+        // Mesh buffers (typed arrays for speed)
+        verticesInf: null,     // Float32Array (N * 3)
+        normalsInf: null,      // Float32Array (N * 3)
+        faces: null,           // Int32Array (F * 3)
+        curv: null,            // Float32Array (N)
+        mwallBorder: [],       // Array<number>
+        cuts: [],              // Array<{id, name, color, enabled, source, n_fine, coarse_indices}>
+        windingSign: 1,        // +1 if CCW outward, -1 if CW
+        meshCenter: [0, 0, 0],
+        meshRadius: 100,
+
+        // Flattening / 2D state
+        activeFaces: null,     // Int32Array (AF * 3)
+        activeVertMask: null,  // Uint8Array (N)
+        activeVertList: [],    // Array<number>
+        uv: null,              // Float32Array (N * 2)
+        distortionPct: null,   // Float32Array (N)
+        flippedMask: null,     // Uint8Array (AF)
+        flips: 0,
+        meanPctErr: null,
+        timings: null,
+
+        // Tool & display controls
+        drawMode: false,
+        pendingWaypoints: [],  // Array<number>
+        selectedCutId: null,
+        selectedWaypointIdx: -1,
+        extendCutMode: false,
+        dragPreviewCutId: null,
+        dragPreviewWaypoints: null,
+        dragPreviewPath: null,
+        hoveredVertex: -1,
+        hoverSource: null,     // "3d" | "2d" | null
+        colorMode: "curv",     // "curv" | "distortion"
+        showFlips: true,
+        match3dScale: false,
+        mwall: { available: false, excluded: true, n_fine: 0, n_coarse: 0, coarse_indices: [] },
+        mwallCoarseMask: null, // Uint8Array (N)
+
+        // Coarse adjacency & Sub-Patch state
+        adjList: null,         // Array<Array<{to: number, dist: number}>>
+        adjSet: null,          // Array<Set<number>>
+        patchPickMode: null,   // null | "seed" | "boundary"
+        pendingPatchWaypoints: [],
+        patch: {
+          mode: "full",
+          preset_id: "full",
+          name: "Full Hemisphere",
+          is_subpatch: false,
+          seed_coarse: null,
+          radius_mm: 55,
+          boundary_waypoints: [],
+          boundary_path_coarse: [],
+          fence_to_mwall: true,
+          invert: false,
+          apply_cuts: false,
+          n_coarse: 0,
+          coarse_mask: null,
+          border_coarse: [],
+        },
+        patchMaskFloat: null,  // Float32Array (N)
+      };
+
+      /* ================================================================
+       * COLOR LOOKUP TABLES (64 BUCKETS FOR ULTRA-FAST 2D BATCH FILL)
+       * ================================================================ */
+      const BUCKETS = 64;
+      const CURV_PALETTE = new Array(BUCKETS);
+      const DIST_PALETTE = new Array(BUCKETS);
+
+      function buildPalettes() {
+        // Curvature: gyrus <= 0 (#c7cdd6: 199,205,214) -> sulcus > 0 (#4d535e: 77,83,94)
+        for (let i = 0; i < BUCKETS; i++) {
+          const t = i / (BUCKETS - 1); // mapped from [-0.5, 0.5]
+          const c = (t - 0.5) * 1.0;
+          const s = 1.0 / (1.0 + Math.exp(-Math.max(-20, Math.min(20, c * 12.0))));
+          const r = Math.round(199 + (77 - 199) * s);
+          const g = Math.round(205 + (83 - 205) * s);
+          const b = Math.round(214 + (94 - 214) * s);
+          CURV_PALETTE[i] = `rgb(${r},${g},${b})`;
+        }
+
+        // Viridis 5-stop LUT for 0% -> 35% distortion
+        const stops = [
+          [68, 1, 84],     // #440154 (0%)
+          [59, 82, 139],   // #3b528b
+          [33, 145, 140],  // #21918c
+          [94, 201, 98],   // #5ec962
+          [253, 231, 37],  // #fde725 (35%+)
+        ];
+        for (let i = 0; i < BUCKETS; i++) {
+          const x = (i / (BUCKETS - 1)) * (stops.length - 1);
+          const idx = Math.min(stops.length - 2, Math.floor(x));
+          const f = x - idx;
+          const c0 = stops[idx];
+          const c1 = stops[idx + 1];
+          const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+          const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+          const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+          DIST_PALETTE[i] = `rgb(${r},${g},${b})`;
+        }
+      }
+      buildPalettes();
+
+      function curvToBucket(c) {
+        const norm = Math.max(0, Math.min(1, c + 0.5));
+        return Math.min(BUCKETS - 1, Math.floor(norm * (BUCKETS - 1) + 0.5));
+      }
+
+      function distToBucket(pct) {
+        const norm = Math.max(0, Math.min(1, pct / 35.0));
+        return Math.min(BUCKETS - 1, Math.floor(norm * (BUCKETS - 1) + 0.5));
+      }
+
+      function parseHexRgb(hex) {
+        if (!hex || typeof hex !== "string") return [0.13, 0.83, 0.93];
+        const m = hex.trim().match(/^#?([0-9a-f]{6})$/i);
+        if (!m) return [0.13, 0.83, 0.93];
+        const n = parseInt(m[1], 16);
+        return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+      }
+
+      /* ================================================================
+       * DOM REFERENCES
+       * ================================================================ */
+      const el = {
+        badgeSubjectHemi: document.getElementById("badgeSubjectHemi"),
+        statusPill: document.getElementById("statusPill"),
+        statusText: document.getElementById("statusText"),
+        progressBarFill: document.getElementById("progressBarFill"),
+        progressPct: document.getElementById("progressPct"),
+        btnReconnect: document.getElementById("btnReconnect"),
+
+        teleStartup: document.getElementById("teleStartup"),
+        teleRoute: document.getElementById("teleRoute"),
+        teleSolve: document.getElementById("teleSolve"),
+        teleSolveCard: document.getElementById("teleSolveCard"),
+        teleError: document.getElementById("teleError"),
+        teleFlips: document.getElementById("teleFlips"),
+        teleVerts: document.getElementById("teleVerts"),
+        teleVertsCard: document.getElementById("teleVertsCard"),
+
+        btnLoadTemplate: document.getElementById("btnLoadTemplate"),
+        btnFlattenNow: document.getElementById("btnFlattenNow"),
+        chkAutoFlatten: document.getElementById("chkAutoFlatten"),
+        chkWarmStart: document.getElementById("chkWarmStart"),
+        btnClearCuts: document.getElementById("btnClearCuts"),
+        btnExport: document.getElementById("btnExport"),
+
+        btnDrawMode: document.getElementById("btnDrawMode"),
+        chkInstantCut: document.getElementById("chkInstantCut"),
+        pendingCount: document.getElementById("pendingCount"),
+        btnCommitCut: document.getElementById("btnCommitCut"),
+        btnUndoPt: document.getElementById("btnUndoPt"),
+        btnCancelPts: document.getElementById("btnCancelPts"),
+        chkSnapMwall: document.getElementById("chkSnapMwall"),
+        lblSnapMwall: document.getElementById("lblSnapMwall"),
+        inputCutName: document.getElementById("inputCutName"),
+
+        cutsCountBadge: document.getElementById("cutsCountBadge"),
+        cutsList: document.getElementById("cutsList"),
+        selectedCutEditor: document.getElementById("selectedCutEditor"),
+        lblEditCutName: document.getElementById("lblEditCutName"),
+        lblEditCutHandle: document.getElementById("lblEditCutHandle"),
+        chkEditSnapMwall: document.getElementById("chkEditSnapMwall"),
+        lblEditSnapMwall: document.getElementById("lblEditSnapMwall"),
+        btnCutSubdivide: document.getElementById("btnCutSubdivide"),
+        btnCutExtend: document.getElementById("btnCutExtend"),
+        btnCutDeletePt: document.getElementById("btnCutDeletePt"),
+        btnCutDone: document.getElementById("btnCutDone"),
+        btnCutFocus: document.getElementById("btnCutFocus"),
+
+        patchVertBadge: document.getElementById("patchVertBadge"),
+        selPatchPreset: document.getElementById("selPatchPreset"),
+        btnPatchSeedMode: document.getElementById("btnPatchSeedMode"),
+        btnPatchBoundaryMode: document.getElementById("btnPatchBoundaryMode"),
+        btnPatchReset: document.getElementById("btnPatchReset"),
+        patchRadiusBox: document.getElementById("patchRadiusBox"),
+        lblPatchRadiusVal: document.getElementById("lblPatchRadiusVal"),
+        rngPatchRadius: document.getElementById("rngPatchRadius"),
+        patchBoundaryBox: document.getElementById("patchBoundaryBox"),
+        patchPendingCount: document.getElementById("patchPendingCount"),
+        chkFenceMwall: document.getElementById("chkFenceMwall"),
+        btnCommitPatchBoundary: document.getElementById("btnCommitPatchBoundary"),
+        btnFlipPatchSide: document.getElementById("btnFlipPatchSide"),
+        btnUndoPatchPt: document.getElementById("btnUndoPatchPt"),
+        btnCancelPatchPt: document.getElementById("btnCancelPatchPt"),
+        rowApplyCutsSubpatch: document.getElementById("rowApplyCutsSubpatch"),
+        chkApplyCutsSubpatch: document.getElementById("chkApplyCutsSubpatch"),
+        rowExcludeMwall: document.getElementById("rowExcludeMwall"),
+        chkExcludeMwall: document.getElementById("chkExcludeMwall"),
+
+        lblModeCurv: document.getElementById("lblModeCurv"),
+        lblModeDist: document.getElementById("lblModeDist"),
+        chkShowFlips: document.getElementById("chkShowFlips"),
+        chkMatch3dScale: document.getElementById("chkMatch3dScale"),
+        btnResetView: document.getElementById("btnResetView"),
+
+        pane3d: document.getElementById("pane3d"),
+        glCanvas: document.getElementById("glCanvas"),
+        hud3dCanvas: document.getElementById("hud3dCanvas"),
+        hoverReadout3d: document.getElementById("hoverReadout3d"),
+
+        pane2d: document.getElementById("pane2d"),
+        flatCanvas: document.getElementById("flatCanvas"),
+        empty2d: document.getElementById("empty2d"),
+        flatStatsChip: document.getElementById("flatStatsChip"),
+        hoverReadout2d: document.getElementById("hoverReadout2d"),
+        btnActualSize2d: document.getElementById("btnActualSize2d"),
+        btnFit2d: document.getElementById("btnFit2d"),
+
+        toastStack: document.getElementById("toastStack"),
+      };
+
+      /* ================================================================
+       * TOAST & STATUS HELPERS
+       * ================================================================ */
+      function showToast(title, detailLines = [], kind = "info", durationMs = 6000) {
+        const card = document.createElement("div");
+        card.className = `toast ${kind}`;
+        const body = document.createElement("div");
+        body.className = "toast-body";
+        const t = document.createElement("div");
+        t.className = "toast-title";
+        t.textContent = title;
+        body.appendChild(t);
+        for (const line of detailLines) {
+          const d = document.createElement("div");
+          d.className = "toast-mono";
+          d.textContent = line;
+          body.appendChild(d);
+        }
+        const closeBtn = document.createElement("button");
+        closeBtn.className = "toast-close";
+        closeBtn.textContent = "\u00d7";
+        closeBtn.onclick = () => card.remove();
+        card.appendChild(body);
+        card.appendChild(closeBtn);
+        el.toastStack.appendChild(card);
+        if (durationMs > 0) {
+          setTimeout(() => {
+            if (card.parentNode) card.remove();
+          }, durationMs);
+        }
+      }
+
+      function setStatus(kind, text, pct = null) {
+        el.statusPill.className = `status-pill ${kind}`;
+        el.statusText.textContent = text;
+        if (pct !== null) {
+          const clamped = Math.max(0, Math.min(100, pct));
+          el.progressBarFill.style.width = `${clamped.toFixed(1)}%`;
+          el.progressPct.textContent = `${Math.round(clamped)}%`;
+        }
+      }
+
+      function updateTelemetryBadges() {
+        if (state.meanPctErr !== null && Number.isFinite(state.meanPctErr)) {
+          el.teleError.textContent = `${state.meanPctErr.toFixed(2)}%`;
+          el.teleError.className =
+            "tele-val " + (state.meanPctErr < 5 ? "good" : state.meanPctErr < 12 ? "warn" : "bad");
+        }
+        if (state.activeFaces) {
+          el.teleFlips.textContent = String(state.flips);
+          el.teleFlips.className = "tele-val " + (state.flips === 0 ? "good" : "bad");
+        }
+      }
+
+      /* ================================================================
+       * VECTOR & MATRIX MATH (COLUMN-MAJOR 4x4 FOR WEBGL1)
+       * ================================================================ */
+      function v3Cross(a, b) {
+        return [
+          a[1] * b[2] - a[2] * b[1],
+          a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0],
+        ];
+      }
+
+      function v3Dot(a, b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      }
+
+      function v3Normalize(v) {
+        const len = Math.hypot(v[0], v[1], v[2]) || 1;
+        return [v[0] / len, v[1] / len, v[2] / len];
+      }
+
+      function v3AddScaled(a, b, s) {
+        return [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+      }
+
+      function rotVecAroundAxis(v, axis, angle) {
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const k = v3Dot(axis, v) * (1 - c);
+        const cr = v3Cross(axis, v);
+        return [
+          v[0] * c + cr[0] * s + axis[0] * k,
+          v[1] * c + cr[1] * s + axis[1] * k,
+          v[2] * c + cr[2] * s + axis[2] * k,
+        ];
+      }
+
+      function mat4Perspective(fovyRad, aspect, near, far) {
+        const f = 1.0 / Math.tan(fovyRad * 0.5);
+        const nf = 1.0 / (near - far);
+        const out = new Float32Array(16);
+        out[0] = f / Math.max(aspect, 1e-4);
+        out[5] = f;
+        out[10] = (far + near) * nf;
+        out[11] = -1;
+        out[14] = 2 * far * near * nf;
+        return out;
+      }
+
+      function mat4Mul(a, b) {
+        const out = new Float32Array(16);
+        for (let col = 0; col < 4; col++) {
+          const b0 = b[col * 4];
+          const b1 = b[col * 4 + 1];
+          const b2 = b[col * 4 + 2];
+          const b3 = b[col * 4 + 3];
+          out[col * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+          out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+          out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+          out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+        }
+        return out;
+      }
+
+      function mat4Invert(m) {
+        const inv = new Float32Array(16);
+        const m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+        const m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+        const m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+        const m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+
+        const b00 = m00 * m11 - m01 * m10;
+        const b01 = m00 * m12 - m02 * m10;
+        const b02 = m00 * m13 - m03 * m10;
+        const b03 = m01 * m12 - m02 * m11;
+        const b04 = m01 * m13 - m03 * m11;
+        const b05 = m02 * m13 - m03 * m12;
+        const b06 = m20 * m31 - m21 * m30;
+        const b07 = m20 * m32 - m22 * m30;
+        const b08 = m20 * m33 - m23 * m30;
+        const b09 = m21 * m32 - m22 * m31;
+        const b10 = m21 * m33 - m23 * m31;
+        const b11 = m22 * m33 - m23 * m32;
+
+        let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+        if (Math.abs(det) < 1e-18) return null;
+        det = 1.0 / det;
+
+        inv[0]  = ( m11 * b11 - m12 * b10 + m13 * b09) * det;
+        inv[1]  = (-m01 * b11 + m02 * b10 - m03 * b09) * det;
+        inv[2]  = ( m31 * b05 - m32 * b04 + m33 * b03) * det;
+        inv[3]  = (-m21 * b05 + m22 * b04 - m23 * b03) * det;
+        inv[4]  = (-m10 * b11 + m12 * b08 - m13 * b07) * det;
+        inv[5]  = ( m00 * b11 - m02 * b08 + m03 * b07) * det;
+        inv[6]  = (-m30 * b05 + m32 * b02 - m33 * b01) * det;
+        inv[7]  = ( m20 * b05 - m22 * b02 + m23 * b01) * det;
+        inv[8]  = ( m10 * b10 - m11 * b08 + m13 * b06) * det;
+        inv[9]  = (-m00 * b10 + m01 * b08 - m03 * b06) * det;
+        inv[10] = ( m30 * b04 - m31 * b02 + m33 * b00) * det;
+        inv[11] = (-m20 * b04 + m21 * b02 - m23 * b00) * det;
+        inv[12] = (-m10 * b09 + m11 * b07 - m12 * b06) * det;
+        inv[13] = ( m00 * b09 - m01 * b07 + m02 * b06) * det;
+        inv[14] = (-m30 * b03 + m31 * b01 - m32 * b00) * det;
+        inv[15] = ( m20 * b03 - m21 * b01 + m22 * b00) * det;
+        return inv;
+      }
+
+      function transformPoint4(m, x, y, z, w = 1) {
+        const ox = m[0] * x + m[4] * y + m[8]  * z + m[12] * w;
+        const oy = m[1] * x + m[5] * y + m[9]  * z + m[13] * w;
+        const oz = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+        const ow = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+        const invW = Math.abs(ow) > 1e-12 ? 1.0 / ow : 1.0;
+        return [ox * invW, oy * invW, oz * invW, ow];
+      }
+
+      /* ================================================================
+       * 3D CAMERA & VIEW PRESETS
+       * ================================================================ */
+      const cam3d = {
+        target: [0, 0, 0],
+        dist: 260,
+        fovy: (40 * Math.PI) / 180,
+        right: [0, -1, 0],
+        up: [0, 0, 1],
+        back: [-1, 0, 0],
+        viewMat: new Float32Array(16),
+        projMat: new Float32Array(16),
+        pvMat: new Float32Array(16),
+        invPvMat: null,
+        width: 1,
+        height: 1,
+      };
+
+      function setCameraPreset(preset) {
+        const isLh = (state.hemi || "lh").toLowerCase().startsWith("l");
+        let eyeDir;
+        let worldUp = [0, 0, 1];
+        if (preset === "lateral" || preset === "reset") {
+          eyeDir = isLh ? [-1, 0, 0] : [1, 0, 0];
+        } else if (preset === "medial") {
+          eyeDir = isLh ? [1, 0, 0] : [-1, 0, 0];
+        } else if (preset === "ventral") {
+          eyeDir = [0, 0, -1];
+          worldUp = [0, 1, 0];
+        } else if (preset === "occipital") {
+          eyeDir = [0, -1, 0];
+        } else {
+          eyeDir = isLh ? [-1, 0, 0] : [1, 0, 0];
+        }
+        cam3d.back = v3Normalize(eyeDir);
+        cam3d.right = v3Normalize(v3Cross(worldUp, cam3d.back));
+        cam3d.up = v3Cross(cam3d.back, cam3d.right);
+        cam3d.target = [...state.meshCenter];
+        cam3d.dist = Math.max(10, state.meshRadius * 2.85);
+        request3DRender();
+      }
+
+      function updateCameraMatrices(cssW, cssH) {
+        cam3d.width = Math.max(1, cssW);
+        cam3d.height = Math.max(1, cssH);
+        const R = cam3d.right;
+        const U = cam3d.up;
+        const B = cam3d.back;
+        const eye = v3AddScaled(cam3d.target, B, cam3d.dist);
+
+        const V = cam3d.viewMat;
+        V[0] = R[0]; V[1] = U[0]; V[2]  = B[0]; V[3]  = 0;
+        V[4] = R[1]; V[5] = U[1]; V[6]  = B[1]; V[7]  = 0;
+        V[8] = R[2]; V[9] = U[2]; V[10] = B[2]; V[11] = 0;
+        V[12] = -v3Dot(R, eye);
+        V[13] = -v3Dot(U, eye);
+        V[14] = -v3Dot(B, eye);
+        V[15] = 1;
+
+        const near = Math.max(0.5, cam3d.dist - state.meshRadius * 2.5);
+        const far = cam3d.dist + state.meshRadius * 3.5;
+        cam3d.projMat = mat4Perspective(cam3d.fovy, cam3d.width / cam3d.height, near, far);
+        cam3d.pvMat = mat4Mul(cam3d.projMat, cam3d.viewMat);
+        cam3d.invPvMat = mat4Invert(cam3d.pvMat);
+      }
+
+      /* ================================================================
+       * WEBGL1 3D BRAIN RENDERER + DEPTH-OCCLUDED CUT/MWALL OVERLAYS
+       * ================================================================ */
+      const glState = {
+        gl: null,
+        hasUint32: false,
+        meshProg: null,
+        overlayProg: null,
+        posBuf: null,
+        normBuf: null,
+        curvBuf: null,
+        idxBuf: null,
+        idxCount: 0,
+        idxType: 0,
+        mwallPtBuf: null,
+        mwallPtCount: 0,
+        patchMaskBuf: null,
+        patchBorderBuf: null,
+        patchBorderCount: 0,
+        cutRenderItems: [], // Array<{colorRgb, ptBuf, ptCount, lineBuf, lineCount}>
+      };
+
+      function compileShader(gl, type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          throw new Error("Shader compile error: " + gl.getShaderInfoLog(sh));
+        }
+        return sh;
+      }
+
+      function createProgram(gl, vsSrc, fsSrc) {
+        const p = gl.createProgram();
+        gl.attachShader(p, compileShader(gl, gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(p, compileShader(gl, gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+          throw new Error("Program link error: " + gl.getProgramInfoLog(p));
+        }
+        return p;
+      }
+
+      function initWebGL() {
+        const canvas = el.glCanvas;
+        const gl =
+          canvas.getContext("webgl", { antialias: true, alpha: true }) ||
+          canvas.getContext("experimental-webgl", { antialias: true, alpha: true });
+        if (!gl) {
+          showToast("WebGL1 unavailable", ["Browser does not support WebGL1."], "error", 0);
+          return;
+        }
+        glState.gl = gl;
+        glState.hasUint32 = !!gl.getExtension("OES_element_index_uint");
+
+        const meshVS = `
+          attribute vec3 aPos;
+          attribute vec3 aNorm;
+          attribute float aCurv;
+          attribute float aPatchMask;
+          uniform mat4 uView;
+          uniform mat4 uProj;
+          varying vec3 vNormalView;
+          varying vec3 vPosView;
+          varying float vCurv;
+          varying float vPatchMask;
+          void main() {
+            vec4 vp = uView * vec4(aPos, 1.0);
+            vPosView = vp.xyz;
+            vNormalView = mat3(uView) * aNorm;
+            vCurv = aCurv;
+            vPatchMask = aPatchMask;
+            gl_Position = uProj * vp;
+          }
+        `;
+
+        const meshFS = `
+          precision mediump float;
+          varying vec3 vNormalView;
+          varying vec3 vPosView;
+          varying float vCurv;
+          varying float vPatchMask;
+          void main() {
+            vec3 N = normalize(vNormalView);
+            if (!gl_FrontFacing) N = -N;
+            vec3 V = normalize(-vPosView);
+
+            // Smooth sigmoid blend: gyrus (#c7cdd6) vs sulcus (#4d535e)
+            float s = 1.0 / (1.0 + exp(clamp(-vCurv * 12.0, -20.0, 20.0)));
+            vec3 gyrusCol = vec3(0.780, 0.804, 0.839);
+            vec3 sulcusCol = vec3(0.302, 0.325, 0.369);
+            vec3 baseColor = mix(gyrusCol, sulcusCol, s);
+
+            // Key + fill + subtle view-aligned rim/specular
+            vec3 L1 = normalize(vec3(0.45, 0.65, 0.72));
+            vec3 L2 = normalize(vec3(-0.6, -0.35, 0.35));
+            float diff1 = max(dot(N, L1), 0.0);
+            float diff2 = max(dot(N, L2), 0.0);
+            vec3 H = normalize(L1 + V);
+            float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.14;
+            float rim = pow(1.0 - max(dot(N, V), 0.0), 2.8) * 0.14;
+
+            vec3 lit = baseColor * (0.28 + 0.64 * diff1 + 0.20 * diff2) + vec3(spec + rim);
+            vec3 dimmed = mix(vec3(0.06, 0.09, 0.14), lit * 0.28, 0.82);
+            gl_FragColor = vec4(mix(dimmed, lit, clamp(vPatchMask, 0.0, 1.0)), 1.0);
+          }
+        `;
+
+        const overlayVS = `
+          attribute vec3 aPos;
+          uniform mat4 uPV;
+          uniform float uPointSize;
+          uniform float uDepthBias;
+          void main() {
+            vec4 clip = uPV * vec4(aPos, 1.0);
+            clip.z -= uDepthBias * clip.w;
+            gl_Position = clip;
+            gl_PointSize = uPointSize;
+          }
+        `;
+
+        const overlayFS = `
+          precision mediump float;
+          uniform vec3 uColor;
+          uniform float uRoundPoint;
+          void main() {
+            if (uRoundPoint > 0.5) {
+              vec2 c = gl_PointCoord - vec2(0.5);
+              if (dot(c, c) > 0.25) discard;
+            }
+            gl_FragColor = vec4(uColor, 1.0);
+          }
+        `;
+
+        glState.meshProg = createProgram(gl, meshVS, meshFS);
+        glState.overlayProg = createProgram(gl, overlayVS, overlayFS);
+
+        glState.posBuf = gl.createBuffer();
+        glState.normBuf = gl.createBuffer();
+        glState.curvBuf = gl.createBuffer();
+        glState.patchMaskBuf = gl.createBuffer();
+        glState.idxBuf = gl.createBuffer();
+        glState.mwallPtBuf = gl.createBuffer();
+        glState.patchBorderBuf = gl.createBuffer();
+      }
+
+      function uploadMeshToGL() {
+        const gl = glState.gl;
+        if (!gl || !state.verticesInf || !state.faces) return;
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, state.verticesInf, gl.STATIC_DRAW);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.normBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, state.normalsInf, gl.STATIC_DRAW);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.curvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, state.curv, gl.STATIC_DRAW);
+
+        const pMask = state.patchMaskFloat || new Float32Array(state.nCoarseVerts).fill(1.0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchMaskBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, pMask, gl.STATIC_DRAW);
+
+        update3DIndexBuffer();
+        uploadMwallToGL();
+        uploadPatchToGL();
+        uploadCutsToGL();
+      }
+
+      function rebuildMwallCoarseMask() {
+        const N = state.nCoarseVerts || 0;
+        const mask = new Uint8Array(N);
+        const list = (state.mwall && state.mwall.coarse_indices) || [];
+        for (let i = 0; i < list.length; i++) {
+          const vi = list[i];
+          if (vi >= 0 && vi < N) mask[vi] = 1;
+        }
+        state.mwallCoarseMask = mask;
+        if (state.mwall && state.mwall.excluded && state.hoveredVertex >= 0 && mask[state.hoveredVertex]) {
+          state.hoveredVertex = -1;
+          state.hoverSource = null;
+          updateHoverReadout();
+        }
+      }
+
+      function update3DIndexBuffer() {
+        const gl = glState.gl;
+        if (!gl || !state.faces) return;
+        const faces = state.faces;
+        const numFaces = faces.length / 3;
+        const hideMwall = !!(
+          (!state.mwall || !state.mwall.available || state.mwall.excluded) &&
+          state.mwallCoarseMask &&
+          state.mwall &&
+          state.mwall.n_coarse > 0
+        );
+
+        let uploadFaces;
+        if (hideMwall) {
+          const mw = state.mwallCoarseMask;
+          const filtered = new Int32Array(faces.length);
+          let k = 0;
+          for (let f = 0; f < numFaces; f++) {
+            const b = f * 3;
+            const i0 = faces[b];
+            const i1 = faces[b + 1];
+            const i2 = faces[b + 2];
+            if (mw[i0] || mw[i1] || mw[i2]) continue;
+            filtered[k++] = i0;
+            filtered[k++] = i1;
+            filtered[k++] = i2;
+          }
+          uploadFaces = filtered.subarray(0, k);
+        } else {
+          uploadFaces = faces;
+        }
+
+        glState.idxCount = uploadFaces.length;
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glState.idxBuf);
+        if (state.nCoarseVerts <= 65535) {
+          const idx16 = new Uint16Array(uploadFaces);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx16, gl.STATIC_DRAW);
+          glState.idxType = gl.UNSIGNED_SHORT;
+        } else if (glState.hasUint32) {
+          const idx32 = new Uint32Array(uploadFaces);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx32, gl.STATIC_DRAW);
+          glState.idxType = gl.UNSIGNED_INT;
+        } else {
+          const idx16 = new Uint16Array(uploadFaces);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx16, gl.STATIC_DRAW);
+          glState.idxType = gl.UNSIGNED_SHORT;
+        }
+      }
+
+      function buildCoarseAdjacency() {
+        const N = state.nCoarseVerts;
+        const F = state.nCoarseFaces;
+        const verts = state.verticesInf;
+        const faces = state.faces;
+        if (!N || !verts || !faces) {
+          state.adjList = null;
+          return;
+        }
+        const adj = new Array(N);
+        const seen = new Array(N);
+        for (let i = 0; i < N; i++) {
+          adj[i] = [];
+          seen[i] = new Set();
+        }
+        const addEdge = (a, b) => {
+          if (seen[a].has(b)) return;
+          seen[a].add(b);
+          seen[b].add(a);
+          const dx = verts[a * 3] - verts[b * 3];
+          const dy = verts[a * 3 + 1] - verts[b * 3 + 1];
+          const dz = verts[a * 3 + 2] - verts[b * 3 + 2];
+          const d = Math.hypot(dx, dy, dz);
+          adj[a].push({ to: b, dist: d });
+          adj[b].push({ to: a, dist: d });
+        };
+        for (let f = 0; f < F; f++) {
+          const i0 = faces[f * 3];
+          const i1 = faces[f * 3 + 1];
+          const i2 = faces[f * 3 + 2];
+          addEdge(i0, i1);
+          addEdge(i1, i2);
+          addEdge(i2, i0);
+        }
+        state.adjList = adj;
+        state.adjSet = seen;
+      }
+
+      function simplifyChordlessPathJS(path) {
+        if (!path || path.length <= 1) return path ? path.slice() : [];
+        // 1. Loop erasure
+        const stack = [];
+        const pos = new Map();
+        for (let idx = 0; idx < path.length; idx++) {
+          const v = path[idx];
+          if (pos.has(v)) {
+            const keep = pos.get(v);
+            for (let k = keep + 1; k < stack.length; k++) pos.delete(stack[k]);
+            stack.length = keep + 1;
+          } else {
+            pos.set(v, stack.length);
+            stack.push(v);
+          }
+        }
+        if (stack.length <= 2 || !state.adjSet) return stack;
+        // 2. Chordless shortcutting (eliminates 60-deg triangle detours)
+        const out = [stack[0]];
+        let i = 0;
+        const n = stack.length;
+        while (i < n - 1) {
+          const nbs = state.adjSet[stack[i]];
+          let nxt = i + 1;
+          if (nbs) {
+            for (let j = n - 1; j > i + 1; j--) {
+              if (nbs.has(stack[j])) {
+                nxt = j;
+                break;
+              }
+            }
+          }
+          out.push(stack[nxt]);
+          i = nxt;
+        }
+        return out;
+      }
+
+      function shortestPathCoarseJS(src, dst, restrictToSubpatch = true) {
+        const adj = state.adjList;
+        if (!adj || src < 0 || dst < 0 || src >= adj.length || dst >= adj.length) {
+          return src >= 0 ? [src] : [];
+        }
+        if (src === dst) return [src];
+        const N = adj.length;
+        const verts = state.verticesInf;
+        const norms = state.normalsInf;
+        const hideMwall = !!(state.mwall && state.mwall.excluded && state.mwallCoarseMask);
+        const mw = state.mwallCoarseMask;
+        const pMask =
+          restrictToSubpatch &&
+          state.patch &&
+          state.patch.is_subpatch &&
+          Array.isArray(state.patch.coarse_mask) &&
+          state.patch.coarse_mask.length === N
+            ? state.patch.coarse_mask
+            : null;
+
+        // Cutting-plane normal so path runs straight across inflated cortex without swerving
+        let mhx = 0, mhy = 0, mhz = 0;
+        let pax = 0, pay = 0, paz = 0;
+        if (verts && norms) {
+          pax = verts[src * 3]; pay = verts[src * 3 + 1]; paz = verts[src * 3 + 2];
+          const cx = verts[dst * 3] - pax;
+          const cy = verts[dst * 3 + 1] - pay;
+          const cz = verts[dst * 3 + 2] - paz;
+          const nx = norms[src * 3] + norms[dst * 3];
+          const ny = norms[src * 3 + 1] + norms[dst * 3 + 1];
+          const nz = norms[src * 3 + 2] + norms[dst * 3 + 2];
+          let mx = cy * nz - cz * ny;
+          let my = cz * nx - cx * nz;
+          let mz = cx * ny - cy * nx;
+          let ml = Math.hypot(mx, my, mz);
+          if (ml > 1e-6) {
+            mhx = mx / ml; mhy = my / ml; mhz = mz / ml;
+          }
+        }
+
+        const dist = new Float64Array(N).fill(Infinity);
+        const prev = new Int32Array(N).fill(-1);
+        const heapV = [];
+        const heapD = [];
+        const push = (v, d) => {
+          heapV.push(v);
+          heapD.push(d);
+          let i = heapV.length - 1;
+          while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (heapD[p] <= heapD[i]) break;
+            [heapV[p], heapV[i]] = [heapV[i], heapV[p]];
+            [heapD[p], heapD[i]] = [heapD[i], heapD[p]];
+            i = p;
+          }
+        };
+        const pop = () => {
+          const v = heapV[0];
+          const d = heapD[0];
+          const lv = heapV.pop();
+          const ld = heapD.pop();
+          if (heapV.length > 0) {
+            heapV[0] = lv;
+            heapD[0] = ld;
+            let i = 0;
+            while (true) {
+              const l = 2 * i + 1;
+              const r = 2 * i + 2;
+              let s = i;
+              if (l < heapD.length && heapD[l] < heapD[s]) s = l;
+              if (r < heapD.length && heapD[r] < heapD[s]) s = r;
+              if (s === i) break;
+              [heapV[i], heapV[s]] = [heapV[s], heapV[i]];
+              [heapD[i], heapD[s]] = [heapD[s], heapD[i]];
+              i = s;
+            }
+          }
+          return [v, d];
+        };
+
+        dist[src] = 0;
+        push(src, 0);
+        let found = false;
+        while (heapV.length > 0) {
+          const [u, d] = pop();
+          if (d > dist[u]) continue;
+          if (u === dst) {
+            found = true;
+            break;
+          }
+          const ux = verts ? verts[u * 3] : 0;
+          const uy = verts ? verts[u * 3 + 1] : 0;
+          const uz = verts ? verts[u * 3 + 2] : 0;
+          const nbs = adj[u];
+          for (let k = 0; k < nbs.length; k++) {
+            const e = nbs[k];
+            const to = e.to;
+            if (hideMwall && to !== src && to !== dst && mw[to]) continue;
+            if (pMask && to !== src && to !== dst && !pMask[to]) continue;
+            let stepCost = e.dist;
+            if (verts && (mhx !== 0 || mhy !== 0 || mhz !== 0)) {
+              const mx = 0.5 * (ux + verts[to * 3]) - pax;
+              const my = 0.5 * (uy + verts[to * 3 + 1]) - pay;
+              const mz = 0.5 * (uz + verts[to * 3 + 2]) - paz;
+              const dPlane = Math.min(20.0, Math.abs(mx * mhx + my * mhy + mz * mhz));
+              stepCost *= (1.0 + 0.18 * dPlane);
+            }
+            const nd = d + stepCost;
+            if (nd < dist[to]) {
+              dist[to] = nd;
+              prev[to] = u;
+              push(to, nd);
+            }
+          }
+        }
+        if (!found) {
+          if (pMask) return shortestPathCoarseJS(src, dst, false);
+          return [src, dst];
+        }
+        const path = [];
+        let cur = dst;
+        while (cur !== -1) {
+          path.push(cur);
+          if (cur === src) break;
+          cur = prev[cur];
+        }
+        path.reverse();
+        return simplifyChordlessPathJS(path);
+      }
+
+      function routeWaypointsCoarseJS(waypoints) {
+        if (!waypoints || waypoints.length === 0) return [];
+        if (waypoints.length === 1) return [waypoints[0]];
+        const out = [];
+        for (let i = 0; i + 1 < waypoints.length; i++) {
+          const seg = shortestPathCoarseJS(waypoints[i], waypoints[i + 1]);
+          for (let j = i === 0 ? 0 : 1; j < seg.length; j++) {
+            out.push(seg[j]);
+          }
+        }
+        if (waypoints.length > 2) {
+          const clean = [];
+          const seen = new Map();
+          for (let i = 0; i < out.length; i++) {
+            const v = out[i];
+            if (seen.has(v)) {
+              const keep = seen.get(v);
+              for (let k = keep + 1; k < clean.length; k++) seen.delete(clean[k]);
+              clean.length = keep + 1;
+            } else {
+              seen.set(v, clean.length);
+              clean.push(v);
+            }
+          }
+          return clean;
+        }
+        return out;
+      }
+
+      function uploadPatchToGL() {
+        const gl = glState.gl;
+        if (!gl || !state.verticesInf || state.nCoarseVerts <= 0) return;
+        const mask = new Float32Array(state.nCoarseVerts);
+        const cm = state.patch && state.patch.coarse_mask;
+        if (cm && cm.length === state.nCoarseVerts) {
+          for (let i = 0; i < state.nCoarseVerts; i++) mask[i] = cm[i] ? 1.0 : 0.0;
+        } else {
+          mask.fill(1.0);
+        }
+        state.patchMaskFloat = mask;
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchMaskBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, mask, gl.STATIC_DRAW);
+
+        const border = (state.patch && state.patch.border_coarse) || [];
+        glState.patchBorderCount = border.length;
+        if (border.length > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchBorderBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, buildPointPosArray(border), gl.STATIC_DRAW);
+        }
+      }
+
+      function buildPointPosArray(indices) {
+        const verts = state.verticesInf;
+        const arr = new Float32Array(indices.length * 3);
+        let k = 0;
+        for (let i = 0; i < indices.length; i++) {
+          const vi = indices[i] * 3;
+          arr[k++] = verts[vi];
+          arr[k++] = verts[vi + 1];
+          arr[k++] = verts[vi + 2];
+        }
+        return arr;
+      }
+
+      function buildAdjacentLineArray(indices) {
+        const verts = state.verticesInf;
+        const maxSegDistSq = Math.pow(state.meshRadius * 0.16, 2);
+        const segs = [];
+        for (let i = 0; i + 1 < indices.length; i++) {
+          const a = indices[i] * 3;
+          const b = indices[i + 1] * 3;
+          const dx = verts[a] - verts[b];
+          const dy = verts[a + 1] - verts[b + 1];
+          const dz = verts[a + 2] - verts[b + 2];
+          if (dx * dx + dy * dy + dz * dz <= maxSegDistSq) {
+            segs.push(
+              verts[a], verts[a + 1], verts[a + 2],
+              verts[b], verts[b + 1], verts[b + 2]
+            );
+          }
+        }
+        return new Float32Array(segs);
+      }
+
+      function uploadMwallToGL() {
+        const gl = glState.gl;
+        if (!gl || !state.verticesInf) return;
+        const border = state.mwallBorder || [];
+        glState.mwallPtCount = border.length;
+        if (border.length > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.mwallPtBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, buildPointPosArray(border), gl.STATIC_DRAW);
+        }
+      }
+
+      function uploadCutsToGL() {
+        const gl = glState.gl;
+        if (!gl) return;
+        for (const item of glState.cutRenderItems) {
+          if (item.ptBuf) gl.deleteBuffer(item.ptBuf);
+          if (item.lineBuf) gl.deleteBuffer(item.lineBuf);
+        }
+        glState.cutRenderItems = [];
+        if (!state.verticesInf) return;
+
+        for (const cut of state.cuts) {
+          if (!cut.enabled || !cut.coarse_indices || cut.coarse_indices.length === 0) continue;
+          const usePreview =
+            state.dragPreviewCutId === cut.id &&
+            state.dragPreviewPath &&
+            state.dragPreviewPath.length > 0;
+          const displayIdx = usePreview ? state.dragPreviewPath : cut.coarse_indices;
+          const pts = buildPointPosArray(displayIdx);
+          const lines = buildAdjacentLineArray(displayIdx);
+
+          const ptBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, pts, gl.STATIC_DRAW);
+
+          let lineBuf = null;
+          const lineCount = lines.length / 3;
+          if (lineCount > 0) {
+            lineBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, lines, gl.STATIC_DRAW);
+          }
+
+          glState.cutRenderItems.push({
+            id: cut.id,
+            selected: cut.id === state.selectedCutId,
+            colorRgb: parseHexRgb(cut.color),
+            ptBuf,
+            ptCount: displayIdx.length,
+            lineBuf,
+            lineCount,
+          });
+        }
+      }
+
+      function draw3DScene() {
+        const gl = glState.gl;
+        const canvas = el.glCanvas;
+        const hud = el.hud3dCanvas;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cssW = canvas.clientWidth || 1;
+        const cssH = canvas.clientHeight || 1;
+        const pixW = Math.round(cssW * dpr);
+        const pixH = Math.round(cssH * dpr);
+
+        if (canvas.width !== pixW || canvas.height !== pixH) {
+          canvas.width = pixW;
+          canvas.height = pixH;
+        }
+        if (hud.width !== pixW || hud.height !== pixH) {
+          hud.width = pixW;
+          hud.height = pixH;
+        }
+
+        updateCameraMatrices(cssW, cssH);
+
+        if (gl) {
+          gl.viewport(0, 0, pixW, pixH);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+          if (glState.idxCount > 0) {
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+
+            // 1. Cortical Surface
+            const mp = glState.meshProg;
+            gl.useProgram(mp);
+            gl.uniformMatrix4fv(gl.getUniformLocation(mp, "uView"), false, cam3d.viewMat);
+            gl.uniformMatrix4fv(gl.getUniformLocation(mp, "uProj"), false, cam3d.projMat);
+
+            const locPos = gl.getAttribLocation(mp, "aPos");
+            const locNorm = gl.getAttribLocation(mp, "aNorm");
+            const locCurv = gl.getAttribLocation(mp, "aCurv");
+            const locPatch = gl.getAttribLocation(mp, "aPatchMask");
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, glState.posBuf);
+            gl.enableVertexAttribArray(locPos);
+            gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, glState.normBuf);
+            gl.enableVertexAttribArray(locNorm);
+            gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, glState.curvBuf);
+            gl.enableVertexAttribArray(locCurv);
+            gl.vertexAttribPointer(locCurv, 1, gl.FLOAT, false, 0, 0);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchMaskBuf);
+            gl.enableVertexAttribArray(locPatch);
+            gl.vertexAttribPointer(locPatch, 1, gl.FLOAT, false, 0, 0);
+
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glState.idxBuf);
+            gl.drawElements(gl.TRIANGLES, glState.idxCount, glState.idxType, 0);
+
+            gl.disableVertexAttribArray(locNorm);
+            gl.disableVertexAttribArray(locCurv);
+            gl.disableVertexAttribArray(locPatch);
+
+            // 2. Depth-occluded 3D overlays (medial wall & enabled cuts)
+            const op = glState.overlayProg;
+            gl.useProgram(op);
+            gl.uniformMatrix4fv(gl.getUniformLocation(op, "uPV"), false, cam3d.pvMat);
+            const locOPos = gl.getAttribLocation(op, "aPos");
+            const uColor = gl.getUniformLocation(op, "uColor");
+            const uPointSize = gl.getUniformLocation(op, "uPointSize");
+            const uDepthBias = gl.getUniformLocation(op, "uDepthBias");
+            const uRoundPoint = gl.getUniformLocation(op, "uRoundPoint");
+            gl.enableVertexAttribArray(locOPos);
+
+            if (glState.mwallPtCount > 0 && (!state.mwall || state.mwall.excluded)) {
+              gl.uniform3f(uColor, 0.984, 0.749, 0.141); // gold
+              gl.uniform1f(uPointSize, 4.5 * dpr);
+              gl.uniform1f(uDepthBias, 0.0012);
+              gl.uniform1f(uRoundPoint, 1.0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.mwallPtBuf);
+              gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+              gl.drawArrays(gl.POINTS, 0, glState.mwallPtCount);
+            }
+
+            if (glState.patchBorderCount > 0) {
+              gl.uniform3f(uColor, 0.204, 0.827, 0.600); // emerald sub-patch border
+              gl.uniform1f(uPointSize, 5.2 * dpr);
+              gl.uniform1f(uDepthBias, 0.0016);
+              gl.uniform1f(uRoundPoint, 1.0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchBorderBuf);
+              gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+              gl.drawArrays(gl.POINTS, 0, glState.patchBorderCount);
+            }
+
+            for (const item of glState.cutRenderItems) {
+              gl.uniform3f(uColor, item.colorRgb[0], item.colorRgb[1], item.colorRgb[2]);
+              gl.uniform1f(uDepthBias, item.selected ? 0.0028 : 0.0020);
+              if (item.lineBuf && item.lineCount > 0) {
+                gl.uniform1f(uRoundPoint, 0.0);
+                gl.lineWidth(Math.min(item.selected ? 3.5 : 2.5, dpr * (item.selected ? 2.2 : 1.5)));
+                gl.bindBuffer(gl.ARRAY_BUFFER, item.lineBuf);
+                gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+                gl.drawArrays(gl.LINES, 0, item.lineCount);
+              }
+              if (item.ptCount > 0) {
+                gl.uniform1f(uPointSize, (item.selected ? 7.2 : 5.5) * dpr);
+                gl.uniform1f(uRoundPoint, 1.0);
+                gl.bindBuffer(gl.ARRAY_BUFFER, item.ptBuf);
+                gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+                gl.drawArrays(gl.POINTS, 0, item.ptCount);
+              }
+            }
+            gl.disableVertexAttribArray(locOPos);
+          }
+        }
+
+        draw3DHudOverlay(hud, cssW, cssH, dpr);
+      }
+
+      function projectWorldToCss(vx, vy, vz, cssW, cssH) {
+        const p = transformPoint4(cam3d.pvMat, vx, vy, vz, 1);
+        if (p[3] <= 0) return null;
+        return [
+          (p[0] * 0.5 + 0.5) * cssW,
+          (1.0 - (p[1] * 0.5 + 0.5)) * cssH,
+          p[2],
+        ];
+      }
+
+      function draw3DHudOverlay(hud, cssW, cssH, dpr) {
+        const ctx = hud.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        if (!state.verticesInf) return;
+
+        // Pending waypoints: bright cyan rings + dashed polyline
+        if (state.pendingWaypoints.length > 0) {
+          const pts = [];
+          for (let i = 0; i < state.pendingWaypoints.length; i++) {
+            const vi = state.pendingWaypoints[i] * 3;
+            const s = projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              cssW,
+              cssH
+            );
+            pts.push(s);
+          }
+
+          // Dashed polyline connecting pending waypoints
+          ctx.save();
+          ctx.strokeStyle = "#22d3ee";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          let started = false;
+          for (const p of pts) {
+            if (!p) continue;
+            if (!started) {
+              ctx.moveTo(p[0], p[1]);
+              started = true;
+            } else {
+              ctx.lineTo(p[0], p[1]);
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+
+          // Cyan rings + index numbers
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            if (!p) continue;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(p[0], p[1], 7, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(34, 211, 238, 0.25)";
+            ctx.fill();
+            ctx.lineWidth = 2.2;
+            ctx.strokeStyle = "#22d3ee";
+            ctx.stroke();
+
+            ctx.font = "bold 10px ui-monospace, monospace";
+            ctx.fillStyle = "#ecfeff";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(i + 1), p[0], p[1] - 13);
+            ctx.restore();
+          }
+        }
+
+        // Pending sub-patch boundary waypoints (emerald dashed polyline)
+        if (state.pendingPatchWaypoints.length > 0) {
+          const pts = state.pendingPatchWaypoints.map((idx) => {
+            const vi = idx * 3;
+            return projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              cssW,
+              cssH
+            );
+          });
+          ctx.save();
+          ctx.strokeStyle = "#34d399";
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          let started = false;
+          for (const p of pts) {
+            if (!p) continue;
+            if (!started) {
+              ctx.moveTo(p[0], p[1]);
+              started = true;
+            } else {
+              ctx.lineTo(p[0], p[1]);
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            if (!p) continue;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(p[0], p[1], 7, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(52, 211, 153, 0.25)";
+            ctx.fill();
+            ctx.lineWidth = 2.2;
+            ctx.strokeStyle = "#34d399";
+            ctx.stroke();
+            ctx.font = "bold 10px ui-monospace, monospace";
+            ctx.fillStyle = "#ecfdf5";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(`B${i + 1}`, p[0], p[1] - 13);
+            ctx.restore();
+          }
+        }
+
+        // Draggable emerald seed ring when sub-patch has a geodesic seed
+        if (state.patch && state.patch.is_subpatch && state.patch.seed_coarse !== null) {
+          const sv = state.patch.seed_coarse;
+          if (sv >= 0 && sv < state.nCoarseVerts && isVertexFrontFacing3D(sv)) {
+            const vi = sv * 3;
+            const p = projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              cssW,
+              cssH
+            );
+            if (p) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(p[0], p[1], 9, 0, Math.PI * 2);
+              ctx.fillStyle = "rgba(52, 211, 153, 0.30)";
+              ctx.fill();
+              ctx.lineWidth = 2.4;
+              ctx.strokeStyle = "#34d399";
+              ctx.stroke();
+              ctx.font = "bold 10px ui-monospace, monospace";
+              ctx.fillStyle = "#ecfdf5";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText("SEED", p[0], p[1] - 15);
+              ctx.restore();
+            }
+          }
+        }
+
+        // Editable numbered waypoint handles for selected cut
+        const selCut = getSelectedCut();
+        if (selCut) {
+          const wps =
+            state.dragPreviewCutId === selCut.id && state.dragPreviewWaypoints
+              ? state.dragPreviewWaypoints
+              : selCut.waypoints_coarse || [];
+          const col = selCut.color || "#38bdf8";
+          for (let i = 0; i < wps.length; i++) {
+            const vIdx = wps[i];
+            if (vIdx < 0 || vIdx >= state.nCoarseVerts) continue;
+            if (!isVertexFrontFacing3D(vIdx)) continue;
+            const vi = vIdx * 3;
+            const p = projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              cssW,
+              cssH
+            );
+            if (!p) continue;
+            const isActive = i === state.selectedWaypointIdx;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(p[0], p[1], isActive ? 9 : 7, 0, Math.PI * 2);
+            ctx.fillStyle = isActive ? "rgba(56, 189, 248, 0.38)" : "rgba(15, 23, 42, 0.82)";
+            ctx.fill();
+            ctx.lineWidth = isActive ? 2.8 : 2.0;
+            ctx.strokeStyle = isActive ? "#ffffff" : col;
+            ctx.stroke();
+
+            ctx.font = "bold 10px ui-monospace, monospace";
+            ctx.fillStyle = "#f8fafc";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(i + 1), p[0], p[1]);
+            ctx.restore();
+          }
+        }
+
+        // Synced hover crosshair (magenta)
+        if (state.hoveredVertex >= 0 && state.hoveredVertex < state.nCoarseVerts) {
+          const vi = state.hoveredVertex * 3;
+          const p = projectWorldToCss(
+            state.verticesInf[vi],
+            state.verticesInf[vi + 1],
+            state.verticesInf[vi + 2],
+            cssW,
+            cssH
+          );
+          if (p) {
+            // Dim slightly if vertex normal faces away from camera
+            const nx = state.normalsInf[vi];
+            const ny = state.normalsInf[vi + 1];
+            const nz = state.normalsInf[vi + 2];
+            const eye = v3AddScaled(cam3d.target, cam3d.back, cam3d.dist);
+            const toEye = [
+              eye[0] - state.verticesInf[vi],
+              eye[1] - state.verticesInf[vi + 1],
+              eye[2] - state.verticesInf[vi + 2],
+            ];
+            const frontFacing = nx * toEye[0] + ny * toEye[1] + nz * toEye[2] >= -0.05;
+
+            ctx.save();
+            ctx.globalAlpha = frontFacing ? 1.0 : 0.42;
+            ctx.strokeStyle = "#ff3df0";
+            ctx.lineWidth = 1.8;
+            if (!frontFacing) ctx.setLineDash([3, 3]);
+            const x = p[0];
+            const y = p[1];
+            ctx.beginPath();
+            ctx.arc(x, y, 7, 0, Math.PI * 2);
+            ctx.moveTo(x - 13, y);
+            ctx.lineTo(x - 4, y);
+            ctx.moveTo(x + 4, y);
+            ctx.lineTo(x + 13, y);
+            ctx.moveTo(x, y - 13);
+            ctx.lineTo(x, y - 4);
+            ctx.moveTo(x, y + 4);
+            ctx.lineTo(x, y + 13);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
+      let raf3dPending = false;
+      function request3DRender() {
+        if (raf3dPending) return;
+        raf3dPending = true;
+        requestAnimationFrame(() => {
+          raf3dPending = false;
+          draw3DScene();
+          if (state.match3dScale && state.uv) {
+            request2DRender();
+          }
+        });
+      }
+
+      /* ================================================================
+       * EXACT 3D RAY-TRIANGLE FRONT-FACE PICKING (MOLLER-TRUMBORE)
+       * ================================================================ */
+      function pickVertex3D(cssX, cssY, restrictToSubpatch = false) {
+        if (!state.verticesInf || !state.faces || !cam3d.invPvMat) return -1;
+
+        const ndcX = (cssX / cam3d.width) * 2 - 1;
+        const ndcY = 1 - (cssY / cam3d.height) * 2;
+        const nearW = transformPoint4(cam3d.invPvMat, ndcX, ndcY, -1, 1);
+        const farW = transformPoint4(cam3d.invPvMat, ndcX, ndcY, 1, 1);
+
+        const ox = nearW[0], oy = nearW[1], oz = nearW[2];
+        let dx = farW[0] - ox;
+        let dy = farW[1] - oy;
+        let dz = farW[2] - oz;
+        const invLen = 1.0 / (Math.hypot(dx, dy, dz) || 1);
+        dx *= invLen;
+        dy *= invLen;
+        dz *= invLen;
+
+        const verts = state.verticesInf;
+        const faces = state.faces;
+        const numFaces = faces.length / 3;
+        const sign = state.windingSign;
+        const hideMwall = !!(
+          (!state.mwall || !state.mwall.available || state.mwall.excluded) &&
+          state.mwallCoarseMask &&
+          state.mwall &&
+          state.mwall.n_coarse > 0
+        );
+        const mw = state.mwallCoarseMask;
+        const usePatchFilter = !!(
+          restrictToSubpatch &&
+          state.patch &&
+          state.patch.is_subpatch &&
+          Array.isArray(state.patch.coarse_mask) &&
+          state.patch.coarse_mask.length === state.nCoarseVerts
+        );
+        const pMask = usePatchFilter ? state.patch.coarse_mask : null;
+
+        let bestT = Infinity;
+        let bestFace = -1;
+        const eps = 1e-7;
+
+        for (let f = 0; f < numFaces; f++) {
+          const base = f * 3;
+          const a0 = faces[base];
+          const a1 = faces[base + 1];
+          const a2 = faces[base + 2];
+          if (hideMwall && (mw[a0] || mw[a1] || mw[a2])) continue;
+          let m0 = 1, m1 = 1, m2 = 1;
+          if (usePatchFilter) {
+            m0 = pMask[a0] ? 1 : 0;
+            m1 = pMask[a1] ? 1 : 0;
+            m2 = pMask[a2] ? 1 : 0;
+            if (m0 + m1 + m2 === 0) continue;
+          }
+          const i0 = a0 * 3;
+          const i1 = a1 * 3;
+          const i2 = a2 * 3;
+
+          const v0x = verts[i0], v0y = verts[i0 + 1], v0z = verts[i0 + 2];
+          const e1x = verts[i1] - v0x, e1y = verts[i1 + 1] - v0y, e1z = verts[i1 + 2] - v0z;
+          const e2x = verts[i2] - v0x, e2y = verts[i2 + 1] - v0y, e2z = verts[i2 + 2] - v0z;
+
+          // h = cross(dir, e2)
+          const hx = dy * e2z - dz * e2y;
+          const hy = dz * e2x - dx * e2z;
+          const hz = dx * e2y - dy * e2x;
+
+          const a = e1x * hx + e1y * hy + e1z * hz;
+          // Front-face check only: (a * sign) > eps
+          if (a * sign <= eps) continue;
+
+          const invDet = 1.0 / a;
+          const sx = ox - v0x, sy = oy - v0y, sz = oz - v0z;
+          const u = invDet * (sx * hx + sy * hy + sz * hz);
+          if (u < 0.0 || u > 1.0) continue;
+
+          // q = cross(s, e1)
+          const qx = sy * e1z - sz * e1y;
+          const qy = sz * e1x - sx * e1z;
+          const qz = sx * e1y - sy * e1x;
+          const v = invDet * (dx * qx + dy * qy + dz * qz);
+          if (v < 0.0 || u + v > 1.0) continue;
+          if (usePatchFilter && (1.0 - u - v) * m0 + u * m1 + v * m2 < 0.35) continue;
+
+          const t = invDet * (e2x * qx + e2y * qy + e2z * qz);
+          if (t > eps && t < bestT) {
+            bestT = t;
+            bestFace = f;
+          }
+        }
+
+        if (bestFace < 0) return -1;
+
+        const px = ox + bestT * dx;
+        const py = oy + bestT * dy;
+        const pz = oz + bestT * dz;
+
+        const fb = bestFace * 3;
+        const candidates = [faces[fb], faces[fb + 1], faces[fb + 2]];
+        let bestV = -1;
+        let bestD2 = Infinity;
+        for (let k = 0; k < 3; k++) {
+          const idx = candidates[k];
+          if (usePatchFilter && !pMask[idx]) continue;
+          const vi = idx * 3;
+          const vx = verts[vi] - px;
+          const vy = verts[vi + 1] - py;
+          const vz = verts[vi + 2] - pz;
+          const d2 = vx * vx + vy * vy + vz * vz;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestV = idx;
+          }
+        }
+        return bestV;
+      }
+
+      /* ================================================================
+       * 2D LIVE FLATMAP RENDERER (CANVAS2D)
+       * ================================================================ */
+      const view2d = {
+        cx: 0,
+        cy: 0,
+        scale: 1,
+        userZoom: 1,
+        userPanX: 0,
+        userPanY: 0,
+        initialized: false,
+        needsRunFit: true,
+        width: 1,
+        height: 1,
+      };
+
+      function computeUVBounds() {
+        const uv = state.uv;
+        const active = state.activeVertList;
+        if (!uv || active.length === 0) return null;
+        let minU = Infinity, maxU = -Infinity;
+        let minV = Infinity, maxV = -Infinity;
+        for (let i = 0; i < active.length; i++) {
+          const vi = active[i] * 2;
+          const u = uv[vi];
+          const v = uv[vi + 1];
+          if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+          if (u < minU) minU = u;
+          if (u > maxU) maxU = u;
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+        if (!Number.isFinite(minU)) return null;
+        return {
+          minU,
+          maxU,
+          minV,
+          maxV,
+          spanU: Math.max(maxU - minU, 1e-4),
+          spanV: Math.max(maxV - minV, 1e-4),
+          cx: 0.5 * (minU + maxU),
+          cy: 0.5 * (minV + maxV),
+        };
+      }
+
+      function compute1To1InflatedScale() {
+        const uv = state.uv;
+        const faces = state.activeFaces;
+        const vertsInf = state.verticesInf;
+        if (!uv || !faces || !vertsInf || faces.length === 0) return null;
+
+        // 1. Compare 3D inflated surface area vs 2D UV area over active faces
+        let areaInf3D = 0;
+        let areaUV2D = 0;
+        const numFaces = faces.length / 3;
+        for (let f = 0; f < numFaces; f++) {
+          const i0 = faces[f * 3];
+          const i1 = faces[f * 3 + 1];
+          const i2 = faces[f * 3 + 2];
+
+          const ax = vertsInf[i0 * 3], ay = vertsInf[i0 * 3 + 1], az = vertsInf[i0 * 3 + 2];
+          const e1x = vertsInf[i1 * 3] - ax, e1y = vertsInf[i1 * 3 + 1] - ay, e1z = vertsInf[i1 * 3 + 2] - az;
+          const e2x = vertsInf[i2 * 3] - ax, e2y = vertsInf[i2 * 3 + 1] - ay, e2z = vertsInf[i2 * 3 + 2] - az;
+          const cx = e1y * e2z - e1z * e2y;
+          const cy = e1z * e2x - e1x * e2z;
+          const cz = e1x * e2y - e1y * e2x;
+          areaInf3D += 0.5 * Math.hypot(cx, cy, cz);
+
+          const u0x = uv[i0 * 2], u0y = uv[i0 * 2 + 1];
+          const u1x = uv[i1 * 2] - u0x, u1y = uv[i1 * 2 + 1] - u0y;
+          const u2x = uv[i2 * 2] - u0x, u2y = uv[i2 * 2 + 1] - u0y;
+          areaUV2D += 0.5 * Math.abs(u1x * u2y - u2x * u1y);
+        }
+        const infMmPerUvMm =
+          areaInf3D > 1e-4 && areaUV2D > 1e-4 ? Math.sqrt(areaInf3D / areaUV2D) : 0.93;
+
+        // 2. Mean camera depth of active front-facing vertices on 3D inflated mesh
+        const eye = v3AddScaled(cam3d.target, cam3d.back, cam3d.dist);
+        const list = state.activeVertList || [];
+        let depthSumFront = 0;
+        let frontCnt = 0;
+        let depthSumAll = 0;
+        let allCnt = 0;
+        for (let i = 0; i < list.length; i++) {
+          const idx = list[i];
+          const vi = idx * 3;
+          const d =
+            (eye[0] - vertsInf[vi]) * cam3d.back[0] +
+            (eye[1] - vertsInf[vi + 1]) * cam3d.back[1] +
+            (eye[2] - vertsInf[vi + 2]) * cam3d.back[2];
+          if (d <= 0) continue;
+          depthSumAll += d;
+          allCnt++;
+          if (isVertexFrontFacing3D(idx)) {
+            depthSumFront += d;
+            frontCnt++;
+          }
+        }
+        const meanDepth =
+          frontCnt > 0
+            ? depthSumFront / frontCnt
+            : allCnt > 0
+              ? depthSumAll / allCnt
+              : cam3d.dist;
+        const clampedDepth = Math.max(state.meshRadius * 0.25, meanDepth);
+        const pxPerInfMm =
+          cam3d.height / (2.0 * clampedDepth * Math.tan(cam3d.fovy * 0.5));
+        return {
+          scale: pxPerInfMm * infMmPerUvMm,
+          pxPerInfMm,
+          infMmPerUvMm,
+        };
+      }
+
+      function setMatch3dScale(enabled, recenter = true) {
+        state.match3dScale = !!enabled;
+        el.chkMatch3dScale.checked = state.match3dScale;
+        el.btnActualSize2d.style.borderColor = state.match3dScale ? "var(--accent)" : "";
+        el.btnActualSize2d.style.color = state.match3dScale ? "#7dd3fc" : "";
+        el.btnActualSize2d.style.background = state.match3dScale ? "rgba(56, 189, 248, 0.22)" : "";
+        if (state.uv) {
+          update2DFitForFrame(recenter && state.match3dScale);
+          request2DRender();
+        }
+      }
+
+      function update2DFitForFrame(forceHard = false) {
+        const bounds = computeUVBounds();
+        if (!bounds) return;
+        const w = view2d.width;
+        const h = view2d.height;
+        const fitScale = 0.86 * Math.min(w / bounds.spanU, h / bounds.spanV);
+        const matchInfo = state.match3dScale ? compute1To1InflatedScale() : null;
+        const targetScale = matchInfo ? matchInfo.scale : fitScale;
+
+        if (state.match3dScale && matchInfo) {
+          view2d.scale = matchInfo.scale;
+          view2d.userZoom = 1;
+          if (forceHard || !view2d.initialized) {
+            view2d.cx = bounds.cx;
+            view2d.cy = bounds.cy;
+            view2d.userPanX = 0;
+            view2d.userPanY = 0;
+            view2d.initialized = true;
+          }
+          view2d.needsRunFit = false;
+          return;
+        }
+
+        if (forceHard || !view2d.initialized) {
+          view2d.cx = bounds.cx;
+          view2d.cy = bounds.cy;
+          view2d.scale = targetScale;
+          view2d.userZoom = 1;
+          view2d.userPanX = 0;
+          view2d.userPanY = 0;
+          view2d.initialized = true;
+          view2d.needsRunFit = false;
+          return;
+        }
+
+        if (view2d.needsRunFit) {
+          // Smoothly transition on first frame after flatten_start
+          view2d.cx = view2d.cx + (bounds.cx - view2d.cx) * 0.45;
+          view2d.cy = view2d.cy + (bounds.cy - view2d.cy) * 0.45;
+          view2d.scale = view2d.scale + (targetScale - view2d.scale) * 0.45;
+          view2d.needsRunFit = false;
+          return;
+        }
+
+        // Only expand/re-center gently if bounds exceed 94% of viewport
+        const effScale = view2d.scale * view2d.userZoom;
+        const halfW = (w * 0.47) / effScale;
+        const halfH = (h * 0.47) / effScale;
+        const effCx = view2d.cx - view2d.userPanX / effScale;
+        const effCy = view2d.cy + view2d.userPanY / effScale;
+
+        const outOfView =
+          bounds.minU < effCx - halfW ||
+          bounds.maxU > effCx + halfW ||
+          bounds.minV < effCy - halfH ||
+          bounds.maxV > effCy + halfH;
+
+        if (outOfView && view2d.userZoom === 1 && view2d.userPanX === 0 && view2d.userPanY === 0) {
+          if (targetScale < view2d.scale) {
+            view2d.scale = view2d.scale + (targetScale - view2d.scale) * 0.28;
+          }
+          view2d.cx = view2d.cx + (bounds.cx - view2d.cx) * 0.25;
+          view2d.cy = view2d.cy + (bounds.cy - view2d.cy) * 0.25;
+        }
+      }
+
+      function uvToScreen2D(u, v) {
+        const effScale = view2d.scale * view2d.userZoom;
+        const sx = view2d.width * 0.5 + view2d.userPanX + (u - view2d.cx) * effScale;
+        const sy = view2d.height * 0.5 + view2d.userPanY - (v - view2d.cy) * effScale;
+        return [sx, sy];
+      }
+
+      function screen2DToUV(sx, sy) {
+        const effScale = view2d.scale * view2d.userZoom;
+        const u = view2d.cx + (sx - view2d.width * 0.5 - view2d.userPanX) / effScale;
+        const v = view2d.cy - (sy - view2d.height * 0.5 - view2d.userPanY) / effScale;
+        return [u, v];
+      }
+
+      function draw2DFlatmap() {
+        const canvas = el.flatCanvas;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cssW = canvas.clientWidth || 1;
+        const cssH = canvas.clientHeight || 1;
+        const pixW = Math.round(cssW * dpr);
+        const pixH = Math.round(cssH * dpr);
+        if (canvas.width !== pixW || canvas.height !== pixH) {
+          canvas.width = pixW;
+          canvas.height = pixH;
+        }
+        view2d.width = cssW;
+        view2d.height = cssH;
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+
+        const hasData = !!(state.activeFaces && state.uv && state.activeFaces.length > 0);
+        el.empty2d.style.display = hasData ? "none" : "flex";
+        if (!hasData) return;
+
+        update2DFitForFrame(false);
+
+        const uv = state.uv;
+        const faces = state.activeFaces;
+        const numFaces = faces.length / 3;
+        const curv = state.curv;
+        const dist = state.distortionPct;
+        const flips = state.flippedMask;
+        const showFlips = state.showFlips && !!flips;
+        const useDist = state.colorMode === "distortion" && !!dist;
+        const palette = useDist ? DIST_PALETTE : CURV_PALETTE;
+
+        const effScale = view2d.scale * view2d.userZoom;
+        const ox = cssW * 0.5 + view2d.userPanX;
+        const oy = cssH * 0.5 + view2d.userPanY;
+        const cx = view2d.cx;
+        const cy = view2d.cy;
+
+        // Batch triangles into 64 color buckets + 1 flipped red bucket
+        const bucketTris = new Array(BUCKETS);
+        for (let b = 0; b < BUCKETS; b++) bucketTris[b] = [];
+        const flippedTris = [];
+
+        for (let f = 0; f < numFaces; f++) {
+          const base = f * 3;
+          const i0 = faces[base];
+          const i1 = faces[base + 1];
+          const i2 = faces[base + 2];
+
+          if (showFlips && flips[f] === 1) {
+            flippedTris.push(i0, i1, i2);
+            continue;
+          }
+
+          let bIdx;
+          if (useDist) {
+            const avgD = (dist[i0] + dist[i1] + dist[i2]) * (1 / 3);
+            bIdx = distToBucket(Number.isFinite(avgD) ? avgD : 0);
+          } else {
+            const avgC = curv ? (curv[i0] + curv[i1] + curv[i2]) * (1 / 3) : 0;
+            bIdx = curvToBucket(avgC);
+          }
+          bucketTris[bIdx].push(i0, i1, i2);
+        }
+
+        // Fill normal buckets
+        for (let b = 0; b < BUCKETS; b++) {
+          const tris = bucketTris[b];
+          if (tris.length === 0) continue;
+          ctx.fillStyle = palette[b];
+          ctx.beginPath();
+          for (let k = 0; k < tris.length; k += 3) {
+            const a = tris[k] * 2;
+            const d = tris[k + 1] * 2;
+            const e = tris[k + 2] * 2;
+            ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+            ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+            ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+            ctx.closePath();
+          }
+          ctx.fill();
+        }
+
+        // Fill flipped triangles in bright red
+        if (flippedTris.length > 0) {
+          ctx.fillStyle = "#ef4444";
+          ctx.strokeStyle = "#fca5a5";
+          ctx.lineWidth = 0.6;
+          ctx.beginPath();
+          for (let k = 0; k < flippedTris.length; k += 3) {
+            const a = flippedTris[k] * 2;
+            const d = flippedTris[k + 1] * 2;
+            const e = flippedTris[k + 2] * 2;
+            ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+            ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+            ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+            ctx.closePath();
+          }
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Draw medial wall vertices (if excluded & active)
+        if ((!state.mwall || state.mwall.excluded) && state.mwallBorder && state.mwallBorder.length > 0 && state.activeVertMask) {
+          ctx.fillStyle = "#fbbf24";
+          for (let i = 0; i < state.mwallBorder.length; i++) {
+            const vi = state.mwallBorder[i];
+            if (!state.activeVertMask[vi]) continue;
+            const sx = ox + (uv[vi * 2] - cx) * effScale;
+            const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
+            ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
+          }
+        }
+
+        // Draw enabled cut boundary vertices + selected cut numbered handles
+        for (const cut of state.cuts) {
+          if (!cut.enabled || !cut.coarse_indices) continue;
+          const isSel = cut.id === state.selectedCutId;
+          ctx.fillStyle = cut.color || "#22d3ee";
+          for (let i = 0; i < cut.coarse_indices.length; i++) {
+            const vi = cut.coarse_indices[i];
+            if (vi < 0 || vi >= state.nCoarseVerts) continue;
+            if (state.activeVertMask && !state.activeVertMask[vi]) continue;
+            const sx = ox + (uv[vi * 2] - cx) * effScale;
+            const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
+            ctx.beginPath();
+            ctx.arc(sx, sy, isSel ? 2.8 : 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          if (isSel && cut.waypoints_coarse) {
+            for (let i = 0; i < cut.waypoints_coarse.length; i++) {
+              const vi = cut.waypoints_coarse[i];
+              if (vi < 0 || vi >= state.nCoarseVerts) continue;
+              if (state.activeVertMask && !state.activeVertMask[vi]) continue;
+              const sx = ox + (uv[vi * 2] - cx) * effScale;
+              const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
+              const activePt = i === state.selectedWaypointIdx;
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(sx, sy, activePt ? 7.5 : 5.5, 0, Math.PI * 2);
+              ctx.fillStyle = activePt ? "#38bdf8" : "rgba(15, 23, 42, 0.85)";
+              ctx.fill();
+              ctx.lineWidth = activePt ? 2.2 : 1.5;
+              ctx.strokeStyle = activePt ? "#ffffff" : (cut.color || "#38bdf8");
+              ctx.stroke();
+              ctx.font = "bold 9px ui-monospace, monospace";
+              ctx.fillStyle = "#f8fafc";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(String(i + 1), sx, sy);
+              ctx.restore();
+            }
+          }
+        }
+
+        // Draw pending waypoints if in active set
+        if (state.pendingWaypoints.length > 0) {
+          ctx.strokeStyle = "#22d3ee";
+          ctx.lineWidth = 2;
+          for (let i = 0; i < state.pendingWaypoints.length; i++) {
+            const vi = state.pendingWaypoints[i];
+            if (state.activeVertMask && !state.activeVertMask[vi]) continue;
+            const sx = ox + (uv[vi * 2] - cx) * effScale;
+            const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
+            ctx.beginPath();
+            ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+
+        // Synced hovered cursor dot & crosshair (magenta)
+        if (
+          state.hoveredVertex >= 0 &&
+          state.hoveredVertex < state.nCoarseVerts &&
+          (!state.activeVertMask || state.activeVertMask[state.hoveredVertex])
+        ) {
+          const vi = state.hoveredVertex * 2;
+          const sx = ox + (uv[vi] - cx) * effScale;
+          const sy = oy - (uv[vi + 1] - cy) * effScale;
+          ctx.save();
+          ctx.strokeStyle = "#ff3df0";
+          ctx.fillStyle = "#ff3df0";
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(sx, sy, 7.5, 0, Math.PI * 2);
+          ctx.moveTo(sx - 13, sy);
+          ctx.lineTo(sx - 4, sy);
+          ctx.moveTo(sx + 4, sy);
+          ctx.lineTo(sx + 13, sy);
+          ctx.moveTo(sx, sy - 13);
+          ctx.lineTo(sx, sy - 4);
+          ctx.moveTo(sx, sy + 4);
+          ctx.lineTo(sx, sy + 13);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Physical scale bar (Bottom-Left of 2D canvas)
+        if (effScale > 1e-4) {
+          const candidates = [5, 10, 20, 50, 100];
+          let barMm = 20;
+          for (const c of candidates) {
+            const px = c * effScale;
+            if (px >= 38 && px <= 130) {
+              barMm = c;
+              break;
+            }
+          }
+          const barPx = barMm * effScale;
+          const bx = 14;
+          const by = cssH - 18;
+          ctx.save();
+          ctx.fillStyle = "rgba(11, 15, 23, 0.76)";
+          ctx.fillRect(bx - 6, by - 16, barPx + 20, 24);
+          ctx.strokeStyle = state.match3dScale ? "#7dd3fc" : "#94a3b8";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(bx, by - 4);
+          ctx.lineTo(bx, by);
+          ctx.lineTo(bx + barPx, by);
+          ctx.lineTo(bx + barPx, by - 4);
+          ctx.stroke();
+          ctx.font = "10.5px ui-monospace, monospace";
+          ctx.fillStyle = state.match3dScale ? "#7dd3fc" : "#cbd5e1";
+          ctx.textBaseline = "bottom";
+          ctx.fillText(
+            `${barMm} mm${state.match3dScale ? " (1:1 3D)" : ""}`,
+            bx + barPx * 0.5 - 18,
+            by - 3
+          );
+          ctx.restore();
+        }
+      }
+
+      let raf2dPending = false;
+      function request2DRender() {
+        if (raf2dPending) return;
+        raf2dPending = true;
+        requestAnimationFrame(() => {
+          raf2dPending = false;
+          draw2DFlatmap();
+        });
+      }
+
+      function updateHoverReadout() {
+        const v = state.hoveredVertex;
+        if (v < 0 || v >= state.nCoarseVerts) {
+          el.hoverReadout3d.style.display = "none";
+          el.hoverReadout2d.style.display = "none";
+          return;
+        }
+        const curvStr = state.curv ? `curv ${state.curv[v].toFixed(2)}` : "";
+        const distStr =
+          state.distortionPct && Number.isFinite(state.distortionPct[v])
+            ? ` · dist ${state.distortionPct[v].toFixed(1)}%`
+            : "";
+        const txt = `v#${v} · ${curvStr}${distStr}`;
+        el.hoverReadout3d.textContent = txt;
+        el.hoverReadout3d.style.display = "block";
+        if (state.uv && state.activeVertMask && state.activeVertMask[v]) {
+          el.hoverReadout2d.textContent = txt;
+          el.hoverReadout2d.style.display = "block";
+        } else {
+          el.hoverReadout2d.style.display = "none";
+        }
+      }
+
+      function setHoveredVertex(vIdx, source) {
+        if (vIdx === state.hoveredVertex && source === state.hoverSource) return;
+        state.hoveredVertex = vIdx;
+        state.hoverSource = vIdx >= 0 ? source : null;
+        updateHoverReadout();
+        request3DRender();
+        request2DRender();
+      }
+
+      /* ================================================================
+       * CUT MANAGEMENT, SUB-PATCHES & UI RENDERING
+       * ================================================================ */
+      function isVertexFrontFacing3D(vIdx) {
+        if (!state.normalsInf || !state.verticesInf || vIdx < 0 || vIdx >= state.nCoarseVerts) {
+          return false;
+        }
+        const vi = vIdx * 3;
+        const nx = state.normalsInf[vi];
+        const ny = state.normalsInf[vi + 1];
+        const nz = state.normalsInf[vi + 2];
+        const eye = v3AddScaled(cam3d.target, cam3d.back, cam3d.dist);
+        const toEyeX = eye[0] - state.verticesInf[vi];
+        const toEyeY = eye[1] - state.verticesInf[vi + 1];
+        const toEyeZ = eye[2] - state.verticesInf[vi + 2];
+        return nx * toEyeX + ny * toEyeY + nz * toEyeZ >= -0.05;
+      }
+
+      function getSelectedCut() {
+        if (!state.selectedCutId) return null;
+        return state.cuts.find((c) => c.id === state.selectedCutId) || null;
+      }
+
+      let cutUpdateDebounceTimer = null;
+      let patchRadiusDebounceTimer = null;
+
+      function sendCutUpdate(cutId, waypoints, snapToMwall = null, immediate = true) {
+        const cut = state.cuts.find((c) => c.id === cutId);
+        const snap = snapToMwall === null ? (cut ? !!cut.snap_to_mwall : false) : !!snapToMwall;
+        const sendNow = () => {
+          sendAction({
+            action: "update_cut",
+            cut_id: cutId,
+            waypoints_coarse: waypoints.slice(),
+            snap_to_mwall: snap,
+            auto_flatten: el.chkAutoFlatten.checked,
+            warm_start: el.chkWarmStart.checked,
+          });
+        };
+        if (cutUpdateDebounceTimer) {
+          clearTimeout(cutUpdateDebounceTimer);
+          cutUpdateDebounceTimer = null;
+        }
+        if (immediate) {
+          sendNow();
+        } else {
+          cutUpdateDebounceTimer = setTimeout(sendNow, 220);
+        }
+      }
+
+      function selectCut(cutId, wpIdx = 0) {
+        if (!cutId) {
+          state.selectedCutId = null;
+          state.selectedWaypointIdx = -1;
+          state.extendCutMode = false;
+        } else {
+          const cut = state.cuts.find((c) => c.id === cutId);
+          if (!cut) return;
+          state.selectedCutId = cut.id;
+          const nWp = cut.waypoints_coarse ? cut.waypoints_coarse.length : 0;
+          state.selectedWaypointIdx = nWp > 0 ? Math.max(0, Math.min(nWp - 1, wpIdx)) : -1;
+        }
+        renderCutsList();
+        updateSelectedCutEditorUI();
+        uploadCutsToGL();
+        request3DRender();
+        request2DRender();
+      }
+
+      function updateSelectedCutEditorUI() {
+        const cut = getSelectedCut();
+        if (!cut) {
+          el.selectedCutEditor.style.display = "none";
+          return;
+        }
+        const wps = cut.waypoints_coarse || [];
+        const wpCount = wps.length;
+        if (state.selectedWaypointIdx >= wpCount) {
+          state.selectedWaypointIdx = wpCount - 1;
+        }
+        el.selectedCutEditor.style.display = "flex";
+        el.lblEditCutName.textContent = cut.name || cut.id;
+        el.lblEditCutHandle.textContent =
+          wpCount > 0 ? `Pt ${state.selectedWaypointIdx + 1} / ${wpCount}` : "No pts";
+        el.chkEditSnapMwall.checked = !!cut.snap_to_mwall;
+        el.btnCutExtend.className = state.extendCutMode ? "btn btn-sm btn-active" : "btn btn-sm";
+        el.btnCutExtend.textContent = state.extendCutMode ? "Click Tip..." : "+ Extend";
+        el.btnCutDeletePt.disabled = wpCount <= 2 || state.selectedWaypointIdx < 0;
+        el.btnCutSubdivide.disabled = wpCount < 2 || wpCount >= 25;
+        el.pane3d.classList.toggle(
+          "pick-cursor",
+          state.drawMode || state.extendCutMode || state.patchPickMode !== null
+        );
+      }
+
+      function setPatchPickMode(mode) {
+        state.patchPickMode = state.patchPickMode === mode ? null : mode;
+        if (state.patchPickMode !== null) {
+          setDrawMode(false);
+          state.extendCutMode = false;
+        }
+        updatePatchUI();
+        updateSelectedCutEditorUI();
+        request3DRender();
+      }
+
+      function updatePatchUI() {
+        const p = state.patch || {};
+        el.selPatchPreset.value = p.preset_id || (p.is_subpatch ? "atl" : "full");
+        el.patchVertBadge.textContent = p.is_subpatch
+          ? `${(p.n_coarse || 0).toLocaleString()} v`
+          : "Full";
+        el.btnPatchReset.disabled = !p.is_subpatch;
+        el.btnPatchSeedMode.className =
+          state.patchPickMode === "seed" ? "btn btn-sm btn-emerald" : "btn btn-sm";
+        el.btnPatchBoundaryMode.className =
+          state.patchPickMode === "boundary" ? "btn btn-sm btn-emerald" : "btn btn-sm";
+
+        const showRadius =
+          state.patchPickMode === "seed" ||
+          (p.is_subpatch && (p.mode === "preset" || p.mode === "radius"));
+        el.patchRadiusBox.style.display = showRadius ? "flex" : "none";
+        if (typeof p.radius_mm === "number" && p.radius_mm > 0) {
+          el.rngPatchRadius.value = String(Math.round(p.radius_mm));
+          el.lblPatchRadiusVal.textContent = `${Math.round(p.radius_mm)} mm`;
+        } else {
+          el.lblPatchRadiusVal.textContent = `${el.rngPatchRadius.value} mm`;
+        }
+
+        const showBoundary =
+          state.patchPickMode === "boundary" ||
+          state.pendingPatchWaypoints.length > 0 ||
+          p.mode === "boundary";
+        el.patchBoundaryBox.style.display = showBoundary ? "flex" : "none";
+        const nb = state.pendingPatchWaypoints.length;
+        el.patchPendingCount.textContent = `Border: ${nb} pt${nb === 1 ? "" : "s"}`;
+        const minPts = el.chkFenceMwall.checked ? 2 : 3;
+        el.btnCommitPatchBoundary.disabled = nb < minPts;
+        el.btnUndoPatchPt.disabled = nb === 0;
+        el.btnCancelPatchPt.disabled = nb === 0 && state.patchPickMode !== "boundary";
+        el.btnFlipPatchSide.disabled = !(p.is_subpatch && p.mode === "boundary");
+
+        el.rowApplyCutsSubpatch.style.display = p.is_subpatch ? "flex" : "none";
+        el.chkApplyCutsSubpatch.checked = !!p.apply_cuts;
+        if (el.lblSnapMwall) {
+          el.lblSnapMwall.textContent = p.is_subpatch
+            ? "Snap 1st Waypoint to Patch Border"
+            : "Snap 1st Waypoint to Medial Wall";
+        }
+        if (el.lblEditSnapMwall) {
+          el.lblEditSnapMwall.textContent = p.is_subpatch
+            ? "Snap Root (#1) to Patch Border"
+            : "Snap Root (#1) to Medial Wall";
+        }
+        if (state.mwall) {
+          el.rowExcludeMwall.style.display = state.mwall.available ? "flex" : "none";
+          el.chkExcludeMwall.checked = !!state.mwall.excluded;
+        }
+        el.pane3d.classList.toggle(
+          "pick-cursor",
+          state.drawMode || state.extendCutMode || state.patchPickMode !== null
+        );
+      }
+
+      function commitPatchBoundary() {
+        const minPts = el.chkFenceMwall.checked ? 2 : 3;
+        if (state.pendingPatchWaypoints.length < minPts) return;
+        sendAction({
+          action: "set_patch",
+          patch_type: "boundary",
+          waypoints_coarse: state.pendingPatchWaypoints.slice(),
+          fence_to_mwall: el.chkFenceMwall.checked,
+          invert: false,
+          apply_cuts: el.chkApplyCutsSubpatch.checked,
+          auto_flatten: el.chkAutoFlatten.checked,
+        });
+        state.pendingPatchWaypoints = [];
+        state.patchPickMode = null;
+        updatePatchUI();
+        request3DRender();
+      }
+
+      function hitTest3DHandles(cssX, cssY) {
+        if (!state.verticesInf) return null;
+        const w = cam3d.width;
+        const h = cam3d.height;
+        const maxR2 = 15 * 15;
+
+        const selCut = getSelectedCut();
+        if (selCut && selCut.waypoints_coarse) {
+          let bestIdx = -1;
+          let bestD2 = maxR2;
+          const wps = selCut.waypoints_coarse;
+          for (let i = 0; i < wps.length; i++) {
+            const vIdx = wps[i];
+            if (!isVertexFrontFacing3D(vIdx)) continue;
+            const vi = vIdx * 3;
+            const p = projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              w,
+              h
+            );
+            if (!p) continue;
+            const d2 = (p[0] - cssX) ** 2 + (p[1] - cssY) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0) {
+            return {
+              kind: "cut_handle",
+              cutId: selCut.id,
+              wpIdx: bestIdx,
+              vIdx: selCut.waypoints_coarse[bestIdx],
+            };
+          }
+        }
+
+        if (state.patch && state.patch.is_subpatch && state.patch.seed_coarse !== null) {
+          const sv = state.patch.seed_coarse;
+          if (isVertexFrontFacing3D(sv)) {
+            const vi = sv * 3;
+            const p = projectWorldToCss(
+              state.verticesInf[vi],
+              state.verticesInf[vi + 1],
+              state.verticesInf[vi + 2],
+              w,
+              h
+            );
+            if (p && (p[0] - cssX) ** 2 + (p[1] - cssY) ** 2 <= maxR2) {
+              return { kind: "patch_seed", vIdx: sv };
+            }
+          }
+        }
+        return null;
+      }
+
+      function findCutNearVertex(vIdx, onlySelected = false) {
+        if (vIdx < 0 || !state.cuts || state.cuts.length === 0) return null;
+        const nbs = state.adjList && state.adjList[vIdx] ? state.adjList[vIdx].map((e) => e.to) : [];
+        const candVerts = [vIdx, ...nbs];
+        const cutsToCheck = onlySelected
+          ? state.cuts.filter((c) => c.id === state.selectedCutId && c.enabled)
+          : state.cuts.filter((c) => c.enabled);
+        for (const cut of cutsToCheck) {
+          const cset = new Set(cut.coarse_indices || []);
+          for (const cv of candVerts) {
+            if (cset.has(cv)) return cut;
+          }
+        }
+        return null;
+      }
+
+      function insertWaypointIntoSelectedCut(cut, vIdx) {
+        if (!cut || !cut.waypoints_coarse || cut.waypoints_coarse.length < 2) return 0;
+        const wps = cut.waypoints_coarse.slice();
+        const pts = state.verticesInf;
+        const vx = pts[vIdx * 3], vy = pts[vIdx * 3 + 1], vz = pts[vIdx * 3 + 2];
+        // Pick segment (k, k+1) whose point-to-segment distance is minimal
+        let bestSeg = 0;
+        let bestScore = Infinity;
+        for (let k = 0; k + 1 < wps.length; k++) {
+          const a = wps[k] * 3;
+          const b = wps[k + 1] * 3;
+          const ax = pts[a], ay = pts[a + 1], az = pts[a + 2];
+          const abx = pts[b] - ax, aby = pts[b + 1] - ay, abz = pts[b + 2] - az;
+          const ab2 = Math.max(abx * abx + aby * aby + abz * abz, 1e-6);
+          const t = Math.max(0, Math.min(1, ((vx - ax) * abx + (vy - ay) * aby + (vz - az) * abz) / ab2));
+          const px = ax + t * abx, py = ay + t * aby, pz = az + t * abz;
+          const d2 = (vx - px) ** 2 + (vy - py) ** 2 + (vz - pz) ** 2;
+          if (d2 < bestScore) {
+            bestScore = d2;
+            bestSeg = k;
+          }
+        }
+        const insertIdx = bestSeg + 1;
+        wps.splice(insertIdx, 0, vIdx);
+        cut.waypoints_coarse = wps;
+        return insertIdx;
+      }
+
+      function stepActiveWaypointByScreenDir(dxScreen, dyScreen) {
+        const cut = getSelectedCut();
+        if (!cut || !cut.waypoints_coarse || !state.adjList) return false;
+        const wpIdx = state.selectedWaypointIdx;
+        if (wpIdx < 0 || wpIdx >= cut.waypoints_coarse.length) return false;
+        const vCur = cut.waypoints_coarse[wpIdx];
+        const nbs = state.adjList[vCur];
+        if (!nbs || nbs.length === 0) return false;
+
+        const w = cam3d.width;
+        const h = cam3d.height;
+        const p0 = projectWorldToCss(
+          state.verticesInf[vCur * 3],
+          state.verticesInf[vCur * 3 + 1],
+          state.verticesInf[vCur * 3 + 2],
+          w,
+          h
+        );
+        if (!p0) return false;
+
+        let bestNb = -1;
+        let bestDot = 0.15;
+        const pMask =
+          state.patch &&
+          state.patch.is_subpatch &&
+          Array.isArray(state.patch.coarse_mask) &&
+          state.patch.coarse_mask.length === state.nCoarseVerts
+            ? state.patch.coarse_mask
+            : null;
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i].to;
+          if (pMask && !pMask[nb]) continue;
+          const p1 = projectWorldToCss(
+            state.verticesInf[nb * 3],
+            state.verticesInf[nb * 3 + 1],
+            state.verticesInf[nb * 3 + 2],
+            w,
+            h
+          );
+          if (!p1) continue;
+          const vx = p1[0] - p0[0];
+          const vy = p1[1] - p0[1];
+          const len = Math.hypot(vx, vy);
+          if (len < 1e-4) continue;
+          const dot = (vx / len) * dxScreen + (vy / len) * dyScreen;
+          if (dot > bestDot) {
+            bestDot = dot;
+            bestNb = nb;
+          }
+        }
+        if (bestNb < 0) return false;
+
+        cut.waypoints_coarse[wpIdx] = bestNb;
+        state.dragPreviewCutId = cut.id;
+        state.dragPreviewWaypoints = cut.waypoints_coarse.slice();
+        state.dragPreviewPath = routeWaypointsCoarseJS(state.dragPreviewWaypoints);
+        setHoveredVertex(bestNb, "3d");
+        updateSelectedCutEditorUI();
+        uploadCutsToGL();
+        request3DRender();
+        sendCutUpdate(cut.id, cut.waypoints_coarse, cut.snap_to_mwall, false);
+        return true;
+      }
+
+      function updatePendingUI() {
+        const n = state.pendingWaypoints.length;
+        el.pendingCount.textContent = `Pending: ${n} pt${n === 1 ? "" : "s"}`;
+        el.btnCommitCut.disabled = !state.connected || n < 2;
+        el.btnUndoPt.disabled = n === 0;
+        el.btnCancelPts.disabled = n === 0;
+      }
+
+      function setDrawMode(on) {
+        state.drawMode = on;
+        if (on) {
+          state.patchPickMode = null;
+          state.extendCutMode = false;
+        }
+        el.btnDrawMode.className = on ? "btn btn-active" : "btn";
+        el.btnDrawMode.textContent = on ? "Draw Cut Mode: ON" : "Draw Cut Mode: OFF";
+        updatePatchUI();
+        updateSelectedCutEditorUI();
+      }
+
+      function commitPendingCut() {
+        if (state.pendingWaypoints.length < 2) return;
+        const nameVal = el.inputCutName.value.trim();
+        sendAction({
+          action: "add_cut",
+          waypoints_coarse: state.pendingWaypoints.slice(),
+          snap_to_mwall: el.chkSnapMwall.checked,
+          name: nameVal.length > 0 ? nameVal : null,
+          auto_flatten: el.chkAutoFlatten.checked,
+          warm_start: el.chkWarmStart.checked,
+        });
+        state.pendingWaypoints = [];
+        el.inputCutName.value = "";
+        updatePendingUI();
+        request3DRender();
+        request2DRender();
+      }
+
+      function addWaypoint(vIdx) {
+        if (vIdx < 0) return;
+        // Avoid accidental double-click on the exact same vertex
+        const len = state.pendingWaypoints.length;
+        if (len > 0 && state.pendingWaypoints[len - 1] === vIdx) return;
+
+        state.pendingWaypoints.push(vIdx);
+        if (el.chkInstantCut.checked && state.pendingWaypoints.length >= 2) {
+          commitPendingCut();
+        } else {
+          updatePendingUI();
+          request3DRender();
+          request2DRender();
+        }
+      }
+
+      function renderCutsList() {
+        const cuts = state.cuts || [];
+        el.cutsCountBadge.textContent = String(cuts.length);
+        el.cutsList.innerHTML = "";
+
+        if (state.mwall && state.mwall.available) {
+          const mwRow = document.createElement("div");
+          mwRow.className = "cut-item" + (state.mwall.excluded ? "" : " disabled");
+          mwRow.title = "Toggle Medial Wall exclusion from flattening";
+
+          const mwDot = document.createElement("span");
+          mwDot.className = "cut-dot";
+          mwDot.style.backgroundColor = "#fbbf24";
+
+          const mwMeta = document.createElement("div");
+          mwMeta.className = "cut-meta";
+          const mwName = document.createElement("div");
+          mwName.className = "cut-name";
+          mwName.textContent = "Medial Wall (Exclude)";
+          const mwSub = document.createElement("div");
+          mwSub.className = "cut-sub";
+          const mwTag = document.createElement("span");
+          mwTag.className = "source-tag";
+          mwTag.textContent = state.mwall.excluded ? "excluded" : "included";
+          const mwCnt = document.createElement("span");
+          mwCnt.textContent = `${state.mwall.n_fine.toLocaleString()}v`;
+          mwSub.appendChild(mwTag);
+          mwSub.appendChild(mwCnt);
+          mwMeta.appendChild(mwName);
+          mwMeta.appendChild(mwSub);
+
+          const mwChk = document.createElement("input");
+          mwChk.type = "checkbox";
+          mwChk.className = "cut-toggle";
+          mwChk.checked = !!state.mwall.excluded;
+          mwChk.title = state.mwall.excluded
+            ? "Uncheck to include Medial Wall in surface/sub-patches"
+            : "Check to exclude Medial Wall";
+          mwChk.onclick = (ev) => ev.stopPropagation();
+          mwChk.onchange = () => {
+            sendAction({
+              action: "toggle_mwall",
+              excluded: mwChk.checked,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          };
+          mwRow.onclick = () => {
+            mwChk.checked = !mwChk.checked;
+            mwChk.onchange();
+          };
+          mwRow.appendChild(mwDot);
+          mwRow.appendChild(mwMeta);
+          mwRow.appendChild(mwChk);
+          el.cutsList.appendChild(mwRow);
+        }
+
+        if (cuts.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "cuts-empty";
+          empty.textContent = "No custom/template cuts loaded yet.";
+          el.cutsList.appendChild(empty);
+          return;
+        }
+
+        for (const cut of cuts) {
+          const row = document.createElement("div");
+          const isSel = cut.id === state.selectedCutId;
+          row.className =
+            "cut-item" +
+            (cut.enabled ? "" : " disabled") +
+            (isSel ? " selected" : "");
+          row.onclick = () => {
+            selectCut(isSel ? null : cut.id, 0);
+          };
+
+          const dot = document.createElement("span");
+          dot.className = "cut-dot";
+          dot.style.backgroundColor = cut.color || "#22d3ee";
+
+          const meta = document.createElement("div");
+          meta.className = "cut-meta";
+
+          const name = document.createElement("div");
+          name.className = "cut-name";
+          name.textContent = cut.name || cut.id;
+          name.title = cut.name || cut.id;
+
+          const sub = document.createElement("div");
+          sub.className = "cut-sub";
+          const srcTag = document.createElement("span");
+          srcTag.className = "source-tag " + (cut.source === "custom" ? "custom" : "");
+          srcTag.textContent = cut.source || "cut";
+
+          const vCount = document.createElement("span");
+          const nFine = typeof cut.n_fine === "number" ? cut.n_fine : 0;
+          const nCoarse = cut.coarse_indices ? cut.coarse_indices.length : 0;
+          vCount.textContent = `${nFine}v`;
+          vCount.title = `${nFine} fine verts (${nCoarse} coarse verts)`;
+
+          sub.appendChild(srcTag);
+          sub.appendChild(vCount);
+          meta.appendChild(name);
+          meta.appendChild(sub);
+
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.className = "cut-toggle";
+          chk.checked = !!cut.enabled;
+          chk.title = cut.enabled ? "Disable cut" : "Enable cut";
+          chk.onclick = (ev) => ev.stopPropagation();
+          chk.onchange = () => {
+            sendAction({
+              action: "toggle_cut",
+              cut_id: cut.id,
+              enabled: chk.checked,
+              auto_flatten: el.chkAutoFlatten.checked,
+              warm_start: el.chkWarmStart.checked,
+            });
+          };
+
+          const del = document.createElement("button");
+          del.className = "cut-del";
+          del.textContent = "\u00d7";
+          del.title = "Delete cut";
+          del.onclick = (ev) => {
+            ev.stopPropagation();
+            if (state.selectedCutId === cut.id) {
+              state.selectedCutId = null;
+              state.selectedWaypointIdx = -1;
+              updateSelectedCutEditorUI();
+            }
+            sendAction({
+              action: "delete_cut",
+              cut_id: cut.id,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          };
+
+          row.appendChild(dot);
+          row.appendChild(meta);
+          row.appendChild(chk);
+          row.appendChild(del);
+          el.cutsList.appendChild(row);
+        }
+      }
+
+      /* ================================================================
+       * WEBSOCKET PROTOCOL CLIENT
+       * ================================================================ */
+      function sendAction(payload) {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+          showToast("Not connected", ["WebSocket is not open."], "error", 3500);
+          return false;
+        }
+        state.ws.send(JSON.stringify(payload));
+        return true;
+      }
+
+      function handleServerMessage(msg) {
+        if (!msg || !msg.type) return;
+
+        switch (msg.type) {
+          case "init_mesh": {
+            state.subject = msg.subject || "subject";
+            state.hemi = msg.hemi || "lh";
+            state.nFineVerts = msg.n_fine_verts || 0;
+            state.nCoarseVerts = msg.n_coarse_verts || (msg.vertices_inf ? msg.vertices_inf.length : 0);
+            state.nCoarseFaces = msg.n_coarse_faces || (msg.faces ? msg.faces.length : 0);
+
+            el.badgeSubjectHemi.textContent = `${state.subject} \u00b7 ${state.hemi}`;
+            if (typeof msg.startup_ms === "number") {
+              el.teleStartup.textContent = `${msg.startup_ms.toFixed(0)} ms`;
+            }
+            el.teleVerts.textContent = state.nCoarseVerts.toLocaleString();
+            el.teleVertsCard.title =
+              `Fine: ${state.nFineVerts.toLocaleString()} verts | ` +
+              `Coarse: ${state.nCoarseVerts.toLocaleString()} verts, ${state.nCoarseFaces.toLocaleString()} faces`;
+
+            // Flatten vertices & faces into typed arrays
+            const N = state.nCoarseVerts;
+            const F = state.nCoarseFaces;
+            const vArr = new Float32Array(N * 3);
+            let minX = Infinity, maxX = -Infinity;
+            let minY = Infinity, maxY = -Infinity;
+            let minZ = Infinity, maxZ = -Infinity;
+
+            for (let i = 0; i < N; i++) {
+              const p = msg.vertices_inf[i];
+              const x = p[0], y = p[1], z = p[2];
+              vArr[i * 3] = x;
+              vArr[i * 3 + 1] = y;
+              vArr[i * 3 + 2] = z;
+              if (x < minX) minX = x; if (x > maxX) maxX = x;
+              if (y < minY) minY = y; if (y > maxY) maxY = y;
+              if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+            }
+            state.verticesInf = vArr;
+            state.meshCenter = [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)];
+            state.meshRadius = 0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 100;
+
+            const fArr = new Int32Array(F * 3);
+            for (let f = 0; f < F; f++) {
+              const tri = msg.faces[f];
+              fArr[f * 3] = tri[0];
+              fArr[f * 3 + 1] = tri[1];
+              fArr[f * 3 + 2] = tri[2];
+            }
+            state.faces = fArr;
+
+            const cArr = new Float32Array(N);
+            if (msg.curv) {
+              for (let i = 0; i < N; i++) cArr[i] = msg.curv[i] || 0;
+            }
+            state.curv = cArr;
+
+            // Compute signed volume to verify triangle winding & smooth vertex normals
+            const nArr = new Float32Array(N * 3);
+            let signedVol = 0;
+            for (let f = 0; f < F; f++) {
+              const i0 = fArr[f * 3] * 3;
+              const i1 = fArr[f * 3 + 1] * 3;
+              const i2 = fArr[f * 3 + 2] * 3;
+
+              const ax = vArr[i0], ay = vArr[i0 + 1], az = vArr[i0 + 2];
+              const bx = vArr[i1], by = vArr[i1 + 1], bz = vArr[i1 + 2];
+              const cx = vArr[i2], cy = vArr[i2 + 1], cz = vArr[i2 + 2];
+
+              signedVol += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+
+              const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+              const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+              const nx = e1y * e2z - e1z * e2y;
+              const ny = e1z * e2x - e1x * e2z;
+              const nz = e1x * e2y - e1y * e2x;
+
+              nArr[i0] += nx; nArr[i0 + 1] += ny; nArr[i0 + 2] += nz;
+              nArr[i1] += nx; nArr[i1 + 1] += ny; nArr[i1 + 2] += nz;
+              nArr[i2] += nx; nArr[i2 + 1] += ny; nArr[i2 + 2] += nz;
+            }
+            state.windingSign = signedVol >= 0 ? 1 : -1;
+            for (let i = 0; i < N; i++) {
+              const k = i * 3;
+              const nx = nArr[k] * state.windingSign;
+              const ny = nArr[k + 1] * state.windingSign;
+              const nz = nArr[k + 2] * state.windingSign;
+              const len = Math.hypot(nx, ny, nz) || 1;
+              nArr[k] = nx / len;
+              nArr[k + 1] = ny / len;
+              nArr[k + 2] = nz / len;
+            }
+            state.normalsInf = nArr;
+
+            state.mwallBorder = msg.mwall_border_coarse || [];
+            state.mwall = msg.mwall || state.mwall;
+            rebuildMwallCoarseMask();
+            state.cuts = msg.cuts || [];
+            state.patch = msg.patch || state.patch;
+            state.pendingWaypoints = [];
+            state.pendingPatchWaypoints = [];
+            buildCoarseAdjacency();
+            if (Array.isArray(msg.patch_presets) && msg.patch_presets.length > 0) {
+              el.selPatchPreset.innerHTML = "";
+              for (const preset of msg.patch_presets) {
+                const opt = document.createElement("option");
+                opt.value = preset.id;
+                opt.textContent = preset.name;
+                el.selPatchPreset.appendChild(opt);
+              }
+            }
+            updatePendingUI();
+            updatePatchUI();
+            updateSelectedCutEditorUI();
+            renderCutsList();
+            uploadMeshToGL();
+            setCameraPreset("reset");
+            setStatus("ready", "Ready", 100);
+            request3DRender();
+            request2DRender();
+            break;
+          }
+
+          case "cuts_updated": {
+            state.cuts = msg.cuts || [];
+            if (msg.patch) {
+              state.patch = msg.patch;
+              updatePatchUI();
+            }
+            state.dragPreviewCutId = null;
+            state.dragPreviewWaypoints = null;
+            state.dragPreviewPath = null;
+            if (msg.added_cut_id) {
+              state.selectedCutId = msg.added_cut_id;
+              const added = state.cuts.find((c) => c.id === msg.added_cut_id);
+              state.selectedWaypointIdx = added && added.waypoints_coarse ? added.waypoints_coarse.length - 1 : 0;
+            }
+            if (typeof msg.route_ms === "number") {
+              el.teleRoute.textContent = `${msg.route_ms.toFixed(1)} ms`;
+            }
+            renderCutsList();
+            updateSelectedCutEditorUI();
+            uploadCutsToGL();
+            request3DRender();
+            request2DRender();
+            break;
+          }
+
+          case "patch_updated": {
+            state.patch = msg.patch || state.patch;
+            updatePatchUI();
+            uploadPatchToGL();
+            request3DRender();
+            request2DRender();
+            break;
+          }
+
+          case "mwall_updated": {
+            state.mwall = msg.mwall || state.mwall;
+            if (msg.patch) state.patch = msg.patch;
+            rebuildMwallCoarseMask();
+            update3DIndexBuffer();
+            updatePatchUI();
+            renderCutsList();
+            uploadPatchToGL();
+            request3DRender();
+            request2DRender();
+            break;
+          }
+
+          case "flatten_start": {
+            state.optimizing = true;
+            state.distortionPct = null;
+            state.flippedMask = null;
+            const af = msg.active_faces || [];
+            const afArr = new Int32Array(af.length * 3);
+            const mask = new Uint8Array(state.nCoarseVerts);
+            const activeList = [];
+            for (let f = 0; f < af.length; f++) {
+              const tri = af[f];
+              for (let k = 0; k < 3; k++) {
+                const vi = tri[k];
+                afArr[f * 3 + k] = vi;
+                if (vi >= 0 && vi < mask.length && !mask[vi]) {
+                  mask[vi] = 1;
+                  activeList.push(vi);
+                }
+              }
+            }
+            state.activeFaces = afArr;
+            state.activeVertMask = mask;
+            state.activeVertList = activeList;
+            view2d.needsRunFit = true;
+
+            const nActiveF = msg.n_active_faces || af.length;
+            const nActiveV = msg.n_active_verts || activeList.length;
+            el.flatStatsChip.textContent = `${nActiveF.toLocaleString()} tris \u00b7 ${nActiveV.toLocaleString()} verts`;
+            setStatus("running", msg.warm_start ? "Warm-Starting" : "Optimizing", 2);
+            break;
+          }
+
+          case "flatten_frame": {
+            if (msg.uv) {
+              const uvArr = new Float32Array(msg.uv.length * 2);
+              for (let i = 0; i < msg.uv.length; i++) {
+                uvArr[i * 2] = msg.uv[i][0];
+                uvArr[i * 2 + 1] = msg.uv[i][1];
+              }
+              state.uv = uvArr;
+            }
+            if (typeof msg.flips === "number") state.flips = msg.flips;
+            if (typeof msg.mean_pct_err === "number") state.meanPctErr = msg.mean_pct_err;
+            if (typeof msg.elapsed_ms === "number") {
+              el.teleSolve.textContent = `${msg.elapsed_ms.toFixed(0)} ms`;
+            }
+            const pct = typeof msg.progress === "number"
+              ? (msg.progress <= 1.0 ? msg.progress * 100 : msg.progress)
+              : 50;
+            setStatus("running", msg.phase || "Optimizing", pct);
+            updateTelemetryBadges();
+            updateHoverReadout();
+            request2DRender();
+            break;
+          }
+
+          case "flatten_done": {
+            state.optimizing = false;
+            if (msg.uv) {
+              const uvArr = new Float32Array(msg.uv.length * 2);
+              for (let i = 0; i < msg.uv.length; i++) {
+                uvArr[i * 2] = msg.uv[i][0];
+                uvArr[i * 2 + 1] = msg.uv[i][1];
+              }
+              state.uv = uvArr;
+            }
+            if (msg.vertex_distortion_pct) {
+              const dArr = new Float32Array(msg.vertex_distortion_pct.length);
+              for (let i = 0; i < msg.vertex_distortion_pct.length; i++) {
+                dArr[i] = msg.vertex_distortion_pct[i];
+              }
+              state.distortionPct = dArr;
+            }
+            if (msg.flipped_mask) {
+              const fm = new Uint8Array(msg.flipped_mask.length);
+              for (let i = 0; i < msg.flipped_mask.length; i++) {
+                fm[i] = msg.flipped_mask[i] ? 1 : 0;
+              }
+              state.flippedMask = fm;
+            }
+            if (typeof msg.flips === "number") state.flips = msg.flips;
+            if (typeof msg.mean_pct_err === "number") state.meanPctErr = msg.mean_pct_err;
+            if (msg.timings) {
+              state.timings = msg.timings;
+              const tot = msg.timings.total_ms ?? msg.timings.total_interactive_ms;
+              if (typeof tot === "number") {
+                el.teleSolve.textContent = `${tot.toFixed(0)} ms`;
+              }
+              const parts = Object.entries(msg.timings)
+                .filter(([, val]) => typeof val === "number")
+                .map(([k, val]) => `${k}: ${val.toFixed(1)} ms`);
+              el.teleSolveCard.title = parts.join("\n");
+            }
+            setStatus("ready", "Ready", 100);
+            updateTelemetryBadges();
+            updateHoverReadout();
+            request2DRender();
+            break;
+          }
+
+          case "export_done":
+          case "exported": {
+            showToast(
+              `Exported ${msg.n_patch_vertices ? msg.n_patch_vertices.toLocaleString() : ""} patch vertices`,
+              [
+                `Patch: ${msg.patch_path}`,
+                `Cuts JSON: ${msg.cuts_json_path}`,
+              ],
+              "success",
+              8000
+            );
+            break;
+          }
+
+          case "error": {
+            state.optimizing = false;
+            setStatus("error", "Error", 0);
+            showToast("Server Error", [msg.message || "Unknown error"], "error", 7000);
+            break;
+          }
+        }
+      }
+
+      function connectWebSocket() {
+        if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+          state.ws.close();
+        }
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const url = `${proto}//${location.host}/ws`;
+        setStatus("warn", "Connecting", 0);
+        el.btnReconnect.style.display = "none";
+
+        const ws = new WebSocket(url);
+        state.ws = ws;
+
+        ws.onopen = () => {
+          state.connected = true;
+          setStatus("ready", state.verticesInf ? "Ready" : "Loading Mesh", state.verticesInf ? 100 : 15);
+          el.btnReconnect.style.display = "none";
+          updatePendingUI();
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            handleServerMessage(msg);
+          } catch (err) {
+            console.error("Failed to parse WebSocket JSON:", err);
+          }
+        };
+
+        ws.onclose = () => {
+          state.connected = false;
+          state.optimizing = false;
+          setStatus("error", "Disconnected", 0);
+          el.btnReconnect.style.display = "inline-flex";
+          updatePendingUI();
+        };
+
+        ws.onerror = () => {
+          state.connected = false;
+        };
+      }
+
+      /* ================================================================
+       * INTERACTION HANDLERS: 3D CANVAS, 2D CANVAS, BUTTONS, KEYS
+       * ================================================================ */
+      function initInteractions() {
+        // --- Sidebar controls ---
+        el.btnReconnect.onclick = connectWebSocket;
+
+        el.btnLoadTemplate.onclick = () => {
+          sendAction({ action: "load_template", auto_flatten: el.chkAutoFlatten.checked });
+        };
+        el.btnFlattenNow.onclick = () => {
+          sendAction({ action: "flatten", warm_start: el.chkWarmStart.checked });
+        };
+        el.btnClearCuts.onclick = () => {
+          state.pendingWaypoints = [];
+          state.selectedCutId = null;
+          state.selectedWaypointIdx = -1;
+          state.extendCutMode = false;
+          updatePendingUI();
+          updateSelectedCutEditorUI();
+          sendAction({ action: "clear_cuts", auto_flatten: el.chkAutoFlatten.checked });
+        };
+        el.btnExport.onclick = () => {
+          sendAction({ action: "export" });
+        };
+
+        // --- Patch Region (Sub-Patch) controls ---
+        el.selPatchPreset.onchange = () => {
+          const val = el.selPatchPreset.value;
+          state.patchPickMode = null;
+          state.pendingPatchWaypoints = [];
+          if (val === "full") {
+            sendAction({
+              action: "set_patch",
+              patch_type: "full",
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          } else {
+            sendAction({
+              action: "set_patch",
+              patch_type: "preset",
+              preset_id: val,
+              apply_cuts: el.chkApplyCutsSubpatch.checked,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          }
+          updatePatchUI();
+        };
+
+        el.btnPatchSeedMode.onclick = () => setPatchPickMode("seed");
+        el.btnPatchBoundaryMode.onclick = () => setPatchPickMode("boundary");
+        el.btnPatchReset.onclick = () => {
+          state.patchPickMode = null;
+          state.pendingPatchWaypoints = [];
+          sendAction({
+            action: "set_patch",
+            patch_type: "full",
+            auto_flatten: el.chkAutoFlatten.checked,
+          });
+          updatePatchUI();
+        };
+
+        el.rngPatchRadius.oninput = () => {
+          const rad = Number(el.rngPatchRadius.value);
+          el.lblPatchRadiusVal.textContent = `${rad} mm`;
+          if (!state.patch || state.patch.seed_coarse === null) return;
+          if (patchRadiusDebounceTimer) clearTimeout(patchRadiusDebounceTimer);
+          patchRadiusDebounceTimer = setTimeout(() => {
+            sendAction({
+              action: "set_patch",
+              patch_type: "radius",
+              seed_coarse: state.patch.seed_coarse,
+              radius_mm: rad,
+              preset_id: state.patch.preset_id || null,
+              name: state.patch.name || null,
+              apply_cuts: el.chkApplyCutsSubpatch.checked,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          }, 180);
+        };
+
+        el.chkFenceMwall.onchange = () => updatePatchUI();
+        el.btnCommitPatchBoundary.onclick = commitPatchBoundary;
+        el.btnUndoPatchPt.onclick = () => {
+          state.pendingPatchWaypoints.pop();
+          updatePatchUI();
+          request3DRender();
+        };
+        el.btnCancelPatchPt.onclick = () => {
+          state.pendingPatchWaypoints = [];
+          state.patchPickMode = null;
+          updatePatchUI();
+          request3DRender();
+        };
+        el.btnFlipPatchSide.onclick = () => {
+          if (!state.patch || state.patch.mode !== "boundary") return;
+          sendAction({
+            action: "set_patch",
+            patch_type: "boundary",
+            waypoints_coarse: state.patch.boundary_waypoints || [],
+            fence_to_mwall: !!state.patch.fence_to_mwall,
+            invert: !state.patch.invert,
+            apply_cuts: el.chkApplyCutsSubpatch.checked,
+            auto_flatten: el.chkAutoFlatten.checked,
+          });
+        };
+        el.chkApplyCutsSubpatch.onchange = () => {
+          if (!state.patch || !state.patch.is_subpatch) return;
+          sendAction({
+            action: "set_patch",
+            patch_type: "options",
+            apply_cuts: el.chkApplyCutsSubpatch.checked,
+            auto_flatten: el.chkAutoFlatten.checked,
+          });
+        };
+        el.chkExcludeMwall.onchange = () => {
+          sendAction({
+            action: "toggle_mwall",
+            excluded: el.chkExcludeMwall.checked,
+            auto_flatten: el.chkAutoFlatten.checked,
+          });
+        };
+
+        // --- Selected Cut Editor controls ---
+        el.chkEditSnapMwall.onchange = () => {
+          const cut = getSelectedCut();
+          if (!cut || !cut.waypoints_coarse) return;
+          sendCutUpdate(cut.id, cut.waypoints_coarse, el.chkEditSnapMwall.checked, true);
+        };
+
+        el.btnCutSubdivide.onclick = () => {
+          const cut = getSelectedCut();
+          if (!cut || !cut.waypoints_coarse || cut.waypoints_coarse.length < 2) return;
+          const oldWps = cut.waypoints_coarse.slice();
+          const newWps = [oldWps[0]];
+          for (let i = 0; i + 1 < oldWps.length; i++) {
+            const path = shortestPathCoarseJS(oldWps[i], oldWps[i + 1]);
+            if (path.length >= 3) {
+              const mid = path[Math.floor(path.length / 2)];
+              if (mid !== newWps[newWps.length - 1] && mid !== oldWps[i + 1]) {
+                newWps.push(mid);
+              }
+            }
+            newWps.push(oldWps[i + 1]);
+          }
+          if (newWps.length > oldWps.length) {
+            cut.waypoints_coarse = newWps;
+            state.selectedWaypointIdx = Math.min(state.selectedWaypointIdx * 2, newWps.length - 1);
+            updateSelectedCutEditorUI();
+            request3DRender();
+            sendCutUpdate(cut.id, newWps, cut.snap_to_mwall, true);
+          }
+        };
+
+        el.btnCutExtend.onclick = () => {
+          state.extendCutMode = !state.extendCutMode;
+          if (state.extendCutMode) {
+            setDrawMode(false);
+            state.patchPickMode = null;
+          }
+          updatePatchUI();
+          updateSelectedCutEditorUI();
+        };
+
+        el.btnCutDeletePt.onclick = () => {
+          const cut = getSelectedCut();
+          if (!cut || !cut.waypoints_coarse || cut.waypoints_coarse.length <= 2) return;
+          const idx = state.selectedWaypointIdx;
+          if (idx < 0 || idx >= cut.waypoints_coarse.length) return;
+          const wps = cut.waypoints_coarse.slice();
+          wps.splice(idx, 1);
+          cut.waypoints_coarse = wps;
+          state.selectedWaypointIdx = Math.max(0, Math.min(idx, wps.length - 1));
+          updateSelectedCutEditorUI();
+          request3DRender();
+          sendCutUpdate(cut.id, wps, cut.snap_to_mwall, true);
+        };
+
+        el.btnCutDone.onclick = () => selectCut(null);
+        el.btnCutFocus.onclick = () => {
+          const cut = getSelectedCut();
+          if (!cut || !cut.coarse_indices || cut.coarse_indices.length === 0) return;
+          // Aim camera target near midpoint of selected cut
+          const midIdx = cut.coarse_indices[Math.floor(cut.coarse_indices.length / 2)];
+          const vi = midIdx * 3;
+          const px = state.verticesInf[vi];
+          const py = state.verticesInf[vi + 1];
+          const pz = state.verticesInf[vi + 2];
+          const norm = Math.hypot(px, py, pz) || 1;
+          cam3d.back = [px / norm, py / norm, pz / norm];
+          const worldUp = Math.abs(cam3d.back[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1];
+          cam3d.right = v3Normalize(v3Cross(worldUp, cam3d.back));
+          cam3d.up = v3Cross(cam3d.back, cam3d.right);
+          cam3d.target = [...state.meshCenter];
+          request3DRender();
+        };
+
+        el.btnDrawMode.onclick = () => setDrawMode(!state.drawMode);
+        el.btnCommitCut.onclick = commitPendingCut;
+        el.btnUndoPt.onclick = () => {
+          state.pendingWaypoints.pop();
+          updatePendingUI();
+          request3DRender();
+          request2DRender();
+        };
+        el.btnCancelPts.onclick = () => {
+          state.pendingWaypoints = [];
+          updatePendingUI();
+          request3DRender();
+          request2DRender();
+        };
+
+        document.querySelectorAll('input[name="colorMode"]').forEach((radio) => {
+          radio.onchange = () => {
+            state.colorMode = radio.value;
+            el.lblModeCurv.classList.toggle("active", state.colorMode === "curv");
+            el.lblModeDist.classList.toggle("active", state.colorMode === "distortion");
+            request2DRender();
+          };
+        });
+
+        el.chkShowFlips.onchange = () => {
+          state.showFlips = el.chkShowFlips.checked;
+          request2DRender();
+        };
+
+        el.chkMatch3dScale.onchange = () => setMatch3dScale(el.chkMatch3dScale.checked, true);
+        el.btnActualSize2d.onclick = () => setMatch3dScale(!state.match3dScale, true);
+
+        el.btnResetView.onclick = () => {
+          setCameraPreset("reset");
+          setMatch3dScale(false, false);
+          update2DFitForFrame(true);
+          request2DRender();
+        };
+        el.btnFit2d.onclick = () => {
+          setMatch3dScale(false, false);
+          update2DFitForFrame(true);
+          request2DRender();
+        };
+
+        document.querySelectorAll("[data-cam]").forEach((btn) => {
+          btn.onclick = () => setCameraPreset(btn.dataset.cam);
+        });
+
+        // Keyboard shortcuts for Cut Tool, Editing, & Sub-Patches
+        window.addEventListener("keydown", (ev) => {
+          if (document.activeElement === el.inputCutName) {
+            if (ev.key === "Enter" && state.pendingWaypoints.length >= 2) {
+              ev.preventDefault();
+              commitPendingCut();
+            } else if (ev.key === "Escape") {
+              el.inputCutName.blur();
+            }
+            return;
+          }
+          if (document.activeElement && document.activeElement.tagName === "INPUT" && document.activeElement.type === "range") {
+            return;
+          }
+          if (document.activeElement && document.activeElement.tagName === "SELECT") {
+            return;
+          }
+
+          if (ev.key === "ArrowLeft" || ev.key === "ArrowRight" || ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+            const cut = getSelectedCut();
+            if (cut && state.selectedWaypointIdx >= 0) {
+              ev.preventDefault();
+              const dir =
+                ev.key === "ArrowLeft" ? [-1, 0]
+                : ev.key === "ArrowRight" ? [1, 0]
+                : ev.key === "ArrowUp" ? [0, -1]
+                : [0, 1];
+              stepActiveWaypointByScreenDir(dir[0], dir[1]);
+              return;
+            }
+          }
+
+          if (ev.key === "Enter") {
+            if (state.pendingPatchWaypoints.length >= (el.chkFenceMwall.checked ? 2 : 3)) {
+              ev.preventDefault();
+              commitPatchBoundary();
+            } else if (state.pendingWaypoints.length >= 2) {
+              ev.preventDefault();
+              commitPendingCut();
+            }
+          } else if (ev.key === "Backspace" || ev.key === "Delete") {
+            if (state.pendingWaypoints.length > 0 && ev.key === "Backspace") {
+              ev.preventDefault();
+              state.pendingWaypoints.pop();
+              updatePendingUI();
+              request3DRender();
+              request2DRender();
+            } else if (state.pendingPatchWaypoints.length > 0 && ev.key === "Backspace") {
+              ev.preventDefault();
+              state.pendingPatchWaypoints.pop();
+              updatePatchUI();
+              request3DRender();
+            } else {
+              const cut = getSelectedCut();
+              if (cut && cut.waypoints_coarse && cut.waypoints_coarse.length > 2 && state.selectedWaypointIdx >= 0) {
+                ev.preventDefault();
+                el.btnCutDeletePt.click();
+              }
+            }
+          } else if (ev.key === "Escape") {
+            if (state.pendingWaypoints.length > 0) {
+              ev.preventDefault();
+              state.pendingWaypoints = [];
+              updatePendingUI();
+              request3DRender();
+              request2DRender();
+            } else if (state.pendingPatchWaypoints.length > 0 || state.patchPickMode !== null) {
+              ev.preventDefault();
+              state.pendingPatchWaypoints = [];
+              state.patchPickMode = null;
+              updatePatchUI();
+              request3DRender();
+            } else if (state.extendCutMode) {
+              ev.preventDefault();
+              state.extendCutMode = false;
+              updateSelectedCutEditorUI();
+            } else if (state.selectedCutId) {
+              ev.preventDefault();
+              selectCut(null);
+            }
+          }
+        });
+
+        // --- 3D Canvas Orbit / Pan / Zoom / Handle Drag / Exact Ray Picking ---
+        const glCanvas = el.glCanvas;
+        let drag3d = null;
+        let hover3dRaf = false;
+        let pendingHover3dCoords = null;
+
+        glCanvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+        glCanvas.addEventListener("mousedown", (ev) => {
+          const rect = glCanvas.getBoundingClientRect();
+          const mx = ev.clientX - rect.left;
+          const my = ev.clientY - rect.top;
+
+          if (!state.drawMode && !state.extendCutMode && state.patchPickMode === null && !ev.shiftKey && !ev.ctrlKey) {
+            const hit = hitTest3DHandles(mx, my);
+            if (hit && hit.kind === "cut_handle") {
+              const cut = getSelectedCut();
+              if (ev.button === 2 || (ev.button === 0 && ev.altKey)) {
+                if (cut && cut.waypoints_coarse && cut.waypoints_coarse.length > 2) {
+                  state.selectedWaypointIdx = hit.wpIdx;
+                  el.btnCutDeletePt.click();
+                }
+                return;
+              }
+              if (ev.button === 0 && cut) {
+                state.selectedWaypointIdx = hit.wpIdx;
+                updateSelectedCutEditorUI();
+                state.dragPreviewCutId = cut.id;
+                state.dragPreviewWaypoints = cut.waypoints_coarse.slice();
+                drag3d = {
+                  mode: "drag_cut_handle",
+                  cutId: cut.id,
+                  wpIdx: hit.wpIdx,
+                  startX: ev.clientX,
+                  startY: ev.clientY,
+                  lastX: ev.clientX,
+                  lastY: ev.clientY,
+                  moved: false,
+                  button: ev.button,
+                };
+                request3DRender();
+                request2DRender();
+                return;
+              }
+            }
+            if (hit && hit.kind === "patch_seed" && ev.button === 0 && !ev.altKey) {
+              drag3d = {
+                mode: "drag_patch_seed",
+                seedCoarse: hit.vIdx,
+                startX: ev.clientX,
+                startY: ev.clientY,
+                lastX: ev.clientX,
+                lastY: ev.clientY,
+                moved: false,
+                button: ev.button,
+              };
+              return;
+            }
+            // Dragging directly on the curve of the already-selected cut inserts a new handle and drags it
+            if (ev.button === 0 && !ev.altKey && state.selectedCutId) {
+              const vPick = pickVertex3D(mx, my, true);
+              const hitSel = findCutNearVertex(vPick, true);
+              if (hitSel) {
+                const newIdx = insertWaypointIntoSelectedCut(hitSel, vPick);
+                state.selectedWaypointIdx = newIdx;
+                state.dragPreviewCutId = hitSel.id;
+                state.dragPreviewWaypoints = hitSel.waypoints_coarse.slice();
+                state.dragPreviewPath = routeWaypointsCoarseJS(state.dragPreviewWaypoints);
+                updateSelectedCutEditorUI();
+                uploadCutsToGL();
+                request3DRender();
+                drag3d = {
+                  mode: "drag_cut_handle",
+                  cutId: hitSel.id,
+                  wpIdx: newIdx,
+                  startX: ev.clientX,
+                  startY: ev.clientY,
+                  lastX: ev.clientX,
+                  lastY: ev.clientY,
+                  moved: true,
+                  button: ev.button,
+                };
+                return;
+              }
+            }
+          }
+
+          const isPan = ev.button === 2 || ev.button === 1 || (ev.button === 0 && ev.ctrlKey);
+          drag3d = {
+            mode: isPan ? "pan" : "orbit",
+            startX: ev.clientX,
+            startY: ev.clientY,
+            lastX: ev.clientX,
+            lastY: ev.clientY,
+            moved: false,
+            shiftOrAlt: ev.shiftKey || ev.altKey,
+            button: ev.button,
+          };
+        });
+
+        window.addEventListener("mousemove", (ev) => {
+          if (!drag3d) return;
+          const dx = ev.clientX - drag3d.lastX;
+          const dy = ev.clientY - drag3d.lastY;
+          drag3d.lastX = ev.clientX;
+          drag3d.lastY = ev.clientY;
+          if (Math.hypot(ev.clientX - drag3d.startX, ev.clientY - drag3d.startY) > 4) {
+            drag3d.moved = true;
+          }
+
+          if (drag3d.mode === "drag_cut_handle") {
+            const rect = glCanvas.getBoundingClientRect();
+            const vHit = pickVertex3D(ev.clientX - rect.left, ev.clientY - rect.top, true);
+            if (vHit >= 0 && state.dragPreviewWaypoints) {
+              state.dragPreviewWaypoints[drag3d.wpIdx] = vHit;
+              state.dragPreviewPath = routeWaypointsCoarseJS(state.dragPreviewWaypoints);
+              const cut = state.cuts.find((c) => c.id === drag3d.cutId);
+              if (cut) cut.waypoints_coarse = state.dragPreviewWaypoints.slice();
+              setHoveredVertex(vHit, "3d");
+              uploadCutsToGL();
+              request3DRender();
+            }
+            return;
+          }
+
+          if (drag3d.mode === "drag_patch_seed") {
+            const rect = glCanvas.getBoundingClientRect();
+            const vHit = pickVertex3D(ev.clientX - rect.left, ev.clientY - rect.top);
+            if (vHit >= 0) {
+              drag3d.seedCoarse = vHit;
+              state.patch.seed_coarse = vHit;
+              setHoveredVertex(vHit, "3d");
+              request3DRender();
+            }
+            return;
+          }
+
+          if (drag3d.mode === "orbit") {
+            const sens = 0.0065;
+            if (dx !== 0) {
+              const ang = -dx * sens;
+              cam3d.back = rotVecAroundAxis(cam3d.back, cam3d.up, ang);
+              cam3d.right = v3Normalize(v3Cross(cam3d.up, cam3d.back));
+            }
+            if (dy !== 0) {
+              const ang = -dy * sens;
+              cam3d.back = rotVecAroundAxis(cam3d.back, cam3d.right, ang);
+              cam3d.up = v3Normalize(v3Cross(cam3d.back, cam3d.right));
+            }
+            cam3d.back = v3Normalize(cam3d.back);
+            cam3d.right = v3Normalize(v3Cross(cam3d.up, cam3d.back));
+            cam3d.up = v3Cross(cam3d.back, cam3d.right);
+            request3DRender();
+          } else {
+            const panScale = (2.0 * cam3d.dist * Math.tan(cam3d.fovy * 0.5)) / Math.max(1, cam3d.height);
+            cam3d.target = v3AddScaled(cam3d.target, cam3d.right, -dx * panScale);
+            cam3d.target = v3AddScaled(cam3d.target, cam3d.up, dy * panScale);
+            request3DRender();
+          }
+        });
+
+        window.addEventListener("mouseup", (ev) => {
+          if (!drag3d) return;
+          const info = drag3d;
+          drag3d = null;
+
+          if (info.mode === "drag_cut_handle") {
+            if (info.moved && state.dragPreviewWaypoints) {
+              const cut = state.cuts.find((c) => c.id === info.cutId);
+              sendCutUpdate(
+                info.cutId,
+                state.dragPreviewWaypoints,
+                cut ? cut.snap_to_mwall : false,
+                true
+              );
+            } else {
+              state.dragPreviewCutId = null;
+              state.dragPreviewWaypoints = null;
+              state.dragPreviewPath = null;
+              uploadCutsToGL();
+              request3DRender();
+            }
+            return;
+          }
+
+          if (info.mode === "drag_patch_seed") {
+            if (info.moved && info.seedCoarse >= 0) {
+              sendAction({
+                action: "set_patch",
+                patch_type: "radius",
+                seed_coarse: info.seedCoarse,
+                radius_mm: Number(el.rngPatchRadius.value) || 55,
+                apply_cuts: el.chkApplyCutsSubpatch.checked,
+                auto_flatten: el.chkAutoFlatten.checked,
+              });
+            }
+            return;
+          }
+
+          if (!info.moved && info.button === 0) {
+            const rect = glCanvas.getBoundingClientRect();
+            const restrictCutPick = !!(
+              state.extendCutMode ||
+              (state.patchPickMode === null &&
+                (state.drawMode || info.shiftOrAlt || ev.shiftKey || ev.altKey))
+            );
+            const vIdx = pickVertex3D(
+              ev.clientX - rect.left,
+              ev.clientY - rect.top,
+              restrictCutPick
+            );
+            if (vIdx < 0) return;
+
+            if (state.extendCutMode) {
+              const cut = getSelectedCut();
+              if (cut && cut.waypoints_coarse) {
+                const wps = cut.waypoints_coarse.slice();
+                if (wps[wps.length - 1] !== vIdx) {
+                  wps.push(vIdx);
+                  cut.waypoints_coarse = wps;
+                  state.selectedWaypointIdx = wps.length - 1;
+                  state.extendCutMode = false;
+                  updateSelectedCutEditorUI();
+                  sendCutUpdate(cut.id, wps, cut.snap_to_mwall, true);
+                }
+              }
+              return;
+            }
+
+            if (state.patchPickMode === "seed") {
+              state.patchPickMode = null;
+              sendAction({
+                action: "set_patch",
+                patch_type: "radius",
+                seed_coarse: vIdx,
+                radius_mm: Number(el.rngPatchRadius.value) || 55,
+                apply_cuts: el.chkApplyCutsSubpatch.checked,
+                auto_flatten: el.chkAutoFlatten.checked,
+              });
+              updatePatchUI();
+              return;
+            }
+
+            if (state.patchPickMode === "boundary") {
+              const pts = state.pendingPatchWaypoints;
+              if (pts.length === 0 || pts[pts.length - 1] !== vIdx) {
+                pts.push(vIdx);
+                updatePatchUI();
+                request3DRender();
+              }
+              return;
+            }
+
+            if (state.drawMode || info.shiftOrAlt || ev.shiftKey || ev.altKey) {
+              setHoveredVertex(vIdx, "3d");
+              addWaypoint(vIdx);
+              return;
+            }
+
+            // Clicking an existing enabled cut selects it for editing
+            const hitCut = findCutNearVertex(vIdx, false);
+            if (hitCut) {
+              selectCut(hitCut.id, 0);
+            }
+          }
+        });
+
+        glCanvas.addEventListener("mousemove", (ev) => {
+          if (drag3d) return;
+          const rect = glCanvas.getBoundingClientRect();
+          pendingHover3dCoords = [ev.clientX - rect.left, ev.clientY - rect.top];
+          if (!hover3dRaf) {
+            hover3dRaf = true;
+            requestAnimationFrame(() => {
+              hover3dRaf = false;
+              if (!pendingHover3dCoords || drag3d) return;
+              const [mx, my] = pendingHover3dCoords;
+              const vIdx = pickVertex3D(mx, my, !!(state.drawMode || state.extendCutMode));
+              setHoveredVertex(vIdx, "3d");
+            });
+          }
+        });
+
+        glCanvas.addEventListener("mouseleave", () => {
+          pendingHover3dCoords = null;
+          if (state.hoverSource === "3d") setHoveredVertex(-1, null);
+        });
+
+        glCanvas.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            const factor = Math.exp(ev.deltaY * 0.0012);
+            const minD = state.meshRadius * 0.35;
+            const maxD = state.meshRadius * 8.0;
+            cam3d.dist = Math.max(minD, Math.min(maxD, cam3d.dist * factor));
+            request3DRender();
+          },
+          { passive: false }
+        );
+
+        // --- 2D Canvas Pan / Zoom / Hover Sync / Double-Click Fit ---
+        const flatCanvas = el.flatCanvas;
+        let drag2d = null;
+        let hover2dRaf = false;
+        let pendingHover2dCoords = null;
+
+        flatCanvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+        flatCanvas.addEventListener("mousedown", (ev) => {
+          drag2d = { lastX: ev.clientX, lastY: ev.clientY };
+        });
+
+        window.addEventListener("mousemove", (ev) => {
+          if (!drag2d) return;
+          const dx = ev.clientX - drag2d.lastX;
+          const dy = ev.clientY - drag2d.lastY;
+          drag2d.lastX = ev.clientX;
+          drag2d.lastY = ev.clientY;
+          view2d.userPanX += dx;
+          view2d.userPanY += dy;
+          request2DRender();
+        });
+
+        window.addEventListener("mouseup", () => {
+          drag2d = null;
+        });
+
+        flatCanvas.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            if (!state.uv) return;
+            if (state.match3dScale) {
+              state.match3dScale = false;
+              el.chkMatch3dScale.checked = false;
+              el.btnActualSize2d.style.borderColor = "";
+              el.btnActualSize2d.style.color = "";
+              el.btnActualSize2d.style.background = "";
+            }
+            const rect = flatCanvas.getBoundingClientRect();
+            const mx = ev.clientX - rect.left;
+            const my = ev.clientY - rect.top;
+            const [uBefore, vBefore] = screen2DToUV(mx, my);
+            const factor = Math.exp(-ev.deltaY * 0.0014);
+            view2d.userZoom = Math.max(0.2, Math.min(30, view2d.userZoom * factor));
+            const [sxAfter, syAfter] = uvToScreen2D(uBefore, vBefore);
+            view2d.userPanX += mx - sxAfter;
+            view2d.userPanY += my - syAfter;
+            request2DRender();
+          },
+          { passive: false }
+        );
+
+        flatCanvas.addEventListener("dblclick", () => {
+          setMatch3dScale(false, false);
+          update2DFitForFrame(true);
+          request2DRender();
+        });
+
+        flatCanvas.addEventListener("mousemove", (ev) => {
+          if (drag2d || !state.uv || state.activeVertList.length === 0) return;
+          const rect = flatCanvas.getBoundingClientRect();
+          pendingHover2dCoords = [ev.clientX - rect.left, ev.clientY - rect.top];
+          if (!hover2dRaf) {
+            hover2dRaf = true;
+            requestAnimationFrame(() => {
+              hover2dRaf = false;
+              if (!pendingHover2dCoords || drag2d || !state.uv) return;
+              const [mx, my] = pendingHover2dCoords;
+              const [mu, mv] = screen2DToUV(mx, my);
+              const uv = state.uv;
+              const list = state.activeVertList;
+              let bestV = -1;
+              let bestD2 = Infinity;
+              for (let i = 0; i < list.length; i++) {
+                const vi = list[i];
+                const du = uv[vi * 2] - mu;
+                const dv = uv[vi * 2 + 1] - mv;
+                const d2 = du * du + dv * dv;
+                if (d2 < bestD2) {
+                  bestD2 = d2;
+                  bestV = vi;
+                }
+              }
+              // Only highlight when cursor is reasonably close to the flatmap
+              const effScale = view2d.scale * view2d.userZoom;
+              const maxPxDist = 28;
+              if (bestV >= 0 && Math.sqrt(bestD2) * effScale <= maxPxDist) {
+                setHoveredVertex(bestV, "2d");
+              } else {
+                setHoveredVertex(-1, null);
+              }
+            });
+          }
+        });
+
+        flatCanvas.addEventListener("mouseleave", () => {
+          pendingHover2dCoords = null;
+          if (state.hoverSource === "2d") setHoveredVertex(-1, null);
+        });
+
+        window.addEventListener("resize", () => {
+          request3DRender();
+          request2DRender();
+        });
+      }
+
+      /* ================================================================
+       * BOOTSTRAP
+       * ================================================================ */
+      initWebGL();
+      initInteractions();
+      updatePendingUI();
+      connectWebSocket();
+    })();
+  </script>
+</body>
+</html>

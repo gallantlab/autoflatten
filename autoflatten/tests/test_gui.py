@@ -1,0 +1,506 @@
+"""Tests for the real-time interactive cutting and flattening GUI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import nibabel as nib
+import numpy as np
+import pytest
+
+from autoflatten.cli import main as cli_main
+from autoflatten.freesurfer import extract_patch_faces, read_patch
+from autoflatten.gui.engine import RealtimeFlattenEngine
+from autoflatten.gui.server import make_app
+
+
+def _make_icosphere(subdivisions: int = 3, radius: float = 60.0):
+    """Build a closed outward-wound icosphere mesh."""
+    phi = (1.0 + np.sqrt(5.0)) / 2.0
+    verts = np.array(
+        [
+            [-1, phi, 0],
+            [1, phi, 0],
+            [-1, -phi, 0],
+            [1, -phi, 0],
+            [0, -1, phi],
+            [0, 1, phi],
+            [0, -1, -phi],
+            [0, 1, -phi],
+            [phi, 0, -1],
+            [phi, 0, 1],
+            [-phi, 0, -1],
+            [-phi, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ],
+        dtype=np.int32,
+    )
+
+    verts /= np.linalg.norm(verts, axis=1, keepdims=True)
+    vert_list = verts.tolist()
+
+    for _ in range(subdivisions):
+        mid_cache: dict[tuple[int, int], int] = {}
+
+        def _mid(i: int, j: int) -> int:
+            key = (i, j) if i < j else (j, i)
+            if key in mid_cache:
+                return mid_cache[key]
+            p = np.asarray(vert_list[i]) + np.asarray(vert_list[j])
+            p /= np.linalg.norm(p)
+            idx = len(vert_list)
+            vert_list.append(p.tolist())
+            mid_cache[key] = idx
+            return idx
+
+        new_faces = []
+        for a, b, c in faces.tolist():
+            ab = _mid(a, b)
+            bc = _mid(b, c)
+            ca = _mid(c, a)
+            new_faces.extend(
+                [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]
+            )
+        faces = np.asarray(new_faces, dtype=np.int32)
+
+    unit = np.asarray(vert_list, dtype=np.float64)
+    # Verify outward CCW winding (signed volume > 0)
+    va, vb, vc = unit[faces[:, 0]], unit[faces[:, 1]], unit[faces[:, 2]]
+    if float(np.sum(va * np.cross(vb, vc))) < 0.0:
+        faces = faces[:, [0, 2, 1]].copy()
+
+    return unit * radius, unit, faces
+
+
+def _build_synthetic_subject(
+    tmp_path: Path, hemi: str = "lh"
+) -> tuple[Path, Path, Path, dict]:
+    """Create a synthetic FreeSurfer subject + fsaverage + cut template."""
+    pts_inf, unit, faces = _make_icosphere(subdivisions=3, radius=60.0)
+    pts_fid = unit * 55.0
+    pts_sph = unit * 100.0
+    curv = 0.25 * np.sin(3.0 * unit[:, 1]) * np.cos(3.0 * unit[:, 2])
+
+    subjects_dir = tmp_path / "subjects"
+    sub_dir = subjects_dir / "sub-synth"
+    surf_dir = sub_dir / "surf"
+    label_dir = sub_dir / "label"
+    fsavg_surf_dir = subjects_dir / "fsaverage" / "surf"
+    surf_dir.mkdir(parents=True)
+    label_dir.mkdir(parents=True)
+    fsavg_surf_dir.mkdir(parents=True)
+
+    nib.freesurfer.write_geometry(str(surf_dir / f"{hemi}.inflated"), pts_inf, faces)
+    nib.freesurfer.write_geometry(str(surf_dir / f"{hemi}.fiducial"), pts_fid, faces)
+    nib.freesurfer.write_geometry(str(surf_dir / f"{hemi}.sphere.reg"), pts_sph, faces)
+    nib.freesurfer.write_geometry(
+        str(fsavg_surf_dir / f"{hemi}.sphere.reg"), pts_sph, faces
+    )
+    nib.freesurfer.write_morph_data(str(surf_dir / f"{hemi}.curv"), curv)
+
+    # Medial wall polar cap on +X (lh) or -X (rh)
+    is_lh = hemi == "lh"
+    mwall_sign = 1.0 if is_lh else -1.0
+    mwall_idx = np.flatnonzero((pts_inf[:, 0] * mwall_sign) > 42.0).astype(int)
+    mwall_set = set(mwall_idx.tolist())
+
+    # Build vertex adjacency to carve 5 connected cuts radiating out from mwall border
+    n_v = len(pts_inf)
+    adj: list[set[int]] = [set() for _ in range(n_v)]
+    for a, b, c in faces.tolist():
+        adj[a].update([b, c])
+        adj[b].update([a, c])
+        adj[c].update([a, b])
+
+    border_verts = sorted(
+        {
+            v
+            for v in range(n_v)
+            if v not in mwall_set and any(nb in mwall_set for nb in adj[v])
+        },
+        key=lambda v: float(np.arctan2(unit[v, 2], unit[v, 1])),
+    )
+    n_b = len(border_verts)
+    seeds = [border_verts[(k * n_b) // 5] for k in range(5)]
+
+    used_in_cuts = set(mwall_set)
+    cuts: dict[str, list[int]] = {}
+    cut_keys = ["calcarine", "medial1", "medial2", "medial3", "temporal"]
+    for key, seed in zip(cut_keys, seeds):
+        path = [seed]
+        used_in_cuts.add(seed)
+        cur = seed
+        for _ in range(3):
+            cands = [
+                nb
+                for nb in adj[cur]
+                if nb not in used_in_cuts and (pts_inf[nb, 0] * mwall_sign) < 42.0
+            ]
+            if not cands:
+                break
+            nxt = min(cands, key=lambda v: float(pts_inf[v, 0] * mwall_sign))
+            path.append(nxt)
+            used_in_cuts.add(nxt)
+            cur = nxt
+        cuts[f"{hemi}_{key}"] = path
+
+    tpl = {f"{hemi}_mwall": mwall_idx.tolist(), **cuts}
+    tpl_path = tmp_path / f"template_{hemi}.json"
+    tpl_path.write_text(json.dumps(tpl, indent=2))
+    return subjects_dir, sub_dir, tpl_path, tpl
+
+
+def test_gui_engine_init_and_fallbacks(tmp_path):
+    """Test error guards, smoothwm+pial fallback, label fallback, and decimation."""
+    with pytest.raises(ValueError, match="hemi must be"):
+        RealtimeFlattenEngine(str(tmp_path), hemi="invalid")
+    with pytest.raises(FileNotFoundError, match="Subject directory not found"):
+        RealtimeFlattenEngine(str(tmp_path / "does_not_exist"), hemi="lh")
+
+    subjects_dir, sub_dir, tpl_path, tpl = _build_synthetic_subject(tmp_path, hemi="lh")
+
+    # Small mesh undecimated path (target_coarse_faces > n_faces)
+    eng_undec = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+    assert eng_undec.v_max == len(eng_undec.pts_inf)
+    assert len(eng_undec.mwall) == len(tpl["lh_mwall"])
+
+    # Decimated path (target_coarse_faces < n_faces)
+    eng_dec = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=700,
+        template_path=str(tpl_path),
+    )
+    assert eng_dec.v_max < len(eng_dec.pts_inf)
+    assert eng_dec.f_max <= 750
+
+    # Fallback: remove lh.fiducial and fsaverage sphere -> smoothwm+pial & Medial_wall.label
+    surf_dir = sub_dir / "surf"
+    fid_path = surf_dir / "lh.fiducial"
+    pts_fid, faces = nib.freesurfer.read_geometry(str(fid_path))
+    fid_path.unlink()
+    nib.freesurfer.write_geometry(str(surf_dir / "lh.smoothwm"), pts_fid - 1.0, faces)
+    nib.freesurfer.write_geometry(str(surf_dir / "lh.pial"), pts_fid + 1.0, faces)
+    (surf_dir / "lh.sphere.reg").unlink()
+    (subjects_dir / "fsaverage" / "surf" / "lh.sphere.reg").unlink()
+
+    mwall = tpl["lh_mwall"]
+    lines = ["#!ascii label", str(len(mwall))]
+    for vi in mwall:
+        lines.append(f"{vi} 0.0 0.0 0.0 0.0")
+    (sub_dir / "label" / "lh.Medial_wall.label").write_text("\n".join(lines) + "\n")
+
+    eng_fb = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+    np.testing.assert_allclose(eng_fb.pts_fid, pts_fid, atol=1e-4)
+    assert len(eng_fb.mwall) == len(mwall)
+    with pytest.raises(RuntimeError, match="sphere.reg missing"):
+        eng_fb.load_template_cuts()
+
+
+def test_gui_engine_cuts_subpatches_and_draw_cut_regression(tmp_path):
+    """Exercise template cuts, edit/warm-start, sub-patches, bisecting cuts, and export."""
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+
+    # Load 5 template cuts and cold flatten
+    cuts = eng.load_template_cuts()
+    assert len(cuts) == 5
+    events = []
+    done = eng.flatten_streaming(warm_start=False, on_event=events.append)
+    assert any(e["type"] == "flatten_start" and not e["warm_start"] for e in events)
+    assert any(e["type"] == "flatten_frame" for e in events)
+    assert done["type"] == "flatten_done"
+    assert done["flips"] <= 10
+    assert len(done["uv"]) == eng.v_max
+
+    # Add custom cut & warm-start
+    lateral_v = int(np.argmin(eng.v_base_inf[:, 0]))
+    nbs = eng.coarse_inf_csr[lateral_v].indices
+    cut_entry, route_ms = eng.add_geodesic_cut(
+        [int(nbs[0]), lateral_v], snap_to_mwall=True, name="Lateral Split"
+    )
+    assert route_ms >= 0.0
+    assert len(cut_entry["coarse_indices"]) >= 2
+    done_w = eng.flatten_streaming(warm_start=True)
+    assert done_w["timings"]["warm_start"] is True
+
+    # Edit cut & disable/enable/delete
+    tip = int(cut_entry["waypoints_coarse"][-1])
+    tip_nbs = eng.coarse_inf_csr[tip].indices
+    upd_entry, _ = eng.update_geodesic_cut(
+        cut_entry["id"],
+        cut_entry["waypoints_coarse"][:-1] + [int(tip_nbs[0])],
+        snap_to_mwall=False,
+    )
+    assert upd_entry["snap_to_mwall"] is False
+    eng.toggle_cut(cut_entry["id"], False)
+    eng.delete_cut(cut_entry["id"])
+
+    # Closed hemisphere guard when medial wall is included and all cuts cleared
+    eng.clear_cuts()
+    eng.set_medial_wall(excluded=False)
+    with pytest.raises(Exception, match="Closed hemisphere has no boundary"):
+        eng.flatten_streaming(warm_start=False)
+    eng.set_medial_wall(excluded=True)
+
+    # Preset sub-patch (ATL) & medial wall toggle inside sub-patch
+    pat = eng.set_subpatch_preset("atl", radius_mm=45.0)
+    assert pat["is_subpatch"] is True
+    assert pat["preset_id"] == "atl"
+    assert pat["n_coarse"] > 20
+    pat_inc = eng.set_medial_wall(excluded=False)["patch"]
+    assert pat_inc["n_coarse"] >= pat["n_coarse"]
+    eng.set_medial_wall(excluded=True)
+
+    # Small isolated sub-patch NOT touching mwall + Draw Cut (snap_to_mwall=True) regression
+    opp_seed = int(np.argmin(eng.v_base_inf[:, 0]))
+    small_pat = eng.set_subpatch_geodesic(opp_seed, radius_mm=28.0)
+    p_mask = np.asarray(small_pat["coarse_mask"], dtype=bool)
+    b_set = set(small_pat["border_coarse"])
+    assert len(b_set & set(eng.mwall_border_coarse.tolist())) == 0
+    interior = [i for i in np.flatnonzero(p_mask).tolist() if i not in b_set]
+    assert len(interior) >= 2
+    w0 = int(interior[0])
+    w1 = int(interior[int(np.argmax(np.linalg.norm(eng.v_base_inf[interior] - eng.v_base_inf[w0], axis=1)))])
+
+    sub_cut, _ = eng.add_geodesic_cut([w0, w1], snap_to_mwall=True)
+    assert eng.apply_cuts_in_subpatch is True
+    assert int(sub_cut["waypoints_coarse"][0]) in b_set
+    assert all(p_mask[int(v)] for v in sub_cut["waypoints_coarse"])
+    assert all(p_mask[int(v)] for v in sub_cut["coarse_indices"])
+    done_sub = eng.flatten_streaming(warm_start=False)
+    assert done_sub["flips"] <= 5
+
+    # Bisecting cut across the sub-patch still yields a clean single-component flatmap
+    b_list = sorted(b_set)
+    b0 = b_list[0]
+    b1 = int(b_list[int(np.argmax(np.linalg.norm(eng.v_base_inf[b_list] - eng.v_base_inf[b0], axis=1)))])
+    eng.clear_cuts()
+    eng.add_geodesic_cut([b0, opp_seed, b1], snap_to_mwall=True)
+    done_bisect = eng.flatten_streaming(warm_start=False)
+    assert done_bisect["flips"] <= 5
+
+    # Export sub-patch + boundary-drawn sub-patch check
+    exp_dir = tmp_path / "export_sub"
+    exp = eng.export_patch_and_cuts(str(exp_dir))
+    _, orig_v, _ = read_patch(exp["patch_path"])
+    assert len(orig_v) == exp["n_patch_vertices"]
+    assert len(extract_patch_faces(eng.polys, orig_v)) > 0
+
+    # Closed-loop boundary patch on lateral side & flip side
+    eng.clear_cuts()
+    eng.clear_subpatch()
+    loop_pts_xyz = [
+        eng.v_base_inf[opp_seed] + np.array([0.0, dy, dz], dtype=np.float64)
+        for dy, dz in [(26.0, 0.0), (0.0, 26.0), (-26.0, 0.0), (0.0, -26.0)]
+    ]
+    _, loop_idx = eng.coarse_inf_tree.query(loop_pts_xyz)
+    loop_wps = [int(x) for x in loop_idx]
+    b_pat = eng.set_subpatch_boundary(loop_wps, fence_to_mwall=False, invert=False)
+    b_pat_inv = eng.set_subpatch_boundary(loop_wps, fence_to_mwall=False, invert=True)
+    assert b_pat["is_subpatch"] and b_pat_inv["is_subpatch"]
+    assert b_pat_inv["n_coarse"] > b_pat["n_coarse"]
+
+
+def test_gui_server_http_and_websocket(tmp_path):
+    """Exercise Tornado HTTP endpoints and interactive WebSocket commands."""
+    tornado_hc = pytest.importorskip("tornado.httpclient")
+    tornado_hs = pytest.importorskip("tornado.httpserver")
+    tornado_nu = pytest.importorskip("tornado.netutil")
+    tornado_ws = pytest.importorskip("tornado.websocket")
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+
+    async def _run():
+        export_dir = str(tmp_path / "ws_export")
+        app, state = make_app(engine=eng, export_dir=export_dir)
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+
+        http_client = tornado_hc.AsyncHTTPClient()
+        ws = None
+        try:
+            idx_resp = await http_client.fetch(f"http://127.0.0.1:{port}/")
+            assert idx_resp.code == 200
+            assert b"AutoFlatten Interactive Studio" in idx_resp.body
+
+            hlth_resp = await http_client.fetch(f"http://127.0.0.1:{port}/api/health")
+            assert hlth_resp.code == 200
+            assert json.loads(hlth_resp.body)["status"] == "ok"
+
+            ws_req = tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws")
+            ws = await tornado_ws.websocket_connect(ws_req, max_message_size=16 * 1024 * 1024)
+
+            async def _recv():
+                raw = await asyncio.wait_for(ws.read_message(), timeout=20.0)
+                return json.loads(raw)
+
+            async def _drain_flatten():
+                start = await _recv()
+                assert start["type"] == "flatten_start"
+                while True:
+                    ev = await _recv()
+                    if ev["type"] == "flatten_done":
+                        return start, ev
+
+            init_msg = await _recv()
+            assert init_msg["type"] == "init_mesh"
+            assert init_msg["mwall"]["excluded"] is True
+
+            await ws.write_message(json.dumps({"action": "ping"}))
+            assert (await _recv())["type"] == "pong"
+
+            await ws.write_message(json.dumps({"action": "load_template", "auto_flatten": True}))
+            assert (await _recv())["type"] == "cuts_updated"
+            _, done1 = await _drain_flatten()
+            assert done1["flips"] <= 10
+
+            # Small lateral geodesic patch + Draw Cut via WebSocket
+            opp_seed = int(np.argmin(eng.v_base_inf[:, 0]))
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "patch_type": "radius",
+                        "seed_coarse": opp_seed,
+                        "radius_mm": 28.0,
+                        "auto_flatten": True,
+                    }
+                )
+            )
+            p_upd = await _recv()
+            assert p_upd["type"] == "patch_updated"
+            await _drain_flatten()
+
+            p_mask = np.asarray(p_upd["patch"]["coarse_mask"], dtype=bool)
+            b_set = set(p_upd["patch"]["border_coarse"])
+            interior = [i for i in np.flatnonzero(p_mask).tolist() if i not in b_set]
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "add_cut",
+                        "waypoints_coarse": [int(interior[0]), int(interior[-1])],
+                        "snap_to_mwall": True,
+                        "auto_flatten": True,
+                    }
+                )
+            )
+            c_upd = await _recv()
+            assert c_upd["type"] == "cuts_updated"
+            assert c_upd["patch"]["apply_cuts"] is True
+            added = next(c for c in c_upd["cuts"] if c["id"] == c_upd["added_cut_id"])
+            assert added["waypoints_coarse"][0] in b_set
+            assert all(p_mask[int(v)] for v in added["coarse_indices"])
+            await _drain_flatten()
+
+            await ws.write_message(json.dumps({"action": "export"}))
+            exp = await _recv()
+            assert exp["type"] == "export_done"
+            assert Path(exp["patch_path"]).exists()
+            assert Path(exp["cuts_json_path"]).exists()
+
+            # Bad JSON & unknown action produce structured error messages
+            await ws.write_message("{bad")
+            assert (await _recv())["type"] == "error"
+            await ws.write_message(json.dumps({"action": "nonexistent"}))
+            assert (await _recv())["type"] == "error"
+        finally:
+            if ws is not None:
+                ws.close()
+            http_client.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_gui_cli_subcommand(tmp_path):
+    """Test ``autoflatten gui`` CLI parsing and dispatch."""
+    missing = tmp_path / "missing_sub"
+    with patch("sys.argv", ["autoflatten", "gui", str(missing)]):
+        assert cli_main() == 1
+
+    _, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_run:
+        with patch(
+            "sys.argv",
+            [
+                "autoflatten",
+                "gui",
+                str(sub_dir),
+                "--hemi",
+                "rh",
+                "--port",
+                "8799",
+                "--target-faces",
+                "12000",
+                "--template-file",
+                str(tpl_path),
+                "--no-browser",
+            ],
+        ):
+            rc = cli_main()
+    assert rc == 0
+    mock_run.assert_called_once()
+    kwargs = mock_run.call_args.kwargs
+    assert Path(kwargs["subject_dir"]).resolve() == sub_dir.resolve()
+    assert kwargs["hemi"] == "rh"
+    assert kwargs["port"] == 8799
+    assert kwargs["target_faces"] == 12000
+    assert kwargs["open_browser"] is False
+    assert kwargs["template_path"] == str(tpl_path)

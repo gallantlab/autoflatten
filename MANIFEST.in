@@ -1,6 +1,7 @@
 include LICENSE
 include README.md
 recursive-include autoflatten/default_templates *
+recursive-include autoflatten/gui/static *
 prune scripts
 prune docs
 exclude CLAUDE.md

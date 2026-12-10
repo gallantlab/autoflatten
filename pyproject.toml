@@ -41,10 +41,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gui = [
+    "tornado>=6.2",
+]
 test = [
     "pytest",
     "pytest-cov",
     "codecov",
+    "tornado>=6.2",
 ]
 docs = [
     "mkdocs-material",
@@ -60,7 +64,7 @@ Repository = "https://github.com/gallantlab/autoflatten"
 include = ["autoflatten*"]
 
 [tool.setuptools.package-data]
-autoflatten = ["default_templates/*.json"]
+autoflatten = ["default_templates/*.json", "gui/static/*"]
 
 [tool.codespell]
 skip = ".git*"

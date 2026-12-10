@@ -1023,6 +1023,37 @@ def cmd_render_snapshots(args):
         return 1
 
 
+def cmd_gui(args):
+    """Launch the real-time interactive cut-and-flatten web GUI."""
+    subject_dir = os.path.abspath(args.subject_dir)
+    if not os.path.isdir(subject_dir):
+        print(f"Error: Subject directory not found: {subject_dir}")
+        return 1
+
+    try:
+        from autoflatten.gui.server import run_gui_server
+    except ImportError as e:
+        print(f"Error: {e}")
+        return 1
+
+    try:
+        return run_gui_server(
+            subject_dir=subject_dir,
+            hemi=args.hemi,
+            subjects_dir=args.subjects_dir,
+            host=args.host,
+            port=args.port,
+            target_faces=args.target_faces,
+            export_dir=args.output_dir,
+            open_browser=not args.no_browser,
+            template_path=args.template_file,
+        )
+    except Exception as e:
+        print(f"Error starting GUI server: {e}")
+        traceback.print_exc()
+        return 1
+
+
 # =============================================================================
 # Argument Parsers
 # =============================================================================
@@ -1430,6 +1461,58 @@ Examples:
     )
     parser_render.set_defaults(func=cmd_render_snapshots)
 
+    # 'gui' subcommand
+    parser_gui = subparsers.add_parser(
+        "gui",
+        help="Launch real-time interactive cut-and-flatten web GUI",
+    )
+    parser_gui.add_argument(
+        "subject_dir",
+        help="Path to the FreeSurfer subject directory",
+    )
+    parser_gui.add_argument(
+        "--hemi",
+        choices=["lh", "rh"],
+        default="lh",
+        help="Hemisphere to inspect and flatten (default: lh)",
+    )
+    parser_gui.add_argument(
+        "--subjects-dir",
+        help="FreeSurfer SUBJECTS_DIR containing fsaverage (optional)",
+    )
+    parser_gui.add_argument(
+        "--template-file",
+        help="Path to custom JSON template file defining cuts",
+    )
+    parser_gui.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host address (default: 127.0.0.1)",
+    )
+    parser_gui.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="HTTP/WebSocket server port (default: 8765)",
+    )
+    parser_gui.add_argument(
+        "--target-faces",
+        type=int,
+        default=16000,
+        help="Target face count for interactive coarse surface (default: 16000)",
+    )
+    parser_gui.add_argument(
+        "-o",
+        "--output-dir",
+        help="Default output directory for exported patches and cuts JSON",
+    )
+    parser_gui.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open a web browser window automatically",
+    )
+    parser_gui.set_defaults(func=cmd_gui)
+
     # Handle default case: autoflatten /path/to/subject [options]
     # Insert 'run' subcommand when first arg looks like a path
     known_commands = {
@@ -1438,6 +1521,7 @@ Examples:
         "plot-flatmap",
         "plot-projection",
         "render-snapshots",
+        "gui",
         "run",
     }
     if (
@@ -1460,6 +1544,8 @@ Examples:
         return cmd_plot_projection(args)
     elif args.command == "render-snapshots":
         return cmd_render_snapshots(args)
+    elif args.command == "gui":
+        return cmd_gui(args)
     elif args.command == "run":
         return cmd_run_full_pipeline(args)
     else:
