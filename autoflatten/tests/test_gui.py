@@ -709,43 +709,51 @@ def test_gui_server_http_and_websocket(tmp_path):
 
 
 def test_edit_cli_subcommand(tmp_path):
-    """Test ``autoflatten edit`` CLI parsing and dispatch."""
+    """Test ``autoflatten edit`` (and ``gui`` alias + ``from autoflatten import gui``)."""
+    import autoflatten
+    from autoflatten import gui
+
+    assert autoflatten.gui is gui
+    assert hasattr(gui, "RealtimeFlattenEngine")
+    assert hasattr(gui, "run_gui_server")
+
     missing = tmp_path / "missing_sub"
     with patch("sys.argv", ["autoflatten", "edit", str(missing)]):
         assert cli_main() == 1
 
     _, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
-    with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_run:
-        with patch(
-            "sys.argv",
-            [
-                "autoflatten",
-                "edit",
-                str(sub_dir),
-                "--hemi",
-                "rh",
-                "--port",
-                "8799",
-                "--target-faces",
-                "12000",
-                "--template-file",
-                str(tpl_path),
-                "--parcellation",
-                "aparc",
-                "--no-browser",
-            ],
-        ):
-            rc = cli_main()
-    assert rc == 0
-    mock_run.assert_called_once()
-    kwargs = mock_run.call_args.kwargs
-    assert Path(kwargs["subject_dir"]).resolve() == sub_dir.resolve()
-    assert kwargs["hemi"] == "rh"
-    assert kwargs["port"] == 8799
-    assert kwargs["target_faces"] == 12000
-    assert kwargs["open_browser"] is False
-    assert kwargs["template_path"] == str(tpl_path)
-    assert kwargs["parcellation"] == "aparc"
+    for subcmd in ("edit", "gui"):
+        with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_run:
+            with patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    subcmd,
+                    str(sub_dir),
+                    "--hemi",
+                    "rh",
+                    "--port",
+                    "8799",
+                    "--target-faces",
+                    "12000",
+                    "--template-file",
+                    str(tpl_path),
+                    "--parcellation",
+                    "aparc",
+                    "--no-browser",
+                ],
+            ):
+                rc = cli_main()
+        assert rc == 0
+        mock_run.assert_called_once()
+        kwargs = mock_run.call_args.kwargs
+        assert Path(kwargs["subject_dir"]).resolve() == sub_dir.resolve()
+        assert kwargs["hemi"] == "rh"
+        assert kwargs["port"] == 8799
+        assert kwargs["target_faces"] == 12000
+        assert kwargs["open_browser"] is False
+        assert kwargs["template_path"] == str(tpl_path)
+        assert kwargs["parcellation"] == "aparc"
 
     # Default --hemi should be 'both'
     with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_def:

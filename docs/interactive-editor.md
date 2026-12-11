@@ -20,6 +20,8 @@ autoflatten edit /path/to/subjects/sub-01 --hemi rh
 autoflatten edit /path/to/subjects/sub-01 --port 8765 --no-browser
 ```
 
+*(Note: `autoflatten gui` is also supported as a CLI alias for `autoflatten edit`, and the Python API is exposed under `from autoflatten import gui`.)*
+
 !!! tip "SSH port forwarding on remote servers"
     When running on a remote workstation or cluster node with `--no-browser`, forward the port from your local machine:
     ```bash
