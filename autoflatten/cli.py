@@ -1057,6 +1057,9 @@ def cmd_edit(args):
         return 1
 
 
+cmd_gui = cmd_edit
+
+
 # =============================================================================
 # Argument Parsers
 # =============================================================================
@@ -1467,9 +1470,10 @@ Examples:
     )
     parser_render.set_defaults(func=cmd_render_snapshots)
 
-    # 'edit' subcommand
+    # 'edit' subcommand (with 'gui' alias)
     parser_edit = subparsers.add_parser(
         "edit",
+        aliases=["gui"],
         help="Interactively inspect and edit cuts or patches in the browser",
     )
     parser_edit.add_argument(
@@ -1538,6 +1542,7 @@ Examples:
         "plot-projection",
         "render-snapshots",
         "edit",
+        "gui",
         "run",
     }
     if (
@@ -1560,7 +1565,7 @@ Examples:
         return cmd_plot_projection(args)
     elif args.command == "render-snapshots":
         return cmd_render_snapshots(args)
-    elif args.command == "edit":
+    elif args.command in ("edit", "gui"):
         return cmd_edit(args)
     elif args.command == "run":
         return cmd_run_full_pipeline(args)

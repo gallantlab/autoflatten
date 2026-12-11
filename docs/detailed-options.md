@@ -7,7 +7,7 @@ autoflatten provides a CLI with seven commands:
 | Command | Description |
 |---------|-------------|
 | `autoflatten /path/to/subject` | Full pipeline: projection + flattening |
-| `autoflatten edit /path/to/subject` | Interactively inspect and edit cuts or patches in the browser |
+| `autoflatten edit /path/to/subject` | Interactively inspect and edit cuts or patches in the browser (alias: `autoflatten gui`) |
 | `autoflatten project /path/to/subject` | Projection only: create patch file |
 | `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch |
 | `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted |

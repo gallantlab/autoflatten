@@ -58,7 +58,7 @@ git add -u && git commit -m "Your message"
 # Full pipeline (projection + flattening):
 autoflatten /path/to/subjects/sub-01
 
-# Launch interactive real-time cut-and-flatten web editor (loads both hemispheres by default):
+# Launch interactive real-time cut-and-flatten web editor (loads both hemispheres by default; alias: `autoflatten gui`):
 autoflatten edit /path/to/subjects/sub-01
 autoflatten edit /path/to/subjects/sub-01 --parcellation aparc
 
@@ -115,7 +115,7 @@ autoflatten/
   gui/                  # Real-time interactive cut-and-flatten web GUI
     __init__.py         # Exports: RealtimeFlattenEngine, make_app, run_gui_server
     engine.py           # Coarse 8k/16k decimation, fixed-shape XLA solver, cuts, sub-patches, parcellations
-    server.py           # Tornado HTTP + WebSocket streaming server (autoflatten edit)
+    server.py           # Tornado HTTP + WebSocket streaming server (autoflatten edit / autoflatten gui)
     static/index.html   # Dual WebGL1 3D + Canvas2D studio (Simple & Advanced modes)
 
   flatten/              # JAX-accelerated flattening algorithm
