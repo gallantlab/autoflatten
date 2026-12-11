@@ -18,6 +18,7 @@ from .config import (
     FlattenConfig,
     NegativeAreaRemovalConfig,
     SpringSmoothingConfig,
+    _default_phases,
 )
 from .distance import (
     compute_kring_geodesic_distances,
@@ -37,7 +38,7 @@ from .energy import (
     prepare_undirected_metric_edges,
     smooth_gradient_compact,
 )
-from .init import flipfree_init, scale_to_area
+from .init import coarse_to_fine_init, flipfree_init, scale_to_area
 
 # Import I/O functions from autoflatten.freesurfer
 from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_patch
@@ -1239,7 +1240,7 @@ def run_smoothed_optimization(
     smooth_counts_jax: jnp.ndarray,
     avg_nbrs: float,
     iters_per_level: int = 50,
-    print_every: int = 10,
+    print_every: Optional[int] = 10,
     verbose: bool = True,
     base_tol: float = 0.2,
     max_small: int = 50000,
@@ -1294,6 +1295,7 @@ def run_smoothed_optimization(
     )
 
     uv = jnp.asarray(uv_init, dtype=jnp.float32)
+    print_every = 0 if print_every is None else int(print_every)
 
     iteration = 0
     total_small = 0.0
@@ -1543,7 +1545,7 @@ def remove_negative_area(
     convergence_max_small: int = 50000,
     convergence_total_small: int = 15000,
     n_coarse_steps: int = 15,
-    print_every: int = 20,
+    print_every: Optional[int] = 20,
     verbose: bool = True,
     orig_area: Optional[float] = None,
     snapshot_callback: Callable | None = None,
@@ -1599,6 +1601,7 @@ def remove_negative_area(
         return schedule
 
     uv = jnp.asarray(uv_init, dtype=jnp.float32)
+    print_every = 0 if print_every is None else int(print_every)
     total_iterations = 0
     total_small = 0.0
     start_time = time.time()
@@ -1614,6 +1617,8 @@ def remove_negative_area(
     # Check if we can skip NAR entirely (FreeSurfer only checks before starting)
     n_flipped = int(count_flipped_triangles(uv, faces_jax))
     total_faces = len(faces_jax)
+    if total_faces == 0:
+        return np.array(uv)
     pct_neg = 100.0 * n_flipped / total_faces
     if pct_neg <= config.min_area_pct:
         if verbose:
@@ -1992,6 +1997,8 @@ class SurfaceFlattener:
         self._undirected_edges = None
         self._compact_smooth = None
         self._optimizer_bundle: Optional[_FusedOptimizerBundle] = None
+        self._last_coarse_init_used: bool = False
+        self._last_coarse_init_time_s: float = 0.0
 
     def load_data(self, patch_path: str, surface_path: str) -> None:
         """Load patch and surface data.
@@ -2300,7 +2307,36 @@ class SurfaceFlattener:
         Returns:
             (V, 2) initial UV coordinates
         """
+        self._last_coarse_init_used = False
+        self._last_coarse_init_time_s = 0.0
         method = self.config.init_method
+        c2f = getattr(self.config, "coarse_to_fine", None)
+        if c2f is not None and c2f.enabled:
+            if self.orig_area is None:
+                raise RuntimeError(
+                    "orig_area is not set; call load_data before initial_projection."
+                )
+            fallback = method if method in ("tutte", "lscm") else "tutte"
+            ref_v = (
+                self.fiducial_vertices
+                if self.fiducial_vertices is not None
+                else self.vertices
+            )
+            t0_c2f = time.perf_counter()
+            uv, used_coarse = coarse_to_fine_init(
+                fiducial_vertices=ref_v,
+                patch_vertices=self.vertices,
+                faces=np.asarray(self.faces),
+                orig_area=self.orig_area,
+                c2f_config=c2f,
+                boundary=self._boundary_loop,
+                fallback_method=fallback,
+                verbose=self.config.verbose,
+            )
+            self._last_coarse_init_time_s = time.perf_counter() - t0_c2f
+            self._last_coarse_init_used = used_coarse
+            return uv
+
         if method in ("tutte", "lscm"):
             if self.orig_area is None:
                 raise RuntimeError(
@@ -2384,7 +2420,12 @@ class SurfaceFlattener:
                 f"Initial energies: J_d={float(J_d_init):.4f}, "
                 f"J_a={float(J_a_init):.4f}"
             )
-            print(f"Raw ratio J_d/J_a = {float(J_d_init) / float(J_a_init):.2e}")
+            ratio_str = (
+                f"{float(J_d_init) / float(J_a_init):.2e}"
+                if float(J_a_init) > 0
+                else "inf"
+            )
+            print(f"Raw ratio J_d/J_a = {ratio_str}")
 
         # Phase 0: Negative area removal
         if config.negative_area_removal.enabled:
@@ -2418,7 +2459,36 @@ class SurfaceFlattener:
             )
 
         # Main optimization phases
-        for phase_idx, phase in enumerate(config.phases):
+        phases_to_run = config.phases
+        c2f = getattr(config, "coarse_to_fine", None)
+        if (
+            c2f is not None
+            and c2f.enabled
+            and not self._last_coarse_init_used
+            and any(p.enabled for p in phases_to_run)
+            and max(
+                (
+                    max(p.smoothing_schedule)
+                    for p in phases_to_run
+                    if p.enabled and p.smoothing_schedule
+                ),
+                default=0,
+            )
+            < 256
+        ):
+            warnings.warn(
+                "Coarse-to-fine init fell back to single-scale init; running default "
+                "coarse smoothing schedule to guarantee global unfolding.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            disabled_names = {p.name for p in config.phases if not p.enabled}
+            phases_to_run = _default_phases()
+            for p in phases_to_run:
+                if p.name in disabled_names:
+                    p.enabled = False
+
+        for phase_idx, phase in enumerate(phases_to_run):
             if not phase.enabled:
                 continue
 
@@ -2488,7 +2558,11 @@ class SurfaceFlattener:
             # Create a NegativeAreaRemovalConfig using the full ratio schedule
             final_nar_config = NegativeAreaRemovalConfig(
                 base_averages=final_nar.base_averages,
-                min_area_pct=config.negative_area_removal.min_area_pct,
+                min_area_pct=(
+                    final_nar.min_area_pct
+                    if final_nar.min_area_pct is not None
+                    else config.negative_area_removal.min_area_pct
+                ),
                 l_nlarea=final_nar.l_nlarea,
                 l_dist_ratios=final_nar.l_dist_ratios,
                 iters_per_level=final_nar.iters_per_level,

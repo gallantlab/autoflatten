@@ -344,3 +344,39 @@ class TestBackendBaseClass:
     def test_freesurfer_inherits_from_base(self):
         """Test that FreeSurferBackend inherits from FlattenBackend."""
         assert issubclass(FreeSurferBackend, FlattenBackend)
+
+
+class TestCoarseToFineBackend:
+    """Tests for coarse_to_fine resolution in PyflattenBackend."""
+
+    def test_coarse_to_fine_selects_presets(self):
+        helper = TestPyflattenBackendConfigResolution()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_def = helper._capture_config(tmpdir, coarse_to_fine=True)
+            assert cfg_def.coarse_to_fine.enabled is True
+            assert cfg_def.kring.n_neighbors_per_ring == 12
+            assert cfg_def.line_search.n_coarse_steps == 15
+            assert [p.name for p in cfg_def.phases] == ["epoch_2", "epoch_3"]
+
+            cfg_fast = helper._capture_config(
+                tmpdir,
+                coarse_to_fine=True,
+                fast=True,
+                n_neighbors_per_ring=8,
+            )
+            assert cfg_fast.coarse_to_fine.enabled is True
+            assert cfg_fast.kring.n_neighbors_per_ring == 8
+            assert cfg_fast.line_search.n_coarse_steps == 7
+            assert cfg_fast.distance_optimal_scale.n_sources == 80
+            assert [p.name for p in cfg_fast.phases] == ["epoch_3"]
+
+            with pytest.warns(UserWarning, match="init_method='freesurfer'"):
+                helper._capture_config(
+                    tmpdir, coarse_to_fine=True, init_method="freesurfer"
+                )
+
+            cfg_json = helper._config_file(tmpdir)
+            with pytest.warns(UserWarning, match="config_path"):
+                helper._capture_config(
+                    tmpdir, config_path=cfg_json, coarse_to_fine=True
+                )

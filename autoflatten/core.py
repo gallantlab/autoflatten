@@ -2,10 +2,13 @@
 
 import os
 import warnings
-from collections import defaultdict, deque
+from collections import deque
 
 import networkx as nx
 import numpy as np
+from numba import njit
+from scipy import sparse
+from scipy.sparse import csgraph
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
@@ -97,6 +100,179 @@ def _build_surface_graph(pts, polys):
     return G
 
 
+def _build_surface_csr(pts, polys):
+    """Build a deduplicated symmetric weighted CSR adjacency matrix from faces."""
+    n_verts = len(pts)
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
+    polys = np.asarray(polys)
+    if len(polys) == 0:
+        return sparse.csr_matrix((n_verts, n_verts), dtype=np.float64)
+    if np.any(polys < 0) or np.any(polys >= n_verts):
+        raise IndexError(
+            f"Face vertex index out of range [0, {n_verts}): "
+            f"min={int(polys.min())}, max={int(polys.max())}"
+        )
+
+    e0 = polys[:, [0, 1, 2]].ravel()
+    e1 = polys[:, [1, 2, 0]].ravel()
+    u = np.minimum(e0, e1)
+    v = np.maximum(e0, e1)
+    valid = u != v
+    u = u[valid].astype(np.int64, copy=False)
+    v = v[valid].astype(np.int64, copy=False)
+
+    # Deduplicate undirected edges so interior edges keep 1x distance (not 2x)
+    keys = (u << 32) | v
+    _, unique_idx = np.unique(keys, return_index=True)
+    u = u[unique_idx]
+    v = v[unique_idx]
+
+    w = np.linalg.norm(pts[u] - pts[v], axis=1).astype(np.float64)
+    w = np.maximum(w, np.finfo(np.float64).tiny)
+
+    rows = np.concatenate([u, v])
+    cols = np.concatenate([v, u])
+    data = np.concatenate([w, w])
+    return sparse.csr_matrix((data, (rows, cols)), shape=(n_verts, n_verts))
+
+
+@njit(cache=True)
+def _dijkstra_csr_nb(indptr, indices, data, src, dst, n_verts):
+    """Early-stopping binary-heap Dijkstra on a weighted CSR graph."""
+    dist = np.full(n_verts, np.inf, dtype=np.float64)
+    pred = np.full(n_verts, -1, dtype=np.int64)
+    closed = np.zeros(n_verts, dtype=np.bool_)
+    dist[src] = 0.0
+
+    cap = 1024
+    heap_d = np.empty(cap, dtype=np.float64)
+    heap_v = np.empty(cap, dtype=np.int64)
+    h_size = 1
+    heap_d[0] = 0.0
+    heap_v[0] = src
+
+    found = False
+    while h_size > 0:
+        d = heap_d[0]
+        u = heap_v[0]
+        h_size -= 1
+        if h_size > 0:
+            last_d = heap_d[h_size]
+            last_v = heap_v[h_size]
+            idx = 0
+            while True:
+                left = 2 * idx + 1
+                if left >= h_size:
+                    break
+                right = left + 1
+                smallest = left
+                if right < h_size and heap_d[right] < heap_d[left]:
+                    smallest = right
+                if heap_d[smallest] < last_d:
+                    heap_d[idx] = heap_d[smallest]
+                    heap_v[idx] = heap_v[smallest]
+                    idx = smallest
+                else:
+                    break
+            heap_d[idx] = last_d
+            heap_v[idx] = last_v
+
+        if closed[u]:
+            continue
+        closed[u] = True
+        if u == dst:
+            found = True
+            break
+
+        for k in range(indptr[u], indptr[u + 1]):
+            v = indices[k]
+            if closed[v]:
+                continue
+            nd = d + data[k]
+            if nd < dist[v]:
+                dist[v] = nd
+                pred[v] = u
+                if h_size >= cap:
+                    cap *= 2
+                    new_d = np.empty(cap, dtype=np.float64)
+                    new_v = np.empty(cap, dtype=np.int64)
+                    new_d[:h_size] = heap_d[:h_size]
+                    new_v[:h_size] = heap_v[:h_size]
+                    heap_d = new_d
+                    heap_v = new_v
+                cur = h_size
+                h_size += 1
+                while cur > 0:
+                    parent = (cur - 1) // 2
+                    if heap_d[parent] > nd:
+                        heap_d[cur] = heap_d[parent]
+                        heap_v[cur] = heap_v[parent]
+                        cur = parent
+                    else:
+                        break
+                heap_d[cur] = nd
+                heap_v[cur] = v
+
+    if not found:
+        return np.empty(0, dtype=np.int64)
+
+    n_p = 1
+    cur = dst
+    while cur != src and cur >= 0:
+        n_p += 1
+        cur = pred[cur]
+    if cur != src:
+        return np.empty(0, dtype=np.int64)
+    out = np.empty(n_p, dtype=np.int64)
+    cur = dst
+    for i in range(n_p - 1, -1, -1):
+        out[i] = cur
+        cur = pred[cur]
+    return out
+
+
+def _shortest_path_csr(csr, src, dst):
+    """Return shortest vertex path between ``src`` and ``dst`` on ``csr``, or None."""
+    n_verts = csr.shape[0]
+    src_i = int(src)
+    dst_i = int(dst)
+    if not (0 <= src_i < n_verts and 0 <= dst_i < n_verts):
+        raise IndexError(
+            f"Vertex index out of range [0, {n_verts}): src={src_i}, dst={dst_i}"
+        )
+    if src_i == dst_i:
+        return [src_i]
+
+    # When NUMBA_DISABLE_JIT=1 (e.g. coverage CI), @njit executes in pure Python;
+    # dispatch to SciPy's C csgraph.dijkstra instead to avoid pure-Python loop cost.
+    if not hasattr(_dijkstra_csr_nb, "signatures"):
+        dist, pred = csgraph.dijkstra(
+            csr, directed=False, indices=src_i, return_predecessors=True
+        )
+        if not np.isfinite(dist[dst_i]):
+            return None
+        path = []
+        cur = dst_i
+        while cur != src_i and cur >= 0:
+            path.append(cur)
+            cur = int(pred[cur])
+        if cur != src_i:
+            return None
+        path.append(src_i)
+        path.reverse()
+        return path
+
+    path = _dijkstra_csr_nb(
+        csr.indptr, csr.indices, csr.data, src_i, dst_i, n_verts
+    )
+    if path.size == 0:
+        return None
+    return path.tolist()
+
+
 def _find_farthest_vertex(start, candidates, pts):
     """Find the vertex in candidates farthest from start.
 
@@ -125,7 +301,14 @@ def _find_farthest_vertex(start, candidates, pts):
 
 
 def ensure_continuous_cuts(
-    vertex_dict, subject, hemi, solid_keys=None, subjects_dir=None
+    vertex_dict,
+    subject,
+    hemi,
+    solid_keys=None,
+    subjects_dir=None,
+    pts_inflated=None,
+    polys=None,
+    pts_fiducial=None,
 ):
     """
     Make cuts continuous using Euclidean distances on the inflated surface for speed.
@@ -144,6 +327,12 @@ def ensure_continuous_cuts(
         (``{"mwall", "excluded"}``) when None.
     subjects_dir : str, optional
         Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
+    pts_inflated : ndarray of shape (V, 3), optional
+        Preloaded inflated surface vertex coordinates.
+    polys : ndarray of shape (F, 3), optional
+        Preloaded triangle face indices.
+    pts_fiducial : ndarray of shape (V, 3), optional
+        Preloaded fiducial surface vertex coordinates.
 
     Returns
     -------
@@ -164,26 +353,36 @@ def ensure_continuous_cuts(
     solid_keys = _SOLID_REGION_KEYS if solid_keys is None else frozenset(solid_keys)
 
     # Get INFLATED surface geometry instead of fiducial
-    print("Loading inflated surface...")
-    pts_inflated, polys = load_surface(
-        subject, "inflated", hemi, subjects_dir=subjects_dir
-    )
+    if pts_inflated is None or polys is None:
+        print("Loading inflated surface...")
+        loaded_pts, loaded_polys = load_surface(
+            subject, "inflated", hemi, subjects_dir=subjects_dir
+        )
+        if pts_inflated is None:
+            pts_inflated = loaded_pts
+        if polys is None:
+            polys = loaded_polys
 
     # Also get fiducial for accurate path finding
-    try:
-        pts_fiducial, _ = load_surface(
-            subject, "fiducial", hemi, subjects_dir=subjects_dir
-        )
-    except FileNotFoundError:
-        print("Fiducial surface not found, computing it from smoothwm and pial.")
-        # Need to compute it from smoothwm and pial
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
-        pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
-        pts_fiducial = (pts_wm + pts_pial) / 2.0
+    if pts_fiducial is None:
+        try:
+            pts_fiducial, _ = load_surface(
+                subject, "fiducial", hemi, subjects_dir=subjects_dir
+            )
+        except FileNotFoundError:
+            print("Fiducial surface not found, computing it from smoothwm and pial.")
+            # Need to compute it from smoothwm and pial
+            pts_wm, _ = load_surface(
+                subject, "smoothwm", hemi, subjects_dir=subjects_dir
+            )
+            pts_pial, _ = load_surface(
+                subject, "pial", hemi, subjects_dir=subjects_dir
+            )
+            pts_fiducial = (pts_wm + pts_pial) / 2.0
 
-    # Create surface graph for path finding (using fiducial)
+    # Create sparse surface graph for path finding (using fiducial)
     print("Creating surface graph...")
-    G = _build_surface_graph(pts_fiducial, polys)
+    csr = _build_surface_csr(pts_fiducial, polys)
 
     # Process every thin-cut key in the template. Solid removed regions (listed in
     # solid_keys) are skipped: they are already a single connected blob, so "making them
@@ -201,53 +400,54 @@ def ensure_continuous_cuts(
             continue
 
         print(f"Processing {cut_key}...")
-        cut_vertices = list(vertex_dict[cut_key])
+        cut_arr = np.unique(np.asarray(list(vertex_dict[cut_key]), dtype=np.int64))
+        if (cut_arr < 0).any() or (cut_arr >= len(pts_fiducial)).any():
+            raise IndexError(
+                f"Cut {cut_key!r} contains out-of-range vertex index for "
+                f"mesh with {len(pts_fiducial)} vertices"
+            )
 
-        # Step 1: Find connected components
-        G_cut = G.subgraph(cut_vertices).copy()
-        components = list(nx.connected_components(G_cut))
+        # Step 1: Find connected components on induced cut subgraph
+        sub_csr = csr[cut_arr][:, cut_arr]
+        n_comp, labels = csgraph.connected_components(sub_csr, directed=False)
 
-        if len(components) == 1:
+        if n_comp == 1:
             print(f"{cut_key} is already continuous.")
             continue
 
-        print(f"{cut_key} has {len(components)} disconnected components")
+        print(f"{cut_key} has {n_comp} disconnected components")
 
         # Step 2: Find endpoints of each component using Euclidean distances
+        sub_deg = np.diff(sub_csr.indptr)
+        component_list = [cut_arr[labels == comp_id] for comp_id in range(n_comp)]
         component_endpoints = []
 
-        for comp in components:
-            # Convert to list for indexing
-            comp_list = list(comp)
-            if len(comp_list) == 1:
+        for comp_id, comp_verts in enumerate(component_list):
+            if len(comp_verts) == 1:
                 # Single vertex component
-                component_endpoints.append((comp_list[0], comp_list[0]))
+                v0 = int(comp_verts[0])
+                component_endpoints.append((v0, v0))
                 continue
 
-            # Create subgraph for topological analysis
-            comp_graph = G_cut.subgraph(comp).copy()
+            comp_mask = labels == comp_id
+            deg1_vertices = comp_verts[sub_deg[comp_mask] == 1]
 
-            # Find degree-1 vertices (natural endpoints)
-            deg1_vertices = [v for v in comp_graph.nodes() if comp_graph.degree(v) == 1]
-
-            if deg1_vertices:
+            if len(deg1_vertices) > 0:
                 if len(deg1_vertices) == 1:
-                    # Find most distant vertex from the degree-1 vertex
-                    start = deg1_vertices[0]
-                    end, _ = _find_farthest_vertex(start, comp, pts_inflated)
-                    component_endpoints.append((start, end))
+                    start = int(deg1_vertices[0])
+                    end, _ = _find_farthest_vertex(start, comp_verts, pts_inflated)
+                    component_endpoints.append((start, int(end)))
                 else:
-                    # Find most distant pair among degree-1 vertices
                     start, end, _ = _find_geometric_endpoints(
                         deg1_vertices, pts_inflated
                     )
-                    component_endpoints.append((start, end))
+                    component_endpoints.append((int(start), int(end)))
             else:
                 # No degree-1 vertices - find diameter using two-pass approach
-                start = comp_list[0]
-                far_vertex, _ = _find_farthest_vertex(start, comp, pts_inflated)
-                end, _ = _find_farthest_vertex(far_vertex, comp, pts_inflated)
-                component_endpoints.append((far_vertex, end))
+                start = int(comp_verts[0])
+                far_vertex, _ = _find_farthest_vertex(start, comp_verts, pts_inflated)
+                end, _ = _find_farthest_vertex(far_vertex, comp_verts, pts_inflated)
+                component_endpoints.append((int(far_vertex), int(end)))
 
         # Step 3: Find global start and end points using Euclidean distances
         flat_endpoints = [
@@ -256,8 +456,8 @@ def ensure_continuous_cuts(
             for v in (start, end)
         ]
 
-        ep_vertices = np.array([v for v, _ in flat_endpoints])
-        ep_comps = np.array([c for _, c in flat_endpoints])
+        ep_vertices = np.array([v for v, _ in flat_endpoints], dtype=np.int64)
+        ep_comps = np.array([c for _, c in flat_endpoints], dtype=np.int64)
         ep_coords = pts_inflated[ep_vertices]
         ep_dist_matrix = cdist(ep_coords, ep_coords)
 
@@ -283,12 +483,12 @@ def ensure_continuous_cuts(
 
         # Step 4: Connect components from start to end
         # Initialize with original vertices
-        final_vertices = set(cut_vertices)
+        final_vertices = set(cut_arr.tolist())
 
-        # Track connected and remaining components
-        component_list = list(components)
+        # Track connected, remaining, and unreachable components
         connected = {start_comp}
-        remaining = set(range(len(component_list))) - connected
+        remaining = set(range(n_comp)) - connected
+        unreachable = set()
 
         # If start and end are in same component, no need to connect
         if start_comp == end_comp:
@@ -303,13 +503,14 @@ def ensure_continuous_cuts(
             closest_v1 = None
             closest_v2 = None
 
-            # Use cdist for pairwise distance computation between component vertex sets
             for conn_idx in connected:
-                conn_verts = np.array(list(component_list[conn_idx]))
+                conn_verts = component_list[conn_idx]
                 conn_coords = pts_inflated[conn_verts]
 
                 for remain_idx in remaining:
-                    remain_verts = np.array(list(component_list[remain_idx]))
+                    if remain_idx in unreachable:
+                        continue
+                    remain_verts = component_list[remain_idx]
                     remain_coords = pts_inflated[remain_verts]
 
                     dist_matrix = cdist(conn_coords, remain_coords)
@@ -319,56 +520,56 @@ def ensure_continuous_cuts(
                     if dist < min_dist:
                         min_dist = dist
                         best_remain = remain_idx
-                        closest_v1 = conn_verts[min_idx[0]]
-                        closest_v2 = remain_verts[min_idx[1]]
+                        closest_v1 = int(conn_verts[min_idx[0]])
+                        closest_v2 = int(remain_verts[min_idx[1]])
 
             if closest_v1 is not None and closest_v2 is not None:
-                # Use surface graph to find shortest path between closest vertices
-                try:
-                    path = nx.shortest_path(G, closest_v1, closest_v2, weight="weight")
-                    # Add path to final vertices
+                path = _shortest_path_csr(csr, closest_v1, closest_v2)
+                if path is not None:
                     final_vertices.update(path)
                     connected.add(best_remain)
                     remaining.remove(best_remain)
                     print(
                         f"Connected component {best_remain} with path of length {len(path)}"
                     )
-
-                    # If we've reached the end component, we're done
                     if best_remain == end_comp:
                         break
-                except nx.NetworkXNoPath:
+                else:
                     print(
                         f"Warning: No path between closest vertices ({closest_v1}, {closest_v2})"
                     )
-                    # Remove this pair from consideration
-                    min_dist = float("inf")
+                    if best_remain == end_comp:
+                        break
+                    unreachable.add(best_remain)
+                    remaining.remove(best_remain)
             else:
                 print("Warning: Could not connect all components")
                 break
 
         # Step 5: Ensure global start and end points are connected
-        G_final = G.subgraph(final_vertices).copy()
-
-        try:
-            path = nx.shortest_path(G_final, global_start, global_end, weight="weight")
+        final_arr = np.fromiter(final_vertices, dtype=np.int64)
+        final_arr.sort()
+        sub_final = csr[final_arr][:, final_arr]
+        gs_pos = int(np.searchsorted(final_arr, global_start))
+        ge_pos = int(np.searchsorted(final_arr, global_end))
+        path = _shortest_path_csr(sub_final, gs_pos, ge_pos)
+        if path is not None:
             print(f"Verified connection from start to end: path length {len(path)}")
-        except nx.NetworkXNoPath:
-            # Add direct path if not connected
-            try:
-                direct_path = nx.shortest_path(
-                    G, global_start, global_end, weight="weight"
-                )
+        else:
+            direct_path = _shortest_path_csr(csr, global_start, global_end)
+            if direct_path is not None:
                 final_vertices.update(direct_path)
-                print(f"Added direct path from start to end: length {len(direct_path)}")
-            except nx.NetworkXNoPath:
+                print(
+                    f"Added direct path from start to end: length {len(direct_path)}"
+                )
+            else:
                 print("Warning: Could not connect global endpoints")
 
         # Update the vertex dictionary
-        vertex_dict[cut_key] = np.array(sorted(list(final_vertices)))
+        vertex_dict[cut_key] = np.array(sorted(final_vertices), dtype=np.int64)
         print(
             f"Final continuous cut has {len(final_vertices)} vertices "
-            f"(originally {len(cut_vertices)})"
+            f"(originally {len(cut_arr)})"
         )
 
     return vertex_dict
@@ -455,64 +656,70 @@ def fill_holes_in_patch(faces, excluded_vertices):
     hole_vertices : set
         Additional vertices to exclude to fill holes. Empty set if no holes.
     """
-    # Handle empty faces array
+    # Convert first so Python lists are supported before checking .size
+    faces = np.asarray(faces, dtype=np.int64)
     if faces.size == 0:
         return set()
+    if np.any(faces < 0):
+        raise ValueError(f"Face indices must be non-negative (min={int(faces.min())})")
 
-    # Ensure faces are int for consistent set operations
-    faces = np.asarray(faces, dtype=int)
+    n_verts = int(faces.max()) + 1
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
+
+    in_patch = np.ones(n_verts, dtype=bool)
+    for v in excluded_vertices:
+        vi = int(v)
+        if 0 <= vi < n_verts:
+            in_patch[vi] = False
 
     all_hole_vertices = set()
 
     for iteration in range(HOLE_FILL_MAX_ITERATIONS):
-        # Build patch faces (faces where all 3 vertices are in patch)
-        patch_vertex_set = (
-            set(range(faces.max() + 1)) - excluded_vertices - all_hole_vertices
-        )
-        patch_faces = []
-        for face in faces:
-            if all(v in patch_vertex_set for v in face):
-                patch_faces.append(face.tolist())
+        # Build patch faces via vectorized vertex membership mask
+        face_mask = in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
+        patch_faces = faces[face_mask]
 
         if len(patch_faces) == 0:
             break
 
-        patch_faces = np.array(patch_faces)
+        # Extract boundary edges (appearing in exactly 1 face) using bit-packed int64 keys
+        e0 = patch_faces[:, [0, 1, 2]].ravel()
+        e1 = patch_faces[:, [1, 2, 0]].ravel()
+        u = np.minimum(e0, e1)
+        v = np.maximum(e0, e1)
+        keys = np.sort((u << 32) | v)
+        diff_prev = np.empty(len(keys), dtype=bool)
+        diff_prev[0] = True
+        diff_prev[1:] = keys[1:] != keys[:-1]
+        diff_next = np.empty(len(keys), dtype=bool)
+        diff_next[:-1] = keys[:-1] != keys[1:]
+        diff_next[-1] = True
+        boundary_keys = keys[diff_prev & diff_next]
 
-        # Build boundary adjacency to detect T-junctions
-        # Count how many faces each edge belongs to
-        edge_face_count = defaultdict(int)
-        for face in patch_faces:
-            for i in range(3):
-                edge = tuple(sorted([face[i], face[(i + 1) % 3]]))
-                edge_face_count[edge] += 1
-
-        # Boundary edges appear in exactly 1 face
-        boundary_edges = {e for e, count in edge_face_count.items() if count == 1}
-
-        if not boundary_edges:
+        if boundary_keys.size == 0:
             break
 
-        # Build adjacency from boundary edges
-        boundary_adj = defaultdict(set)
-        for v1, v2 in boundary_edges:
-            boundary_adj[v1].add(v2)
-            boundary_adj[v2].add(v1)
+        # Detect T-junction vertices (boundary vertices with >2 boundary neighbors)
+        bnd_u = boundary_keys >> 32
+        bnd_v = boundary_keys & 0xFFFFFFFF
+        non_self = bnd_u != bnd_v
+        bnd_deg = np.bincount(
+            np.concatenate([bnd_u[non_self], bnd_v[non_self]]), minlength=n_verts
+        )
+        tjunction_vertices = np.flatnonzero(bnd_deg > 2)
 
-        # Detect T-junction vertices (boundary vertices with >2 neighbors)
-        # These occur when a hole boundary meets the main boundary at a single vertex
-        tjunction_vertices = {
-            v for v, neighbors in boundary_adj.items() if len(neighbors) > 2
-        }
-
-        if tjunction_vertices:
+        if tjunction_vertices.size > 0:
             # T-junctions found: mark them as hole vertices and continue
             # This "breaks" the junction, allowing proper loop detection next iteration
             print(
-                f"  Iteration {iteration + 1}: Found {len(tjunction_vertices)} "
+                f"  Iteration {iteration + 1}: Found {tjunction_vertices.size} "
                 f"T-junction vertices, excluding them"
             )
-            all_hole_vertices.update(tjunction_vertices)
+            in_patch[tjunction_vertices] = False
+            all_hole_vertices.update(tjunction_vertices.tolist())
             continue
 
         # No T-junctions: count boundary loops normally
@@ -529,7 +736,7 @@ def fill_holes_in_patch(faces, excluded_vertices):
         # Collect all vertices in hole boundary loops
         new_hole_vertices = set()
         for loop in hole_loops:
-            new_hole_vertices.update(loop)
+            new_hole_vertices.update(int(x) for x in loop)
 
         if not new_hole_vertices:
             break
@@ -538,6 +745,8 @@ def fill_holes_in_patch(faces, excluded_vertices):
             f"  Iteration {iteration + 1}: Found {len(hole_loops)} hole(s) with "
             f"{len(new_hole_vertices)} boundary vertices"
         )
+        idx_arr = np.fromiter(new_hole_vertices, dtype=np.int64)
+        in_patch[idx_arr] = False
         all_hole_vertices.update(new_hole_vertices)
     else:
         # Loop completed without break - max iterations reached
@@ -551,7 +760,14 @@ def fill_holes_in_patch(faces, excluded_vertices):
 
 
 def refine_cuts_with_geodesic(
-    vertex_dict, subject, hemi, medial_wall_vertices=None, subjects_dir=None
+    vertex_dict,
+    subject,
+    hemi,
+    medial_wall_vertices=None,
+    subjects_dir=None,
+    pts_inflated=None,
+    polys=None,
+    pts_fiducial=None,
 ):
     """
     Refine cuts by replacing them with geodesic shortest paths between endpoints.
@@ -574,6 +790,12 @@ def refine_cuts_with_geodesic(
         vertices that border the medial wall. If None, uses geometric endpoints.
     subjects_dir : str, optional
         Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
+    pts_inflated : ndarray of shape (V, 3), optional
+        Preloaded inflated surface vertex coordinates.
+    polys : ndarray of shape (F, 3), optional
+        Preloaded triangle face indices.
+    pts_fiducial : ndarray of shape (V, 3), optional
+        Preloaded fiducial surface vertex coordinates.
 
     Returns
     -------
@@ -586,20 +808,31 @@ def refine_cuts_with_geodesic(
     vertex_dict = {k: np.array(v) for k, v in vertex_dict.items()}
 
     # Load fiducial surface for accurate geodesic distances
-    print("Loading fiducial surface...")
-    try:
-        pts_fiducial, polys = load_surface(
-            subject, "fiducial", hemi, subjects_dir=subjects_dir
-        )
-    except FileNotFoundError:
-        print("Fiducial surface not found, computing it from smoothwm and pial.")
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
-        pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
-        pts_fiducial = (pts_wm + pts_pial) / 2.0
-        _, polys = load_surface(subject, "smoothwm", hemi, subjects_dir=subjects_dir)
+    if pts_fiducial is None or polys is None:
+        print("Loading fiducial surface...")
+        try:
+            loaded_fid, loaded_polys = load_surface(
+                subject, "fiducial", hemi, subjects_dir=subjects_dir
+            )
+        except FileNotFoundError:
+            print("Fiducial surface not found, computing it from smoothwm and pial.")
+            pts_wm, _ = load_surface(
+                subject, "smoothwm", hemi, subjects_dir=subjects_dir
+            )
+            pts_pial, loaded_polys = load_surface(
+                subject, "pial", hemi, subjects_dir=subjects_dir
+            )
+            loaded_fid = (pts_wm + pts_pial) / 2.0
+        if pts_fiducial is None:
+            pts_fiducial = loaded_fid
+        if polys is None:
+            polys = loaded_polys
 
     # Also load inflated for reference
-    pts_inflated, _ = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
+    if pts_inflated is None:
+        pts_inflated, _ = load_surface(
+            subject, "inflated", hemi, subjects_dir=subjects_dir
+        )
 
     # Create surface graph with geodesic weights
     print("Creating surface graph with geodesic weights...")
