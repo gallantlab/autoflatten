@@ -472,6 +472,57 @@ def test_gui_parcellation_discovery_lut_and_projection(tmp_path):
         eng.load_parcellation("nonexistent_atlas")
 
 
+def test_gui_resolution_switch_and_default_cuts(tmp_path):
+    """Test live coarse mesh resolution switching and default/saved/patch cut loading."""
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=500,
+        template_path=str(tpl_path),
+        parcellation="aparc",
+    )
+    v_low = eng.v_max
+    assert v_low < len(eng.pts_inf)
+    assert eng.can_autoload_cuts() is True
+
+    # Default cuts load template cuts when no saved _cuts.json exists yet
+    d_res = eng.load_default_cuts()
+    assert d_res["cuts_source"] == "template"
+    assert len(d_res["cuts"]) == 5
+
+    # Add a custom cut and switch resolution up to undecimated (target_faces=5000)
+    lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
+    nb_v = int(eng.coarse_inf_csr[lat_v].indices[0])
+    eng.add_geodesic_cut([nb_v, lat_v], snap_to_mwall=True, name="Fine Test Cut")
+
+    reloaded = eng.set_coarse_resolution(5000)
+    assert reloaded["type"] == "mesh_reloaded"
+    assert eng.v_max > v_low
+    assert len(reloaded["cuts"]) == 6
+    assert reloaded["parcellation"] is not None
+    assert len(reloaded["parcellation"]["vertex_labels"]) == eng.v_max
+    assert len(reloaded["parcellation"]["face_labels"]) == eng.f_max
+    done_hi = eng.flatten_streaming(warm_start=False)
+    assert done_hi["flips"] <= 10
+
+    # Cached switch back to 500 faces preserves cuts & parcellation
+    reloaded_back = eng.set_coarse_resolution(500)
+    assert eng.v_max == v_low
+    assert len(reloaded_back["cuts"]) == 6
+    assert len(reloaded_back["parcellation"]["vertex_labels"]) == v_low
+
+    # Export saved cuts and confirm load_default_cuts prefers saved_json
+    exp_dir = tmp_path / "saved_out"
+    eng.export_patch_and_cuts(str(exp_dir))
+    eng.clear_cuts()
+    assert len(eng.cuts) == 0
+    saved_res = eng.load_default_cuts([exp_dir])
+    assert saved_res["cuts_source"] == "saved_json"
+    assert len(saved_res["cuts"]) == 6
+
+
 def test_gui_server_http_and_websocket(tmp_path):
     """Exercise Tornado HTTP endpoints and interactive WebSocket commands."""
     tornado_hc = pytest.importorskip("tornado.httpclient")
@@ -504,6 +555,8 @@ def test_gui_server_http_and_websocket(tmp_path):
             assert b"AutoFlatten Interactive Studio" in idx_resp.body
             assert b"selParcellation" in idx_resp.body
             assert b"chkShowParc" in idx_resp.body
+            assert b"btnAdvancedMode" in idx_resp.body
+            assert b'name="meshRes"' in idx_resp.body
 
             hlth_resp = await http_client.fetch(f"http://127.0.0.1:{port}/api/health")
             assert hlth_resp.code == 200
@@ -527,6 +580,7 @@ def test_gui_server_http_and_websocket(tmp_path):
             init_msg = await _recv()
             assert init_msg["type"] == "init_mesh"
             assert init_msg["mwall"]["excluded"] is True
+            assert init_msg["can_autoload_cuts"] is True
             assert any(p["id"] == "aparc" for p in init_msg["parcellations"])
             assert init_msg["parcellation"] is None
 
@@ -557,10 +611,41 @@ def test_gui_server_http_and_websocket(tmp_path):
             assert parc_off["type"] == "parcellation_updated"
             assert parc_off["parcellation"]["enabled"] is False
 
-            await ws.write_message(json.dumps({"action": "load_template", "auto_flatten": True}))
-            assert (await _recv())["type"] == "cuts_updated"
+            await ws.write_message(
+                json.dumps({"action": "load_default_cuts", "auto_flatten": True})
+            )
+            dc_msg = await _recv()
+            assert dc_msg["type"] == "cuts_updated"
+            assert dc_msg["cuts_source"] == "template"
             _, done1 = await _drain_flatten()
             assert done1["flips"] <= 10
+
+            # Switch mesh resolution via WebSocket and auto-flatten
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_resolution",
+                        "target_faces": 700,
+                        "auto_flatten": True,
+                    }
+                )
+            )
+            rel_msg = await _recv()
+            assert rel_msg["type"] == "mesh_reloaded"
+            assert rel_msg["n_coarse_faces"] <= 750
+            await _drain_flatten()
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_resolution",
+                        "target_faces": 5000,
+                        "auto_flatten": True,
+                    }
+                )
+            )
+            rel_back = await _recv()
+            assert rel_back["type"] == "mesh_reloaded"
+            await _drain_flatten()
 
             # Small lateral geodesic patch + Draw Cut via WebSocket
             opp_seed = int(np.argmin(eng.v_base_inf[:, 0]))
