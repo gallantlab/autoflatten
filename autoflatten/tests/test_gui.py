@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import struct
 from pathlib import Path
 from unittest.mock import patch
 
@@ -706,10 +708,10 @@ def test_gui_server_http_and_websocket(tmp_path):
     asyncio.run(_run())
 
 
-def test_gui_cli_subcommand(tmp_path):
-    """Test ``autoflatten gui`` CLI parsing and dispatch."""
+def test_edit_cli_subcommand(tmp_path):
+    """Test ``autoflatten edit`` CLI parsing and dispatch."""
     missing = tmp_path / "missing_sub"
-    with patch("sys.argv", ["autoflatten", "gui", str(missing)]):
+    with patch("sys.argv", ["autoflatten", "edit", str(missing)]):
         assert cli_main() == 1
 
     _, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
@@ -718,7 +720,7 @@ def test_gui_cli_subcommand(tmp_path):
             "sys.argv",
             [
                 "autoflatten",
-                "gui",
+                "edit",
                 str(sub_dir),
                 "--hemi",
                 "rh",
@@ -744,3 +746,221 @@ def test_gui_cli_subcommand(tmp_path):
     assert kwargs["open_browser"] is False
     assert kwargs["template_path"] == str(tpl_path)
     assert kwargs["parcellation"] == "aparc"
+
+    # Default --hemi should be 'both'
+    with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_def:
+        with patch("sys.argv", ["autoflatten", "edit", str(sub_dir), "--no-browser"]):
+            assert cli_main() == 0
+    assert mock_def.call_args.kwargs["hemi"] == "both"
+
+
+def test_gui_server_main_entrypoint(tmp_path):
+    """Test ``autoflatten.gui.server.main`` argument parsing and dispatch."""
+    from autoflatten.gui.server import main as gui_server_main
+
+    _, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    out_dir = tmp_path / "custom_export"
+    with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_run:
+        rc = gui_server_main(
+            [
+                str(sub_dir),
+                "--hemi",
+                "lh",
+                "-o",
+                str(out_dir),
+                "--template-file",
+                str(tpl_path),
+                "--parcellation",
+                "aparc",
+                "--no-browser",
+            ]
+        )
+    assert rc == 0
+    mock_run.assert_called_once()
+    kwargs = mock_run.call_args.kwargs
+    assert Path(kwargs["subject_dir"]).resolve() == sub_dir.resolve()
+    assert kwargs["export_dir"] == str(out_dir)
+    assert kwargs["parcellation"] == "aparc"
+    assert kwargs["open_browser"] is False
+
+
+def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
+    """Test side-by-side LH+RH server, shared XLA kernel, /api/fine-mesh, and fine cut routing."""
+    tornado_hc = pytest.importorskip("tornado.httpclient")
+    tornado_hs = pytest.importorskip("tornado.httpserver")
+    tornado_nu = pytest.importorskip("tornado.netutil")
+    tornado_ws = pytest.importorskip("tornado.websocket")
+
+    # Build LH in tmp_path/lh_build and RH in tmp_path/rh_build, then merge into one subject
+    subjects_dir, sub_dir, tpl_lh_path, tpl_lh = _build_synthetic_subject(
+        tmp_path / "b1", hemi="lh"
+    )
+    _, sub_rh_src, _, tpl_rh = _build_synthetic_subject(tmp_path / "b2", hemi="rh")
+    for fname in (
+        "rh.inflated",
+        "rh.fiducial",
+        "rh.sphere.reg",
+    ):
+        (sub_dir / "surf" / fname).write_bytes((sub_rh_src / "surf" / fname).read_bytes())
+    # Deliberately omit rh.curv to exercise _estimate_curvature_from_surface fallback
+    (subjects_dir / "fsaverage" / "surf" / "rh.sphere.reg").write_bytes(
+        (sub_rh_src.parent / "fsaverage" / "surf" / "rh.sphere.reg").read_bytes()
+    )
+    (sub_dir / "label" / "rh.aparc.annot").write_bytes(
+        (sub_rh_src / "label" / "rh.aparc.annot").read_bytes()
+    )
+    tpl_both = {**tpl_lh, **tpl_rh}
+    tpl_both_path = tmp_path / "template_both.json"
+    tpl_both_path.write_text(json.dumps(tpl_both, indent=2))
+
+    eng_lh = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=500,
+        template_path=str(tpl_both_path),
+    )
+    eng_rh = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="rh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=500,
+        template_path=str(tpl_both_path),
+    )
+
+    # Both hemispheres are decimated for solver speed while keeping full-res pts_inf,
+    # and share the same compiled XLA solver function and capacity buckets.
+    assert eng_lh.v_max < len(eng_lh.pts_inf)
+    assert eng_rh.v_max < len(eng_rh.pts_inf)
+    assert np.std(eng_rh.curv) > 1e-3  # Fallback curvature estimation populated non-zero sulci/gyri
+    assert eng_lh._multi_step_fn is eng_rh._multi_step_fn
+    assert (eng_lh.v_cap, eng_lh.f_cap, eng_lh.e_cap) == (
+        eng_rh.v_cap,
+        eng_rh.f_cap,
+        eng_rh.e_cap,
+    )
+
+    async def _run():
+        export_dir = str(tmp_path / "dual_export")
+        app, state = make_app(
+            engines={"lh": eng_lh, "rh": eng_rh}, export_dir=export_dir
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+
+        http_client = tornado_hc.AsyncHTTPClient()
+        ws = None
+        try:
+            hlth = json.loads(
+                (await http_client.fetch(f"http://127.0.0.1:{port}/api/health")).body
+            )
+            assert hlth["hemi"] == "both"
+            assert hlth["hemis"] == ["lh", "rh"]
+
+            # Verify binary /api/fine-mesh payload for both hemispheres
+            for h, eng in (("lh", eng_lh), ("rh", eng_rh)):
+                resp = await http_client.fetch(
+                    f"http://127.0.0.1:{port}/api/fine-mesh?hemi={h}"
+                )
+                assert resp.code == 200
+                magic, nf, ff, nc, nb, hcode, _, _ = struct.unpack(
+                    "<4s7I", resp.body[:32]
+                )
+                assert magic == b"AFM1"
+                assert nf == len(eng.pts_inf)
+                assert ff == len(eng.polys)
+                assert nc == eng.v_max
+                assert nb == len(eng.mwall_border_fine)
+                assert hcode == (0 if h == "lh" else 1)
+                expected_len = (
+                    32 + nf * 12 + ff * 12 + nf * 4 + nf * 4 + nc * 4 + nb * 4 + nf
+                )
+                assert len(resp.body) == expected_len
+
+            ws_req = tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws")
+            ws = await tornado_ws.websocket_connect(
+                ws_req, max_message_size=16 * 1024 * 1024
+            )
+
+            async def _recv():
+                raw = await asyncio.wait_for(ws.read_message(), timeout=20.0)
+                return json.loads(raw)
+
+            init_lh = await _recv()
+            init_rh = await _recv()
+            assert init_lh["type"] == "init_mesh" and init_lh["hemi"] == "lh"
+            assert init_rh["type"] == "init_mesh" and init_rh["hemi"] == "rh"
+            assert init_lh["available_hemis"] == ["lh", "rh"]
+
+            # Load aparc across both hemispheres and check fine_vertex_labels_b64
+            await ws.write_message(
+                json.dumps(
+                    {"action": "load_parcellation", "hemi": "both", "id": "aparc"}
+                )
+            )
+            p1 = await _recv()
+            p2 = await _recv()
+            assert {p1["hemi"], p2["hemi"]} == {"lh", "rh"}
+            raw_b64 = p1["parcellation"]["fine_vertex_labels_b64"]
+            fine_lbls = np.frombuffer(base64.b64decode(raw_b64), dtype="<i2")
+            assert len(fine_lbls) == len(eng_lh.pts_inf)
+
+            # Load default cuts + flatten both hemispheres
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "load_default_cuts",
+                        "hemi": "both",
+                        "auto_flatten": True,
+                    }
+                )
+            )
+            done_hemis = set()
+            while len(done_hemis) < 2:
+                ev = await _recv()
+                if ev["type"] == "flatten_done":
+                    done_hemis.add(ev["hemi"])
+            assert done_hemis == {"lh", "rh"}
+            assert eng_lh.get_init_payload()["last_flatten"] is not None
+            assert eng_rh.get_init_payload()["last_flatten"] is not None
+
+            # Route a custom cut on RH using native full-resolution waypoints_fine
+            lat_fine_rh = int(np.argmax(eng_rh.pts_inf[:, 0]))
+            nb_fine_rh = int(eng_rh.fine_inf_csr[lat_fine_rh].indices[0])
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "add_cut",
+                        "hemi": "rh",
+                        "waypoints_fine": [nb_fine_rh, lat_fine_rh],
+                        "snap_to_mwall": True,
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            c_rh = await _recv()
+            assert c_rh["type"] == "cuts_updated" and c_rh["hemi"] == "rh"
+            added = next(c for c in c_rh["cuts"] if c["id"] == c_rh["added_cut_id"])
+            assert added["waypoints_fine"][-1] == lat_fine_rh
+            assert len(added["fine_path"]) >= 2
+            assert eng_rh.get_init_payload()["last_flatten"] is None
+            assert eng_lh.get_init_payload()["last_flatten"] is not None
+
+            # Export both hemispheres in one call
+            await ws.write_message(json.dumps({"action": "export", "hemi": "both"}))
+            exp = await _recv()
+            assert exp["type"] == "export_done"
+            assert len(exp["exports"]) == 2
+            for item in exp["exports"]:
+                assert Path(item["patch_path"]).is_file()
+                assert Path(item["cuts_json_path"]).is_file()
+        finally:
+            if ws is not None:
+                ws.close()
+            http_client.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run())
