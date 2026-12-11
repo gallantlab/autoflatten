@@ -695,6 +695,93 @@
       color: var(--text-dim);
     }
 
+    .parc-lut-details {
+      background: #0d1422;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+
+    .parc-lut-details summary {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-dim);
+      cursor: pointer;
+      user-select: none;
+      outline: none;
+    }
+
+    .parc-lut-details summary:hover {
+      color: var(--text);
+    }
+
+    .parc-lut-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 148px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .parc-lut-list::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .parc-lut-list::-webkit-scrollbar-thumb {
+      background: var(--border-hi);
+      border-radius: 999px;
+    }
+
+    .parc-lut-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 6px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      color: var(--text);
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .parc-lut-item:hover {
+      background: #141d30;
+      border-color: var(--border-hi);
+    }
+
+    .parc-lut-item.highlighted {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: var(--accent);
+    }
+
+    .parc-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+    }
+
+    .parc-lut-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .hover-swatch {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      margin-right: 5px;
+      vertical-align: middle;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+    }
+
     /* ---------------- SPLIT VIEWPORT ---------------- */
     .viewports {
       flex: 1;
@@ -1059,6 +1146,39 @@
           </label>
         </section>
 
+        <!-- FreeSurfer Parcellation (aparc) -->
+        <section class="panel-section" id="parcellationSection">
+          <div class="section-header">
+            <span>Parcellation</span>
+            <span class="count-chip" id="parcStatusBadge">OFF</span>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chkShowParc" />
+            <span>Show Parcellation (3D &amp; 2D)</span>
+          </label>
+          <select class="select-input" id="selParcellation" title="Select FreeSurfer cortical parcellation (.annot)">
+            <option value="">No parcellations found</option>
+          </select>
+          <div class="slider-wrap" id="parcOpacityBox" style="display:none;">
+            <div class="slider-head">
+              <span>LUT Opacity</span>
+              <strong id="lblParcOpacityVal">100%</strong>
+            </div>
+            <input type="range" id="rngParcOpacity" min="15" max="100" step="5" value="100" />
+          </div>
+          <label class="check-row" id="rowParcBorders" style="display:none;">
+            <input type="checkbox" id="chkParcBorders" checked />
+            <span>Show Parcel Borders</span>
+          </label>
+          <details class="parc-lut-details" id="parcLutDetails" style="display:none;">
+            <summary id="parcLutSummary">FreeSurfer LUT Regions (0)</summary>
+            <div class="parc-lut-list" id="parcLutList"></div>
+          </details>
+          <div class="hint-text" id="parcEmptyHint" style="display:none;">
+            No FreeSurfer <code>.annot</code> parcellations found in subject or fsaverage <code>label/</code>.
+          </div>
+        </section>
+
         <!-- Cut Tool -->
         <section class="panel-section">
           <div class="section-header"><span>Cut Tool</span></div>
@@ -1129,7 +1249,7 @@
           <div class="segmented" id="colorModeSeg">
             <label class="active" id="lblModeCurv">
               <input type="radio" name="colorMode" value="curv" checked />
-              <span>Curvature</span>
+              <span id="lblModeCurvText">Curvature</span>
             </label>
             <label id="lblModeDist">
               <input type="radio" name="colorMode" value="distortion" />
@@ -1301,13 +1421,29 @@
           border_coarse: [],
         },
         patchMaskFloat: null,  // Float32Array (N)
+
+        // FreeSurfer Parcellation (.annot / LUT) state
+        parcellations: [],         // Array<{id, label, source}>
+        selectedParcId: "",        // string
+        showParcellation: false,   // boolean
+        parcLoading: false,        // boolean
+        parcOpacity: 1.0,          // 0.15 .. 1.0
+        showParcBorders: true,     // boolean
+        parcellation: null,        // {id, label, source, n_parcels, parcels, vertexLabels, faceLabels}
+        parcCache: new Map(),      // Map<string, parsedParcellation>
+        parcBorderPairs: null,     // Int32Array [u, v, fA, fB, ...]
+        faceLookup: null,          // Map<string, number>
+        activeFaceBaseIdx: null,   // Int32Array (AF)
+        activeBaseFaceMask: null,  // Uint8Array (F)
       };
 
       /* ================================================================
        * COLOR LOOKUP TABLES (64 BUCKETS FOR ULTRA-FAST 2D BATCH FILL)
        * ================================================================ */
       const BUCKETS = 64;
+      const SHADE_BANDS = 8;
       const CURV_PALETTE = new Array(BUCKETS);
+      const CURV_RGB_BANDS = new Array(SHADE_BANDS);
       const DIST_PALETTE = new Array(BUCKETS);
 
       function buildPalettes() {
@@ -1320,6 +1456,16 @@
           const g = Math.round(205 + (83 - 205) * s);
           const b = Math.round(214 + (94 - 214) * s);
           CURV_PALETTE[i] = `rgb(${r},${g},${b})`;
+        }
+        for (let b = 0; b < SHADE_BANDS; b++) {
+          const t = b / (SHADE_BANDS - 1);
+          const c = (t - 0.5) * 1.0;
+          const s = 1.0 / (1.0 + Math.exp(-Math.max(-20, Math.min(20, c * 12.0))));
+          CURV_RGB_BANDS[b] = [
+            Math.round(199 + (77 - 199) * s),
+            Math.round(205 + (83 - 205) * s),
+            Math.round(214 + (94 - 214) * s),
+          ];
         }
 
         // Viridis 5-stop LUT for 0% -> 35% distortion
@@ -1432,7 +1578,22 @@
         rowExcludeMwall: document.getElementById("rowExcludeMwall"),
         chkExcludeMwall: document.getElementById("chkExcludeMwall"),
 
+        parcellationSection: document.getElementById("parcellationSection"),
+        parcStatusBadge: document.getElementById("parcStatusBadge"),
+        chkShowParc: document.getElementById("chkShowParc"),
+        selParcellation: document.getElementById("selParcellation"),
+        parcOpacityBox: document.getElementById("parcOpacityBox"),
+        lblParcOpacityVal: document.getElementById("lblParcOpacityVal"),
+        rngParcOpacity: document.getElementById("rngParcOpacity"),
+        rowParcBorders: document.getElementById("rowParcBorders"),
+        chkParcBorders: document.getElementById("chkParcBorders"),
+        parcLutDetails: document.getElementById("parcLutDetails"),
+        parcLutSummary: document.getElementById("parcLutSummary"),
+        parcLutList: document.getElementById("parcLutList"),
+        parcEmptyHint: document.getElementById("parcEmptyHint"),
+
         lblModeCurv: document.getElementById("lblModeCurv"),
+        lblModeCurvText: document.getElementById("lblModeCurvText"),
         lblModeDist: document.getElementById("lblModeDist"),
         chkShowFlips: document.getElementById("chkShowFlips"),
         chkMatch3dScale: document.getElementById("chkMatch3dScale"),
@@ -1708,6 +1869,16 @@
         patchMaskBuf: null,
         patchBorderBuf: null,
         patchBorderCount: 0,
+        expPosBuf: null,
+        expNormBuf: null,
+        expCurvBuf: null,
+        expPatchBuf: null,
+        expParcColBuf: null,
+        expParcMaskBuf: null,
+        parcExpVertCount: 0,
+        parcExpFaceIndices: null,
+        parcBorderBuf: null,
+        parcBorderVertCount: 0,
         cutRenderItems: [], // Array<{colorRgb, ptBuf, ptCount, lineBuf, lineCount}>
       };
 
@@ -1725,6 +1896,7 @@
         const p = gl.createProgram();
         gl.attachShader(p, compileShader(gl, gl.VERTEX_SHADER, vsSrc));
         gl.attachShader(p, compileShader(gl, gl.FRAGMENT_SHADER, fsSrc));
+        gl.bindAttribLocation(p, 0, "aPos");
         gl.linkProgram(p);
         if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
           throw new Error("Program link error: " + gl.getProgramInfoLog(p));
@@ -1749,28 +1921,37 @@
           attribute vec3 aNorm;
           attribute float aCurv;
           attribute float aPatchMask;
+          attribute vec3 aParcColor;
+          attribute float aParcMask;
           uniform mat4 uView;
           uniform mat4 uProj;
           varying vec3 vNormalView;
           varying vec3 vPosView;
           varying float vCurv;
           varying float vPatchMask;
+          varying vec3 vParcColor;
+          varying float vParcMask;
           void main() {
             vec4 vp = uView * vec4(aPos, 1.0);
             vPosView = vp.xyz;
             vNormalView = mat3(uView) * aNorm;
             vCurv = aCurv;
             vPatchMask = aPatchMask;
+            vParcColor = aParcColor;
+            vParcMask = aParcMask;
             gl_Position = uProj * vp;
           }
         `;
 
         const meshFS = `
           precision mediump float;
+          uniform float uParcMix;
           varying vec3 vNormalView;
           varying vec3 vPosView;
           varying float vCurv;
           varying float vPatchMask;
+          varying vec3 vParcColor;
+          varying float vParcMask;
           void main() {
             vec3 N = normalize(vNormalView);
             if (!gl_FrontFacing) N = -N;
@@ -1780,7 +1961,10 @@
             float s = 1.0 / (1.0 + exp(clamp(-vCurv * 12.0, -20.0, 20.0)));
             vec3 gyrusCol = vec3(0.780, 0.804, 0.839);
             vec3 sulcusCol = vec3(0.302, 0.325, 0.369);
-            vec3 baseColor = mix(gyrusCol, sulcusCol, s);
+            vec3 curvColor = mix(gyrusCol, sulcusCol, s);
+
+            float pBlend = clamp(uParcMix * vParcMask, 0.0, 1.0);
+            vec3 baseColor = mix(curvColor, vParcColor, pBlend);
 
             // Key + fill + subtle view-aligned rim/specular
             vec3 L1 = normalize(vec3(0.45, 0.65, 0.72));
@@ -1788,10 +1972,13 @@
             float diff1 = max(dot(N, L1), 0.0);
             float diff2 = max(dot(N, L2), 0.0);
             vec3 H = normalize(L1 + V);
-            float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.14;
-            float rim = pow(1.0 - max(dot(N, V), 0.0), 2.8) * 0.14;
+            float specScale = mix(1.0, 0.45, pBlend);
+            float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.14 * specScale;
+            float rim = pow(1.0 - max(dot(N, V), 0.0), 2.8) * 0.14 * specScale;
 
-            vec3 lit = baseColor * (0.28 + 0.64 * diff1 + 0.20 * diff2) + vec3(spec + rim);
+            float amb = mix(0.28, 0.40, pBlend);
+            float k1 = mix(0.64, 0.52, pBlend);
+            vec3 lit = baseColor * (amb + k1 * diff1 + 0.19 * diff2) + vec3(spec + rim);
             vec3 dimmed = mix(vec3(0.06, 0.09, 0.14), lit * 0.28, 0.82);
             gl_FragColor = vec4(mix(dimmed, lit, clamp(vPatchMask, 0.0, 1.0)), 1.0);
           }
@@ -1833,6 +2020,13 @@
         glState.idxBuf = gl.createBuffer();
         glState.mwallPtBuf = gl.createBuffer();
         glState.patchBorderBuf = gl.createBuffer();
+        glState.expPosBuf = gl.createBuffer();
+        glState.expNormBuf = gl.createBuffer();
+        glState.expCurvBuf = gl.createBuffer();
+        glState.expPatchBuf = gl.createBuffer();
+        glState.expParcColBuf = gl.createBuffer();
+        glState.expParcMaskBuf = gl.createBuffer();
+        glState.parcBorderBuf = gl.createBuffer();
       }
 
       function uploadMeshToGL() {
@@ -1855,6 +2049,7 @@
         update3DIndexBuffer();
         uploadMwallToGL();
         uploadPatchToGL();
+        uploadParcellationToGL();
         uploadCutsToGL();
       }
 
@@ -1920,6 +2115,9 @@
           const idx16 = new Uint16Array(uploadFaces);
           gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx16, gl.STATIC_DRAW);
           glState.idxType = gl.UNSIGNED_SHORT;
+        }
+        if (state.parcellation) {
+          uploadParcellationToGL();
         }
       }
 
@@ -2178,6 +2376,155 @@
           gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchBorderBuf);
           gl.bufferData(gl.ARRAY_BUFFER, buildPointPosArray(border), gl.STATIC_DRAW);
         }
+        if (state.parcellation && glState.parcExpFaceIndices && glState.parcExpVertCount > 0) {
+          const visF = glState.parcExpFaceIndices;
+          const faces = state.faces;
+          const expPatch = new Float32Array(visF.length * 3);
+          for (let k = 0; k < visF.length; k++) {
+            const b = visF[k] * 3;
+            expPatch[k * 3] = mask[faces[b]];
+            expPatch[k * 3 + 1] = mask[faces[b + 1]];
+            expPatch[k * 3 + 2] = mask[faces[b + 2]];
+          }
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.expPatchBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, expPatch, gl.STATIC_DRAW);
+        }
+      }
+
+      function uploadParcellationToGL() {
+        const gl = glState.gl;
+        if (!gl) return;
+        const parc = state.parcellation;
+        if (!parc || !state.verticesInf || !state.faces || !state.normalsInf) {
+          glState.parcExpVertCount = 0;
+          glState.parcExpFaceIndices = null;
+          glState.parcBorderVertCount = 0;
+          return;
+        }
+
+        const verts = state.verticesInf;
+        const norms = state.normalsInf;
+        const curv = state.curv;
+        const pMask = state.patchMaskFloat || new Float32Array(state.nCoarseVerts).fill(1.0);
+        const faces = state.faces;
+        const numFaces = faces.length / 3;
+        const hideMwall = !!(
+          (!state.mwall || !state.mwall.available || state.mwall.excluded) &&
+          state.mwallCoarseMask &&
+          state.mwall &&
+          state.mwall.n_coarse > 0
+        );
+        const mw = state.mwallCoarseMask;
+
+        const visFaces = [];
+        for (let f = 0; f < numFaces; f++) {
+          const b = f * 3;
+          if (hideMwall && (mw[faces[b]] || mw[faces[b + 1]] || mw[faces[b + 2]])) {
+            continue;
+          }
+          visFaces.push(f);
+        }
+
+        const nVis = visFaces.length;
+        const nExp = nVis * 3;
+        const expPos = new Float32Array(nExp * 3);
+        const expNorm = new Float32Array(nExp * 3);
+        const expCurv = new Float32Array(nExp);
+        const expPatch = new Float32Array(nExp);
+        const expCol = new Float32Array(nExp * 3);
+        const expMask = new Float32Array(nExp);
+        const parcels = parc.parcels;
+        const faceLabels = parc.faceLabels;
+
+        for (let k = 0; k < nVis; k++) {
+          const f = visFaces[k];
+          const fb = f * 3;
+          const v0 = faces[fb];
+          const v1 = faces[fb + 1];
+          const v2 = faces[fb + 2];
+
+          const pId = faceLabels[f];
+          let cr = 0, cg = 0, cb = 0, pm = 0;
+          if (pId >= 0 && pId < parcels.length) {
+            const rn = parcels[pId].rgbNorm;
+            cr = rn[0];
+            cg = rn[1];
+            cb = rn[2];
+            pm = 1.0;
+          }
+
+          const cornerVerts = [v0, v1, v2];
+          for (let j = 0; j < 3; j++) {
+            const vi = cornerVerts[j];
+            const outIdx = k * 3 + j;
+            const out3 = outIdx * 3;
+            const vi3 = vi * 3;
+
+            expPos[out3] = verts[vi3];
+            expPos[out3 + 1] = verts[vi3 + 1];
+            expPos[out3 + 2] = verts[vi3 + 2];
+
+            expNorm[out3] = norms[vi3];
+            expNorm[out3 + 1] = norms[vi3 + 1];
+            expNorm[out3 + 2] = norms[vi3 + 2];
+
+            expCurv[outIdx] = curv ? curv[vi] : 0.0;
+            expPatch[outIdx] = pMask[vi];
+
+            expCol[out3] = cr;
+            expCol[out3 + 1] = cg;
+            expCol[out3 + 2] = cb;
+            expMask[outIdx] = pm;
+          }
+        }
+
+        glState.parcExpFaceIndices = new Int32Array(visFaces);
+        glState.parcExpVertCount = nExp;
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expPosBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expPos, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expNormBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expNorm, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expCurvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expCurv, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expPatchBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expPatch, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expParcColBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expCol, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glState.expParcMaskBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, expMask, gl.STATIC_DRAW);
+
+        const pairs = state.parcBorderPairs;
+        if (pairs && pairs.length > 0) {
+          const lineCoords = [];
+          for (let i = 0; i < pairs.length; i += 4) {
+            const u = pairs[i];
+            const v = pairs[i + 1];
+            const fA = pairs[i + 2];
+            const fB = pairs[i + 3];
+            if (hideMwall) {
+              if (mw[u] || mw[v]) continue;
+              const a3 = fA * 3;
+              const b3 = fB * 3;
+              if (mw[faces[a3]] || mw[faces[a3 + 1]] || mw[faces[a3 + 2]]) continue;
+              if (mw[faces[b3]] || mw[faces[b3 + 1]] || mw[faces[b3 + 2]]) continue;
+            }
+            const u3 = u * 3;
+            const v3 = v * 3;
+            lineCoords.push(
+              verts[u3], verts[u3 + 1], verts[u3 + 2],
+              verts[v3], verts[v3 + 1], verts[v3 + 2]
+            );
+          }
+          const borderArr = new Float32Array(lineCoords);
+          glState.parcBorderVertCount = borderArr.length / 3;
+          if (glState.parcBorderVertCount > 0) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, glState.parcBorderBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, borderArr, gl.STATIC_DRAW);
+          }
+        } else {
+          glState.parcBorderVertCount = 0;
+        }
       }
 
       function buildPointPosArray(indices) {
@@ -2300,39 +2647,93 @@
 
             // 1. Cortical Surface
             const mp = glState.meshProg;
+            const useParc3D = !!(
+              state.showParcellation &&
+              state.parcellation &&
+              glState.parcExpVertCount > 0
+            );
             gl.useProgram(mp);
             gl.uniformMatrix4fv(gl.getUniformLocation(mp, "uView"), false, cam3d.viewMat);
             gl.uniformMatrix4fv(gl.getUniformLocation(mp, "uProj"), false, cam3d.projMat);
+            gl.uniform1f(
+              gl.getUniformLocation(mp, "uParcMix"),
+              useParc3D ? state.parcOpacity : 0.0
+            );
 
             const locPos = gl.getAttribLocation(mp, "aPos");
             const locNorm = gl.getAttribLocation(mp, "aNorm");
             const locCurv = gl.getAttribLocation(mp, "aCurv");
             const locPatch = gl.getAttribLocation(mp, "aPatchMask");
+            const locParcCol = gl.getAttribLocation(mp, "aParcColor");
+            const locParcMask = gl.getAttribLocation(mp, "aParcMask");
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, glState.posBuf);
-            gl.enableVertexAttribArray(locPos);
-            gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+            if (useParc3D) {
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.expPosBuf);
+              gl.enableVertexAttribArray(locPos);
+              gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, glState.normBuf);
-            gl.enableVertexAttribArray(locNorm);
-            gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.expNormBuf);
+              gl.enableVertexAttribArray(locNorm);
+              gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0);
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, glState.curvBuf);
-            gl.enableVertexAttribArray(locCurv);
-            gl.vertexAttribPointer(locCurv, 1, gl.FLOAT, false, 0, 0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.expCurvBuf);
+              gl.enableVertexAttribArray(locCurv);
+              gl.vertexAttribPointer(locCurv, 1, gl.FLOAT, false, 0, 0);
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchMaskBuf);
-            gl.enableVertexAttribArray(locPatch);
-            gl.vertexAttribPointer(locPatch, 1, gl.FLOAT, false, 0, 0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.expPatchBuf);
+              gl.enableVertexAttribArray(locPatch);
+              gl.vertexAttribPointer(locPatch, 1, gl.FLOAT, false, 0, 0);
 
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glState.idxBuf);
-            gl.drawElements(gl.TRIANGLES, glState.idxCount, glState.idxType, 0);
+              if (locParcCol >= 0) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, glState.expParcColBuf);
+                gl.enableVertexAttribArray(locParcCol);
+                gl.vertexAttribPointer(locParcCol, 3, gl.FLOAT, false, 0, 0);
+              }
+              if (locParcMask >= 0) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, glState.expParcMaskBuf);
+                gl.enableVertexAttribArray(locParcMask);
+                gl.vertexAttribPointer(locParcMask, 1, gl.FLOAT, false, 0, 0);
+              }
+
+              gl.drawArrays(gl.TRIANGLES, 0, glState.parcExpVertCount);
+
+              if (locParcCol >= 0) gl.disableVertexAttribArray(locParcCol);
+              if (locParcMask >= 0) gl.disableVertexAttribArray(locParcMask);
+            } else {
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.posBuf);
+              gl.enableVertexAttribArray(locPos);
+              gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.normBuf);
+              gl.enableVertexAttribArray(locNorm);
+              gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.curvBuf);
+              gl.enableVertexAttribArray(locCurv);
+              gl.vertexAttribPointer(locCurv, 1, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.patchMaskBuf);
+              gl.enableVertexAttribArray(locPatch);
+              gl.vertexAttribPointer(locPatch, 1, gl.FLOAT, false, 0, 0);
+
+              if (locParcCol >= 0) {
+                gl.disableVertexAttribArray(locParcCol);
+                gl.vertexAttrib3f(locParcCol, 0.0, 0.0, 0.0);
+              }
+              if (locParcMask >= 0) {
+                gl.disableVertexAttribArray(locParcMask);
+                gl.vertexAttrib1f(locParcMask, 0.0);
+              }
+
+              gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glState.idxBuf);
+              gl.drawElements(gl.TRIANGLES, glState.idxCount, glState.idxType, 0);
+            }
 
             gl.disableVertexAttribArray(locNorm);
             gl.disableVertexAttribArray(locCurv);
             gl.disableVertexAttribArray(locPatch);
 
-            // 2. Depth-occluded 3D overlays (medial wall & enabled cuts)
+            // 2. Depth-occluded 3D overlays (parcel borders, medial wall, sub-patch & cuts)
             const op = glState.overlayProg;
             gl.useProgram(op);
             gl.uniformMatrix4fv(gl.getUniformLocation(op, "uPV"), false, cam3d.pvMat);
@@ -2342,6 +2743,16 @@
             const uDepthBias = gl.getUniformLocation(op, "uDepthBias");
             const uRoundPoint = gl.getUniformLocation(op, "uRoundPoint");
             gl.enableVertexAttribArray(locOPos);
+
+            if (useParc3D && state.showParcBorders && glState.parcBorderVertCount > 0) {
+              gl.uniform3f(uColor, 0.06, 0.08, 0.12);
+              gl.uniform1f(uDepthBias, 0.0007);
+              gl.uniform1f(uRoundPoint, 0.0);
+              gl.lineWidth(1.0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, glState.parcBorderBuf);
+              gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+              gl.drawArrays(gl.LINES, 0, glState.parcBorderVertCount);
+            }
 
             if (glState.mwallPtCount > 0 && (!state.mwall || state.mwall.excluded)) {
               gl.uniform3f(uColor, 0.984, 0.749, 0.141); // gold
@@ -2998,6 +3409,7 @@
         const flips = state.flippedMask;
         const showFlips = state.showFlips && !!flips;
         const useDist = state.colorMode === "distortion" && !!dist;
+        const useParc2D = !!(state.showParcellation && state.parcellation && !useDist);
         const palette = useDist ? DIST_PALETTE : CURV_PALETTE;
 
         const effScale = view2d.scale * view2d.userZoom;
@@ -3006,49 +3418,198 @@
         const cx = view2d.cx;
         const cy = view2d.cy;
 
-        // Batch triangles into 64 color buckets + 1 flipped red bucket
         const bucketTris = new Array(BUCKETS);
         for (let b = 0; b < BUCKETS; b++) bucketTris[b] = [];
         const flippedTris = [];
 
-        for (let f = 0; f < numFaces; f++) {
-          const base = f * 3;
-          const i0 = faces[base];
-          const i1 = faces[base + 1];
-          const i2 = faces[base + 2];
+        if (useParc2D) {
+          const parc = state.parcellation;
+          const parcels = parc.parcels;
+          const nParcels = parcels.length;
+          const faceLabels = parc.faceLabels;
+          const vertLabels = parc.vertexLabels;
+          const baseIdxMap = state.activeFaceBaseIdx;
+          const opacity = state.parcOpacity;
+          const fullOpaque = opacity >= 0.995;
 
-          if (showFlips && flips[f] === 1) {
-            flippedTris.push(i0, i1, i2);
-            continue;
-          }
-
-          let bIdx;
-          if (useDist) {
-            const avgD = (dist[i0] + dist[i1] + dist[i2]) * (1 / 3);
-            bIdx = distToBucket(Number.isFinite(avgD) ? avgD : 0);
+          const parcTris = fullOpaque ? new Array(nParcels) : null;
+          const shadedTris = fullOpaque ? null : new Array(nParcels * SHADE_BANDS);
+          if (fullOpaque) {
+            for (let p = 0; p < nParcels; p++) parcTris[p] = [];
           } else {
-            const avgC = curv ? (curv[i0] + curv[i1] + curv[i2]) * (1 / 3) : 0;
-            bIdx = curvToBucket(avgC);
+            for (let p = 0; p < shadedTris.length; p++) shadedTris[p] = [];
           }
-          bucketTris[bIdx].push(i0, i1, i2);
+
+          for (let f = 0; f < numFaces; f++) {
+            const base = f * 3;
+            const i0 = faces[base];
+            const i1 = faces[base + 1];
+            const i2 = faces[base + 2];
+
+            if (showFlips && flips[f] === 1) {
+              flippedTris.push(i0, i1, i2);
+              continue;
+            }
+
+            let pId = -1;
+            const baseF = baseIdxMap && f < baseIdxMap.length ? baseIdxMap[f] : -1;
+            if (baseF >= 0 && baseF < faceLabels.length) {
+              pId = faceLabels[baseF];
+            } else if (vertLabels) {
+              const l0 = vertLabels[i0];
+              const l1 = vertLabels[i1];
+              const l2 = vertLabels[i2];
+              if (l0 >= 0 && (l0 === l1 || l0 === l2)) pId = l0;
+              else if (l1 >= 0 && l1 === l2) pId = l1;
+              else pId = l0 >= 0 ? l0 : (l1 >= 0 ? l1 : l2);
+            }
+
+            const avgC = curv ? (curv[i0] + curv[i1] + curv[i2]) * (1 / 3) : 0;
+            if (pId >= 0 && pId < nParcels) {
+              if (fullOpaque) {
+                parcTris[pId].push(i0, i1, i2);
+              } else {
+                const normC = Math.max(0, Math.min(1, avgC + 0.5));
+                const band = Math.min(
+                  SHADE_BANDS - 1,
+                  Math.floor(normC * (SHADE_BANDS - 1) + 0.5)
+                );
+                shadedTris[pId * SHADE_BANDS + band].push(i0, i1, i2);
+              }
+            } else {
+              bucketTris[curvToBucket(avgC)].push(i0, i1, i2);
+            }
+          }
+
+          // Unlabeled triangles use underlying curvature palette
+          for (let b = 0; b < BUCKETS; b++) {
+            const tris = bucketTris[b];
+            if (tris.length === 0) continue;
+            ctx.fillStyle = CURV_PALETTE[b];
+            ctx.beginPath();
+            for (let k = 0; k < tris.length; k += 3) {
+              const a = tris[k] * 2;
+              const d = tris[k + 1] * 2;
+              const e = tris[k + 2] * 2;
+              ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+              ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+              ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+              ctx.closePath();
+            }
+            ctx.fill();
+          }
+
+          // Labeled triangles use exact FreeSurfer table LUT colors
+          if (fullOpaque) {
+            for (let p = 0; p < nParcels; p++) {
+              const tris = parcTris[p];
+              if (tris.length === 0) continue;
+              ctx.fillStyle = parcels[p].hex;
+              ctx.beginPath();
+              for (let k = 0; k < tris.length; k += 3) {
+                const a = tris[k] * 2;
+                const d = tris[k + 1] * 2;
+                const e = tris[k + 2] * 2;
+                ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+                ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+                ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+                ctx.closePath();
+              }
+              ctx.fill();
+            }
+          } else {
+            for (let p = 0; p < nParcels; p++) {
+              const prgb = parcels[p].rgb;
+              for (let band = 0; band < SHADE_BANDS; band++) {
+                const tris = shadedTris[p * SHADE_BANDS + band];
+                if (tris.length === 0) continue;
+                const crgb = CURV_RGB_BANDS[band];
+                const rr = Math.round(crgb[0] + (prgb[0] - crgb[0]) * opacity);
+                const gg = Math.round(crgb[1] + (prgb[1] - crgb[1]) * opacity);
+                const bb = Math.round(crgb[2] + (prgb[2] - crgb[2]) * opacity);
+                ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+                ctx.beginPath();
+                for (let k = 0; k < tris.length; k += 3) {
+                  const a = tris[k] * 2;
+                  const d = tris[k + 1] * 2;
+                  const e = tris[k + 2] * 2;
+                  ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+                  ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+                  ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+                  ctx.closePath();
+                }
+                ctx.fill();
+              }
+            }
+          }
+        } else {
+          // Batch triangles into 64 color buckets + 1 flipped red bucket
+          for (let f = 0; f < numFaces; f++) {
+            const base = f * 3;
+            const i0 = faces[base];
+            const i1 = faces[base + 1];
+            const i2 = faces[base + 2];
+
+            if (showFlips && flips[f] === 1) {
+              flippedTris.push(i0, i1, i2);
+              continue;
+            }
+
+            let bIdx;
+            if (useDist) {
+              const avgD = (dist[i0] + dist[i1] + dist[i2]) * (1 / 3);
+              bIdx = distToBucket(Number.isFinite(avgD) ? avgD : 0);
+            } else {
+              const avgC = curv ? (curv[i0] + curv[i1] + curv[i2]) * (1 / 3) : 0;
+              bIdx = curvToBucket(avgC);
+            }
+            bucketTris[bIdx].push(i0, i1, i2);
+          }
+
+          // Fill normal buckets
+          for (let b = 0; b < BUCKETS; b++) {
+            const tris = bucketTris[b];
+            if (tris.length === 0) continue;
+            ctx.fillStyle = palette[b];
+            ctx.beginPath();
+            for (let k = 0; k < tris.length; k += 3) {
+              const a = tris[k] * 2;
+              const d = tris[k + 1] * 2;
+              const e = tris[k + 2] * 2;
+              ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
+              ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
+              ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
+              ctx.closePath();
+            }
+            ctx.fill();
+          }
         }
 
-        // Fill normal buckets
-        for (let b = 0; b < BUCKETS; b++) {
-          const tris = bucketTris[b];
-          if (tris.length === 0) continue;
-          ctx.fillStyle = palette[b];
+        // Crisp interior parcel boundary edges on 2D flatmap when parcellation is ON
+        if (
+          state.showParcellation &&
+          state.parcellation &&
+          state.showParcBorders &&
+          state.parcBorderPairs &&
+          state.activeBaseFaceMask
+        ) {
+          const pairs = state.parcBorderPairs;
+          const actBase = state.activeBaseFaceMask;
+          ctx.save();
+          ctx.strokeStyle = "rgba(15, 23, 42, 0.72)";
+          ctx.lineWidth = 1.05;
           ctx.beginPath();
-          for (let k = 0; k < tris.length; k += 3) {
-            const a = tris[k] * 2;
-            const d = tris[k + 1] * 2;
-            const e = tris[k + 2] * 2;
-            ctx.moveTo(ox + (uv[a] - cx) * effScale, oy - (uv[a + 1] - cy) * effScale);
-            ctx.lineTo(ox + (uv[d] - cx) * effScale, oy - (uv[d + 1] - cy) * effScale);
-            ctx.lineTo(ox + (uv[e] - cx) * effScale, oy - (uv[e + 1] - cy) * effScale);
-            ctx.closePath();
+          for (let i = 0; i < pairs.length; i += 4) {
+            const fA = pairs[i + 2];
+            const fB = pairs[i + 3];
+            if (!actBase[fA] || !actBase[fB]) continue;
+            const u = pairs[i] * 2;
+            const v = pairs[i + 1] * 2;
+            ctx.moveTo(ox + (uv[u] - cx) * effScale, oy - (uv[u + 1] - cy) * effScale);
+            ctx.lineTo(ox + (uv[v] - cx) * effScale, oy - (uv[v + 1] - cy) * effScale);
           }
-          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
         }
 
         // Fill flipped triangles in bright red
@@ -3215,8 +3776,36 @@
         });
       }
 
+      function fillHoverBadge(node, parcel, suffixText) {
+        node.textContent = "";
+        if (parcel) {
+          const sw = document.createElement("span");
+          sw.className = "hover-swatch";
+          sw.style.backgroundColor = parcel.hex;
+          node.appendChild(sw);
+          node.appendChild(document.createTextNode(`${parcel.name} \u00b7 ${suffixText}`));
+        } else {
+          node.textContent = suffixText;
+        }
+      }
+
       function updateHoverReadout() {
         const v = state.hoveredVertex;
+        let hoveredParcel = null;
+        if (
+          v >= 0 &&
+          v < state.nCoarseVerts &&
+          state.showParcellation &&
+          state.parcellation &&
+          state.parcellation.vertexLabels
+        ) {
+          const pid = state.parcellation.vertexLabels[v];
+          if (pid >= 0 && pid < state.parcellation.parcels.length) {
+            hoveredParcel = state.parcellation.parcels[pid];
+          }
+        }
+        highlightHoveredParcelRow(hoveredParcel ? hoveredParcel.id : -1);
+
         if (v < 0 || v >= state.nCoarseVerts) {
           el.hoverReadout3d.style.display = "none";
           el.hoverReadout2d.style.display = "none";
@@ -3225,13 +3814,13 @@
         const curvStr = state.curv ? `curv ${state.curv[v].toFixed(2)}` : "";
         const distStr =
           state.distortionPct && Number.isFinite(state.distortionPct[v])
-            ? ` · dist ${state.distortionPct[v].toFixed(1)}%`
+            ? ` \u00b7 dist ${state.distortionPct[v].toFixed(1)}%`
             : "";
-        const txt = `v#${v} · ${curvStr}${distStr}`;
-        el.hoverReadout3d.textContent = txt;
+        const txt = `v#${v} \u00b7 ${curvStr}${distStr}`;
+        fillHoverBadge(el.hoverReadout3d, hoveredParcel, txt);
         el.hoverReadout3d.style.display = "block";
         if (state.uv && state.activeVertMask && state.activeVertMask[v]) {
-          el.hoverReadout2d.textContent = txt;
+          fillHoverBadge(el.hoverReadout2d, hoveredParcel, txt);
           el.hoverReadout2d.style.display = "block";
         } else {
           el.hoverReadout2d.style.display = "none";
@@ -3245,6 +3834,342 @@
         updateHoverReadout();
         request3DRender();
         request2DRender();
+      }
+
+      /* ================================================================
+       * PARCELLATION (FREESURFER .ANNOT / LUT) HELPERS
+       * ================================================================ */
+      function faceKeySorted(a, b, c) {
+        let x = a, y = b, z = c;
+        if (x > y) { const t = x; x = y; y = t; }
+        if (y > z) { const t = y; y = z; z = t; }
+        if (x > y) { const t = x; x = y; y = t; }
+        return `${x}_${y}_${z}`;
+      }
+
+      function buildFaceLookup() {
+        const faces = state.faces;
+        if (!faces) {
+          state.faceLookup = null;
+          return;
+        }
+        const F = faces.length / 3;
+        const map = new Map();
+        for (let f = 0; f < F; f++) {
+          const b = f * 3;
+          map.set(faceKeySorted(faces[b], faces[b + 1], faces[b + 2]), f);
+        }
+        state.faceLookup = map;
+      }
+
+      function buildParcBorderPairs(parc) {
+        const faces = state.faces;
+        if (!parc || !faces || !parc.faceLabels) {
+          state.parcBorderPairs = null;
+          return;
+        }
+        const F = faces.length / 3;
+        const edgeFirstFace = new Map();
+        const out = [];
+        const fLabels = parc.faceLabels;
+
+        const visitEdge = (u, v, fIdx) => {
+          const a = u < v ? u : v;
+          const b = u < v ? v : u;
+          const key = a * 1048576 + b;
+          const prevF = edgeFirstFace.get(key);
+          if (prevF === undefined) {
+            edgeFirstFace.set(key, fIdx);
+          } else if (prevF >= 0) {
+            if (fLabels[prevF] !== fLabels[fIdx]) {
+              out.push(a, b, prevF, fIdx);
+            }
+            edgeFirstFace.set(key, -1);
+          }
+        };
+
+        for (let f = 0; f < F; f++) {
+          const fb = f * 3;
+          const i0 = faces[fb];
+          const i1 = faces[fb + 1];
+          const i2 = faces[fb + 2];
+          visitEdge(i0, i1, f);
+          visitEdge(i1, i2, f);
+          visitEdge(i2, i0, f);
+        }
+        state.parcBorderPairs = new Int32Array(out);
+      }
+
+      function set2DColorModeRadio(mode) {
+        state.colorMode = mode;
+        document.querySelectorAll('input[name="colorMode"]').forEach((radio) => {
+          radio.checked = radio.value === mode;
+        });
+        el.lblModeCurv.classList.toggle("active", mode === "curv");
+        el.lblModeDist.classList.toggle("active", mode === "distortion");
+      }
+
+      function updateParcellationUI() {
+        const list = state.parcellations || [];
+        const hasAvail = list.length > 0 || !!state.parcellation;
+
+        el.selParcellation.innerHTML = "";
+        if (!hasAvail) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No parcellations available";
+          el.selParcellation.appendChild(opt);
+          el.selParcellation.disabled = true;
+          el.chkShowParc.checked = false;
+          el.chkShowParc.disabled = true;
+          el.parcStatusBadge.textContent = "NONE";
+          el.parcOpacityBox.style.display = "none";
+          el.rowParcBorders.style.display = "none";
+          el.parcLutDetails.style.display = "none";
+          el.parcEmptyHint.style.display = "block";
+          if (el.lblModeCurvText) el.lblModeCurvText.textContent = "Curvature";
+          return;
+        }
+
+        el.parcEmptyHint.style.display = "none";
+        el.selParcellation.disabled = false;
+        el.chkShowParc.disabled = false;
+
+        for (const item of list) {
+          const opt = document.createElement("option");
+          opt.value = item.id;
+          opt.textContent = item.label || item.id;
+          el.selParcellation.appendChild(opt);
+        }
+        if (
+          state.selectedParcId &&
+          list.some((item) => item.id === state.selectedParcId)
+        ) {
+          el.selParcellation.value = state.selectedParcId;
+        } else if (list.length > 0) {
+          state.selectedParcId = list[0].id;
+          el.selParcellation.value = state.selectedParcId;
+        }
+
+        el.chkShowParc.checked = !!state.showParcellation;
+        const activeParc = state.showParcellation && state.parcellation;
+        if (state.parcLoading) {
+          el.parcStatusBadge.textContent = "Loading...";
+        } else if (activeParc) {
+          el.parcStatusBadge.textContent = `${state.parcellation.parcels.length} LUT`;
+        } else {
+          el.parcStatusBadge.textContent = "OFF";
+        }
+
+        el.parcOpacityBox.style.display = state.showParcellation ? "flex" : "none";
+        el.rowParcBorders.style.display = state.showParcellation ? "flex" : "none";
+        el.parcLutDetails.style.display = activeParc ? "block" : "none";
+        el.rngParcOpacity.value = String(Math.round(state.parcOpacity * 100));
+        el.lblParcOpacityVal.textContent = `${Math.round(state.parcOpacity * 100)}%`;
+        el.chkParcBorders.checked = !!state.showParcBorders;
+        if (el.lblModeCurvText) {
+          el.lblModeCurvText.textContent = activeParc ? "Parcellation" : "Curvature";
+        }
+      }
+
+      let lastHighlightedParcelId = -1;
+      function highlightHoveredParcelRow(parcelId) {
+        if (parcelId === lastHighlightedParcelId) return;
+        lastHighlightedParcelId = parcelId;
+        if (!el.parcLutDetails || !el.parcLutDetails.open) return;
+        const rows = el.parcLutList.querySelectorAll(".parc-lut-item");
+        rows.forEach((row) => {
+          row.classList.toggle("highlighted", Number(row.dataset.pid) === parcelId);
+        });
+      }
+
+      function focusParcelById(parcelId) {
+        const parc = state.parcellation;
+        if (!parc || !parc.vertexLabels || !state.verticesInf) return;
+        const vLabels = parc.vertexLabels;
+        const hideMwall = !!(state.mwall && state.mwall.excluded && state.mwallCoarseMask);
+        const mw = state.mwallCoarseMask;
+        let sx = 0, sy = 0, sz = 0, cnt = 0;
+        const members = [];
+        for (let i = 0; i < vLabels.length; i++) {
+          if (vLabels[i] !== parcelId) continue;
+          if (hideMwall && mw[i]) continue;
+          members.push(i);
+          sx += state.verticesInf[i * 3];
+          sy += state.verticesInf[i * 3 + 1];
+          sz += state.verticesInf[i * 3 + 2];
+          cnt++;
+        }
+        if (cnt === 0) return;
+        const cx = sx / cnt;
+        const cy = sy / cnt;
+        const cz = sz / cnt;
+        let bestV = members[0];
+        let bestD2 = Infinity;
+        for (let k = 0; k < members.length; k++) {
+          const vi = members[k];
+          const dx = state.verticesInf[vi * 3] - cx;
+          const dy = state.verticesInf[vi * 3 + 1] - cy;
+          const dz = state.verticesInf[vi * 3 + 2] - cz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestV = vi;
+          }
+        }
+        const px = state.verticesInf[bestV * 3];
+        const py = state.verticesInf[bestV * 3 + 1];
+        const pz = state.verticesInf[bestV * 3 + 2];
+        const norm = Math.hypot(px, py, pz) || 1;
+        cam3d.back = [px / norm, py / norm, pz / norm];
+        const worldUp = Math.abs(cam3d.back[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1];
+        cam3d.right = v3Normalize(v3Cross(worldUp, cam3d.back));
+        cam3d.up = v3Cross(cam3d.back, cam3d.right);
+        cam3d.target = [...state.meshCenter];
+        setHoveredVertex(bestV, "3d");
+      }
+
+      function renderParcellationLutList() {
+        el.parcLutList.textContent = "";
+        const parc = state.parcellation;
+        if (!parc || !Array.isArray(parc.parcels)) {
+          el.parcLutSummary.textContent = "FreeSurfer LUT Regions (0)";
+          return;
+        }
+        const vLabels = parc.vertexLabels;
+        const counts = new Int32Array(parc.parcels.length);
+        if (vLabels) {
+          for (let i = 0; i < vLabels.length; i++) {
+            const p = vLabels[i];
+            if (p >= 0 && p < counts.length) counts[p]++;
+          }
+        }
+        let activeRegions = 0;
+        for (const p of parc.parcels) {
+          if (counts[p.id] === 0) continue;
+          activeRegions++;
+          const row = document.createElement("div");
+          row.className = "parc-lut-item";
+          row.dataset.pid = String(p.id);
+          row.title = `${p.name} — RGB(${p.rgb[0]}, ${p.rgb[1]}, ${p.rgb[2]}) · Click to locate`;
+
+          const sw = document.createElement("span");
+          sw.className = "parc-swatch";
+          sw.style.backgroundColor = p.hex;
+
+          const nm = document.createElement("span");
+          nm.className = "parc-lut-name";
+          nm.textContent = p.name;
+
+          row.appendChild(sw);
+          row.appendChild(nm);
+          row.onclick = () => focusParcelById(p.id);
+          el.parcLutList.appendChild(row);
+        }
+        el.parcLutSummary.textContent = `FreeSurfer LUT Regions (${activeRegions})`;
+      }
+
+      function ingestParcellationPayload(raw) {
+        state.parcLoading = false;
+        if (!raw || !raw.id) {
+          state.showParcellation = false;
+          updateParcellationUI();
+          updateHoverReadout();
+          request3DRender();
+          request2DRender();
+          return;
+        }
+
+        let parsed = null;
+        if (Array.isArray(raw.parcels) && Array.isArray(raw.vertex_labels) && Array.isArray(raw.face_labels)) {
+          const parcels = raw.parcels.map((p, idx) => {
+            const rgb = Array.isArray(p.rgb) ? p.rgb : [180, 180, 180];
+            const r = Math.max(0, Math.min(255, rgb[0] | 0));
+            const g = Math.max(0, Math.min(255, rgb[1] | 0));
+            const b = Math.max(0, Math.min(255, rgb[2] | 0));
+            const hex =
+              typeof p.hex === "string" && /^#[0-9a-f]{6}$/i.test(p.hex)
+                ? p.hex
+                : `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+            return {
+              id: typeof p.id === "number" ? p.id : idx,
+              name: String(p.name || `parcel_${idx}`),
+              rgb: [r, g, b],
+              rgbNorm: [r / 255, g / 255, b / 255],
+              hex,
+            };
+          });
+          const vLabels = new Int32Array(raw.vertex_labels.length);
+          for (let i = 0; i < raw.vertex_labels.length; i++) vLabels[i] = raw.vertex_labels[i];
+          const fLabels = new Int32Array(raw.face_labels.length);
+          for (let i = 0; i < raw.face_labels.length; i++) fLabels[i] = raw.face_labels[i];
+
+          parsed = {
+            id: String(raw.id),
+            label: String(raw.label || raw.id),
+            source: String(raw.source || "subject"),
+            n_parcels: parcels.length,
+            parcels,
+            vertexLabels: vLabels,
+            faceLabels: fLabels,
+          };
+          state.parcCache.set(parsed.id, parsed);
+        } else if (state.parcCache.has(String(raw.id))) {
+          parsed = state.parcCache.get(String(raw.id));
+        }
+
+        if (parsed) {
+          state.parcellation = parsed;
+          state.selectedParcId = parsed.id;
+          buildParcBorderPairs(parsed);
+          uploadParcellationToGL();
+          renderParcellationLutList();
+        }
+        if (typeof raw.enabled === "boolean") {
+          state.showParcellation = raw.enabled;
+        }
+        if (state.showParcellation && state.colorMode === "distortion") {
+          set2DColorModeRadio("curv");
+        }
+        updateParcellationUI();
+        updateHoverReadout();
+        request3DRender();
+        request2DRender();
+      }
+
+      function requestLoadParcellation(parcId, enableOverlay = true) {
+        if (!parcId) return;
+        state.selectedParcId = parcId;
+        if (enableOverlay) {
+          state.showParcellation = true;
+          if (state.colorMode === "distortion") {
+            set2DColorModeRadio("curv");
+          }
+        }
+        if (state.parcCache.has(parcId)) {
+          const cached = state.parcCache.get(parcId);
+          state.parcellation = cached;
+          buildParcBorderPairs(cached);
+          uploadParcellationToGL();
+          renderParcellationLutList();
+          updateParcellationUI();
+          updateHoverReadout();
+          request3DRender();
+          request2DRender();
+          sendAction({
+            action: "set_parcellation",
+            id: parcId,
+            enabled: state.showParcellation,
+          });
+          return;
+        }
+        state.parcLoading = true;
+        updateParcellationUI();
+        sendAction({
+          action: "load_parcellation",
+          id: parcId,
+          enabled: state.showParcellation,
+        });
       }
 
       /* ================================================================
@@ -3908,6 +4833,14 @@
             state.patch = msg.patch || state.patch;
             state.pendingWaypoints = [];
             state.pendingPatchWaypoints = [];
+            state.parcCache.clear();
+            state.parcellation = null;
+            state.parcBorderPairs = null;
+            state.parcellations = Array.isArray(msg.parcellations) ? msg.parcellations : [];
+            state.selectedParcId =
+              state.parcellations.length > 0 ? state.parcellations[0].id : "";
+            state.showParcellation = false;
+            buildFaceLookup();
             buildCoarseAdjacency();
             if (Array.isArray(msg.patch_presets) && msg.patch_presets.length > 0) {
               el.selPatchPreset.innerHTML = "";
@@ -3917,6 +4850,11 @@
                 opt.textContent = preset.name;
                 el.selPatchPreset.appendChild(opt);
               }
+            }
+            if (msg.parcellation && msg.parcellation.id) {
+              ingestParcellationPayload(msg.parcellation);
+            } else {
+              updateParcellationUI();
             }
             updatePendingUI();
             updatePatchUI();
@@ -3977,16 +4915,34 @@
             break;
           }
 
+          case "parcellation_updated": {
+            if (Array.isArray(msg.parcellations)) {
+              state.parcellations = msg.parcellations;
+            }
+            ingestParcellationPayload(msg.parcellation);
+            break;
+          }
+
           case "flatten_start": {
             state.optimizing = true;
             state.distortionPct = null;
             state.flippedMask = null;
             const af = msg.active_faces || [];
             const afArr = new Int32Array(af.length * 3);
+            const afBaseIdx = new Int32Array(af.length);
+            const actBaseMask = new Uint8Array(state.nCoarseFaces);
+            const fMap = state.faceLookup;
             const mask = new Uint8Array(state.nCoarseVerts);
             const activeList = [];
             for (let f = 0; f < af.length; f++) {
               const tri = af[f];
+              const bIdx = fMap ? fMap.get(faceKeySorted(tri[0], tri[1], tri[2])) : undefined;
+              if (bIdx !== undefined) {
+                afBaseIdx[f] = bIdx;
+                actBaseMask[bIdx] = 1;
+              } else {
+                afBaseIdx[f] = -1;
+              }
               for (let k = 0; k < 3; k++) {
                 const vi = tri[k];
                 afArr[f * 3 + k] = vi;
@@ -3997,6 +4953,8 @@
               }
             }
             state.activeFaces = afArr;
+            state.activeFaceBaseIdx = afBaseIdx;
+            state.activeBaseFaceMask = actBaseMask;
             state.activeVertMask = mask;
             state.activeVertList = activeList;
             view2d.needsRunFit = true;
@@ -4092,6 +5050,11 @@
 
           case "error": {
             state.optimizing = false;
+            if (state.parcLoading) {
+              state.parcLoading = false;
+              state.showParcellation = !!state.parcellation && state.showParcellation;
+              updateParcellationUI();
+            }
             setStatus("error", "Error", 0);
             showToast("Server Error", [msg.message || "Unknown error"], "error", 7000);
             break;
@@ -4262,6 +5225,56 @@
             auto_flatten: el.chkAutoFlatten.checked,
           });
         };
+
+        // --- FreeSurfer Parcellation (.annot / LUT) controls ---
+        el.chkShowParc.onchange = () => {
+          const wantOn = el.chkShowParc.checked;
+          if (!wantOn) {
+            state.showParcellation = false;
+            updateParcellationUI();
+            updateHoverReadout();
+            request3DRender();
+            request2DRender();
+            sendAction({ action: "toggle_parcellation", enabled: false });
+            return;
+          }
+          const targetId =
+            el.selParcellation.value ||
+            state.selectedParcId ||
+            (state.parcellations.length > 0 ? state.parcellations[0].id : "");
+          if (!targetId) {
+            el.chkShowParc.checked = false;
+            return;
+          }
+          requestLoadParcellation(targetId, true);
+        };
+
+        el.selParcellation.onchange = () => {
+          const targetId = el.selParcellation.value;
+          if (!targetId) return;
+          requestLoadParcellation(targetId, true);
+        };
+
+        el.rngParcOpacity.oninput = () => {
+          const pct = Number(el.rngParcOpacity.value) || 100;
+          state.parcOpacity = Math.max(0.15, Math.min(1.0, pct / 100));
+          el.lblParcOpacityVal.textContent = `${Math.round(state.parcOpacity * 100)}%`;
+          request3DRender();
+          request2DRender();
+        };
+
+        el.chkParcBorders.onchange = () => {
+          state.showParcBorders = el.chkParcBorders.checked;
+          request3DRender();
+          request2DRender();
+        };
+
+        el.parcLutDetails.addEventListener("toggle", () => {
+          if (el.parcLutDetails.open) {
+            lastHighlightedParcelId = -2;
+            updateHoverReadout();
+          }
+        });
 
         // --- Selected Cut Editor controls ---
         el.chkEditSnapMwall.onchange = () => {

@@ -89,6 +89,8 @@ class HealthHandler(tornado.web.RequestHandler):
                     "n_coarse_verts": int(eng.v_max),
                     "n_coarse_faces": int(eng.f_max),
                     "n_cuts": len(eng.cuts),
+                    "parcellation": eng.active_parcellation_id,
+                    "parcellation_enabled": bool(eng.parcellation_enabled),
                     "busy": self.state.is_busy,
                 }
             )
@@ -529,6 +531,45 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
             self.state.executor.submit(self._run_job, task)
             return
 
+        if mtype in ("load_parcellation", "set_parcellation", "toggle_parcellation"):
+            parc_name = (
+                msg.get("parcellation")
+                or msg.get("id")
+                or msg.get("name")
+            )
+            has_enabled = "enabled" in msg
+            enabled_val = bool(msg.get("enabled", True))
+            if mtype == "load_parcellation" and not parc_name:
+                self._safe_write(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": "load_parcellation requires 'id' or 'parcellation'.",
+                        }
+                    )
+                )
+                return
+
+            def task() -> None:
+                with self.state.lock:
+                    eng = self.state.engine
+                    if parc_name:
+                        payload = eng.load_parcellation(str(parc_name))
+                        if has_enabled and not enabled_val:
+                            payload = eng.set_parcellation_enabled(False)
+                    else:
+                        payload = eng.set_parcellation_enabled(enabled_val)
+                    self._emit_from_worker(
+                        {
+                            "type": "parcellation_updated",
+                            "parcellation": payload,
+                            "parcellations": eng.list_parcellations(),
+                        }
+                    )
+
+            self.state.executor.submit(self._run_job, task)
+            return
+
         if mtype == "export":
             out_dir = str(msg.get("out_dir") or self.state.export_dir)
 
@@ -585,6 +626,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--subjects-dir", default=None)
     parser.add_argument("--template-file", default=None)
+    parser.add_argument(
+        "--parcellation",
+        default=None,
+        help="FreeSurfer parcellation name (e.g. aparc, aparc.a2009s) or .annot path to preload",
+    )
     parser.add_argument("--hemi", default="lh", choices=["lh", "rh"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -609,6 +655,7 @@ async def _serve(
     export_dir: str | None = None,
     open_browser: bool = True,
     template_path: str | None = None,
+    parcellation: str | None = None,
 ) -> None:
     print(f"Initializing RealtimeFlattenEngine ({subject_dir}, {hemi})...")
     engine = RealtimeFlattenEngine(
@@ -617,6 +664,7 @@ async def _serve(
         subjects_dir=subjects_dir,
         target_coarse_faces=target_faces,
         template_path=template_path,
+        parcellation=parcellation,
     )
     out_dir = export_dir or str(
         Path(tempfile.gettempdir())
@@ -648,6 +696,7 @@ def run_gui_server(
     export_dir: str | None = None,
     open_browser: bool = True,
     template_path: str | None = None,
+    parcellation: str | None = None,
 ) -> int:
     """Launch the interactive cut-and-flatten web server."""
     try:
@@ -662,6 +711,7 @@ def run_gui_server(
                 export_dir=export_dir,
                 open_browser=open_browser,
                 template_path=template_path,
+                parcellation=parcellation,
             )
         )
     except KeyboardInterrupt:
@@ -681,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         export_dir=args.export_dir,
         open_browser=not args.no_browser,
         template_path=args.template_file,
+        parcellation=args.parcellation,
     )
 
 

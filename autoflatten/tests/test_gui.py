@@ -12,9 +12,35 @@ import numpy as np
 import pytest
 
 from autoflatten.cli import main as cli_main
-from autoflatten.freesurfer import extract_patch_faces, read_patch
+from autoflatten.freesurfer import DESIKAN_KILLIANY_LUT, extract_patch_faces, read_patch
 from autoflatten.gui.engine import RealtimeFlattenEngine
 from autoflatten.gui.server import make_app
+
+
+def _write_synthetic_annot(
+    annot_path: Path,
+    pts: np.ndarray,
+    mwall_idx: np.ndarray,
+    region_names: list[str],
+) -> None:
+    """Write a synthetic FreeSurfer .annot partitioning cortex into latitude bands."""
+    n_v = len(pts)
+    ctab = [[25, 5, 25, 0, 0]]
+    names = ["unknown"]
+    for nm in region_names:
+        r, g, b = DESIKAN_KILLIANY_LUT.get(nm, (140, 200, 90))
+        ctab.append([r, g, b, 0, 0])
+        names.append(nm)
+    ctab_arr = np.asarray(ctab, dtype=np.int32)
+
+    z = pts[:, 2]
+    z_min, z_max = float(z.min()), float(z.max())
+    bins = np.linspace(z_min, z_max + 1e-6, len(region_names) + 1)
+    band = np.clip(np.digitize(z, bins) - 1, 0, len(region_names) - 1)
+    labels = (band + 1).astype(np.int32)
+    if len(mwall_idx) > 0:
+        labels[np.asarray(mwall_idx, dtype=np.int64)] = 0
+    nib.freesurfer.write_annot(str(annot_path), labels, ctab_arr, names)
 
 
 def _make_icosphere(subdivisions: int = 3, radius: float = 60.0):
@@ -174,6 +200,28 @@ def _build_synthetic_subject(
     tpl = {f"{hemi}_mwall": mwall_idx.tolist(), **cuts}
     tpl_path = tmp_path / f"template_{hemi}.json"
     tpl_path.write_text(json.dumps(tpl, indent=2))
+
+    # Write subject-native aparc & aparc.a2009s + fsaverage-only aparc.DKTatlas
+    _write_synthetic_annot(
+        label_dir / f"{hemi}.aparc.annot",
+        pts_inf,
+        mwall_idx,
+        ["cuneus", "pericalcarine", "lingual", "fusiform", "superiortemporal"],
+    )
+    _write_synthetic_annot(
+        label_dir / f"{hemi}.aparc.a2009s.annot",
+        pts_inf,
+        mwall_idx,
+        ["cuneus", "lingual", "insula"],
+    )
+    fsavg_label_dir = subjects_dir / "fsaverage" / "label"
+    fsavg_label_dir.mkdir(parents=True, exist_ok=True)
+    _write_synthetic_annot(
+        fsavg_label_dir / f"{hemi}.aparc.DKTatlas.annot",
+        pts_sph,
+        mwall_idx,
+        ["cuneus", "pericalcarine", "insula"],
+    )
     return subjects_dir, sub_dir, tpl_path, tpl
 
 
@@ -348,6 +396,82 @@ def test_gui_engine_cuts_subpatches_and_draw_cut_regression(tmp_path):
     assert b_pat_inv["n_coarse"] > b_pat["n_coarse"]
 
 
+def test_gui_parcellation_discovery_lut_and_projection(tmp_path):
+    """Test aparc discovery, LUT colors, toggle, decimation projection, and fsaverage fallback."""
+    subjects_dir, sub_dir, tpl_path, tpl = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=700,
+        template_path=str(tpl_path),
+    )
+
+    avail = eng.list_parcellations()
+    avail_ids = [p["id"] for p in avail]
+    assert avail_ids[0] == "aparc"
+    assert "aparc.a2009s" in avail_ids
+    assert "aparc.DKTatlas" in avail_ids
+    dkt_meta = next(p for p in avail if p["id"] == "aparc.DKTatlas")
+    assert dkt_meta["source"] == "fsaverage"
+    assert eng.get_parcellation_payload() is None
+
+    # Load subject-native aparc and verify exact FreeSurfer LUT colors & coarse projection
+    aparc = eng.load_parcellation("aparc")
+    assert aparc["id"] == "aparc"
+    assert aparc["enabled"] is True
+    assert aparc["source"] == "subject"
+    assert len(aparc["vertex_labels"]) == eng.v_max
+    assert len(aparc["face_labels"]) == eng.f_max
+    by_name = {p["name"]: p for p in aparc["parcels"]}
+    assert by_name["pericalcarine"]["rgb"] == list(DESIKAN_KILLIANY_LUT["pericalcarine"])
+    assert by_name["cuneus"]["rgb"] == list(DESIKAN_KILLIANY_LUT["cuneus"])
+    assert by_name["lingual"]["rgb"] == list(DESIKAN_KILLIANY_LUT["lingual"])
+
+    # Toggle off and back on
+    off_state = eng.set_parcellation_enabled(False)
+    assert off_state["enabled"] is False
+    on_state = eng.set_parcellation_enabled(True)
+    assert on_state["enabled"] is True
+    assert on_state["id"] == "aparc"
+
+    # Load fsaverage-projected parcellation via sphere.reg KDTree
+    dkt = eng.load_parcellation("aparc.DKTatlas")
+    assert dkt["id"] == "aparc.DKTatlas"
+    assert dkt["source"] == "fsaverage"
+    assert dkt["enabled"] is True
+    assert any(v >= 0 for v in dkt["vertex_labels"])
+    assert any(f >= 0 for f in dkt["face_labels"])
+
+    # Load custom external .annot path & verify startup preload option
+    ext_annot = tmp_path / "lh.custom_vis.annot"
+    _write_synthetic_annot(
+        ext_annot,
+        eng.pts_inf,
+        np.asarray(tpl["lh_mwall"], dtype=np.int64),
+        ["pericalcarine", "fusiform"],
+    )
+    ext_loaded = eng.load_parcellation(str(ext_annot))
+    assert ext_loaded["id"] == "custom_vis"
+    assert ext_loaded["source"] == "file"
+
+    eng_pre = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=700,
+        template_path=str(tpl_path),
+        parcellation="aparc",
+    )
+    init_p = eng_pre.get_init_payload()
+    assert init_p["parcellation"] is not None
+    assert init_p["parcellation"]["id"] == "aparc"
+    assert init_p["parcellation"]["enabled"] is True
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        eng.load_parcellation("nonexistent_atlas")
+
+
 def test_gui_server_http_and_websocket(tmp_path):
     """Exercise Tornado HTTP endpoints and interactive WebSocket commands."""
     tornado_hc = pytest.importorskip("tornado.httpclient")
@@ -378,6 +502,8 @@ def test_gui_server_http_and_websocket(tmp_path):
             idx_resp = await http_client.fetch(f"http://127.0.0.1:{port}/")
             assert idx_resp.code == 200
             assert b"AutoFlatten Interactive Studio" in idx_resp.body
+            assert b"selParcellation" in idx_resp.body
+            assert b"chkShowParc" in idx_resp.body
 
             hlth_resp = await http_client.fetch(f"http://127.0.0.1:{port}/api/health")
             assert hlth_resp.code == 200
@@ -401,9 +527,35 @@ def test_gui_server_http_and_websocket(tmp_path):
             init_msg = await _recv()
             assert init_msg["type"] == "init_mesh"
             assert init_msg["mwall"]["excluded"] is True
+            assert any(p["id"] == "aparc" for p in init_msg["parcellations"])
+            assert init_msg["parcellation"] is None
 
             await ws.write_message(json.dumps({"action": "ping"}))
             assert (await _recv())["type"] == "pong"
+
+            # Load aparc parcellation, switch to aparc.a2009s, and toggle off/on
+            await ws.write_message(
+                json.dumps({"action": "load_parcellation", "id": "aparc"})
+            )
+            parc_msg = await _recv()
+            assert parc_msg["type"] == "parcellation_updated"
+            assert parc_msg["parcellation"]["id"] == "aparc"
+            assert parc_msg["parcellation"]["enabled"] is True
+            assert len(parc_msg["parcellation"]["face_labels"]) == eng.f_max
+
+            await ws.write_message(
+                json.dumps({"action": "load_parcellation", "id": "aparc.a2009s"})
+            )
+            parc_msg2 = await _recv()
+            assert parc_msg2["type"] == "parcellation_updated"
+            assert parc_msg2["parcellation"]["id"] == "aparc.a2009s"
+
+            await ws.write_message(
+                json.dumps({"action": "toggle_parcellation", "enabled": False})
+            )
+            parc_off = await _recv()
+            assert parc_off["type"] == "parcellation_updated"
+            assert parc_off["parcellation"]["enabled"] is False
 
             await ws.write_message(json.dumps({"action": "load_template", "auto_flatten": True}))
             assert (await _recv())["type"] == "cuts_updated"
@@ -491,6 +643,8 @@ def test_gui_cli_subcommand(tmp_path):
                 "12000",
                 "--template-file",
                 str(tpl_path),
+                "--parcellation",
+                "aparc",
                 "--no-browser",
             ],
         ):
@@ -504,3 +658,4 @@ def test_gui_cli_subcommand(tmp_path):
     assert kwargs["target_faces"] == 12000
     assert kwargs["open_browser"] is False
     assert kwargs["template_path"] == str(tpl_path)
+    assert kwargs["parcellation"] == "aparc"
