@@ -13,7 +13,9 @@ with:
 
 from __future__ import annotations
 
+import base64
 import os
+import struct
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -99,6 +101,8 @@ _PARCELLATION_PRIORITY: dict[str, int] = {
     "aparc.DKTatlas40": 2,
     "aparc.a2009s": 3,
 }
+
+_SHARED_MULTI_STEP_FNS: dict[tuple[int, int], Any] = {}
 
 RESOLUTION_PRESETS: list[dict[str, Any]] = [
     {
@@ -454,7 +458,13 @@ class RealtimeFlattenEngine:
                 nib.freesurfer.read_morph_data(str(curv_path)), dtype=np.float64
             )
         else:
-            self.curv = np.zeros(len(self.pts_inf), dtype=np.float64)
+            wm_curv_src = surf_dir / f"{hemi}.smoothwm"
+            if wm_curv_src.exists():
+                pts_curv_src, _ = read_surface(str(wm_curv_src))
+                pts_curv_arr = np.asarray(pts_curv_src, dtype=np.float64)
+            else:
+                pts_curv_arr = self.pts_fid
+            self.curv = self._estimate_curvature_from_surface(pts_curv_arr, self.polys)
 
         # Resolve sphere.reg paths & medial wall vertices
         self._src_sphere: np.ndarray | None = None
@@ -533,6 +543,7 @@ class RealtimeFlattenEngine:
         self._custom_cut_counter = 0
         self.last_uv: np.ndarray | None = None
         self._last_sub_to_base: np.ndarray | None = None
+        self._last_flatten_cache: dict[str, Any] | None = None
         self._cut_removed_since_flatten = False
 
         # Active sub-patch selection state (None = full hemisphere)
@@ -540,9 +551,12 @@ class RealtimeFlattenEngine:
         self.patch_preset_id: str | None = "full"
         self.patch_name: str = "Full Hemisphere"
         self.patch_seed_coarse: int | None = None
+        self.patch_seed_fine: int | None = None
         self.patch_radius_mm: float | None = None
         self.patch_boundary_waypoints: list[int] = []
+        self.patch_boundary_waypoints_fine: list[int] = []
         self.patch_boundary_path_coarse: np.ndarray = np.array([], dtype=np.int64)
+        self.patch_boundary_path_fine: np.ndarray = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall: bool = True
         self.patch_invert: bool = False
         self.apply_cuts_in_subpatch: bool = False
@@ -574,6 +588,36 @@ class RealtimeFlattenEngine:
             n_arr = -n_arr
         n_len = np.linalg.norm(n_arr, axis=1, keepdims=True)
         return np.where(n_len > 1e-12, n_arr / np.maximum(n_len, 1e-12), 0.0)
+
+    @classmethod
+    def _estimate_curvature_from_surface(
+        cls, pts: np.ndarray, tris: np.ndarray
+    ) -> np.ndarray:
+        """Estimate FreeSurfer-convention sulcal/gyral curvature when ``.curv`` is absent."""
+        n_v = len(pts)
+        if n_v == 0 or len(tris) == 0:
+            return np.zeros(n_v, dtype=np.float64)
+        normals = cls._compute_outward_normals(pts, tris)
+        e0 = tris[:, 0]
+        e1 = tris[:, 1]
+        e2 = tris[:, 2]
+        src = np.concatenate([e0, e1, e1, e2, e2, e0])
+        dst = np.concatenate([e1, e0, e2, e1, e0, e2])
+        deg = np.maximum(np.bincount(src, minlength=n_v), 1).astype(np.float64)
+        avg_nb = np.column_stack(
+            [
+                np.bincount(src, weights=pts[dst, k], minlength=n_v) / deg
+                for k in range(3)
+            ]
+        )
+        h = np.sum((avg_nb - pts) * normals, axis=1)
+        for _ in range(8):
+            h = 0.5 * h + 0.5 * (np.bincount(src, weights=h[dst], minlength=n_v) / deg)
+        h = h - np.median(h)
+        scale = float(np.percentile(np.abs(h), 90))
+        if scale > 1e-9:
+            h = np.clip(h * (0.24 / scale), -0.6, 0.6)
+        return np.ascontiguousarray(h, dtype=np.float64)
 
     def _activate_coarse_level(self, target_coarse_faces: int) -> None:
         """Build or restore a cached decimated coarse mesh + fixed-shape XLA solver."""
@@ -653,7 +697,19 @@ class RealtimeFlattenEngine:
 
         self.v_max = len(self.v_base_fid)
         self.f_max = len(self.f_base)
+        if self.v_max <= 1024:
+            self.v_cap = max(256, ((self.v_max + 255) // 256) * 256)
+        else:
+            self.v_cap = ((self.v_max + 2047) // 2048) * 2048
+        if self.f_max <= 2048:
+            self.f_cap = max(512, ((self.f_max + 511) // 512) * 512)
+        else:
+            self.f_cap = ((self.f_max + 4095) // 4096) * 4096
         self.e_max = self.v_max * self.k_ring * self.n_neighbors
+        self.e_cap = self.v_cap * self.k_ring * self.n_neighbors
+        self.fine_to_coarse_idx = self._query_active_coarse_inf(self.pts_inf).astype(
+            np.int32
+        )
         self._multi_step_fn = self._build_fixed_shape_xla()
         self._warmup_xla()
 
@@ -661,6 +717,7 @@ class RealtimeFlattenEngine:
             "v_base_fid",
             "f_base",
             "coarse_to_full_idx",
+            "fine_to_coarse_idx",
             "_mwall_coarse_mask",
             "inf_center",
             "v_base_inf",
@@ -675,6 +732,9 @@ class RealtimeFlattenEngine:
             "v_max",
             "f_max",
             "e_max",
+            "v_cap",
+            "f_cap",
+            "e_cap",
             "_multi_step_fn",
         )
         self._resolution_cache[tf] = {k: getattr(self, k) for k in cache_keys}
@@ -709,53 +769,68 @@ class RealtimeFlattenEngine:
             return {
                 **self.get_init_payload(),
                 "type": "mesh_reloaded",
+                "hemi": self.hemi,
                 "switch_ms": 0.0,
             }
 
         old_c2f = self.coarse_to_full_idx
         old_v_max = self.v_max
+        n_fine_total = len(self.pts_inf)
         saved_cut_wps_fine: list[list[int]] = []
         for cut in self.cuts:
-            wps_c = cut.get("waypoints_coarse", [])
-            saved_cut_wps_fine.append(
-                [int(old_c2f[int(w)]) for w in wps_c if 0 <= int(w) < old_v_max]
-            )
+            wps_f = cut.get("waypoints_fine")
+            if isinstance(wps_f, list) and len(wps_f) >= 2:
+                saved_cut_wps_fine.append(
+                    [int(f) for f in wps_f if 0 <= int(f) < n_fine_total]
+                )
+            else:
+                wps_c = cut.get("waypoints_coarse", [])
+                saved_cut_wps_fine.append(
+                    [int(old_c2f[int(w)]) for w in wps_c if 0 <= int(w) < old_v_max]
+                )
 
         old_seed_fine = (
-            int(old_c2f[self.patch_seed_coarse])
+            int(self.patch_seed_fine)
             if (
-                self.patch_seed_coarse is not None
-                and 0 <= self.patch_seed_coarse < old_v_max
+                self.patch_seed_fine is not None
+                and 0 <= int(self.patch_seed_fine) < n_fine_total
             )
-            else None
+            else (
+                int(old_c2f[self.patch_seed_coarse])
+                if (
+                    self.patch_seed_coarse is not None
+                    and 0 <= self.patch_seed_coarse < old_v_max
+                )
+                else None
+            )
         )
-        old_bnd_fine = [
-            int(old_c2f[int(w)])
-            for w in self.patch_boundary_waypoints
-            if 0 <= int(w) < old_v_max
-        ]
+        old_bnd_fine = (
+            [int(f) for f in self.patch_boundary_waypoints_fine if 0 <= int(f) < n_fine_total]
+            if self.patch_boundary_waypoints_fine
+            else [
+                int(old_c2f[int(w)])
+                for w in self.patch_boundary_waypoints
+                if 0 <= int(w) < old_v_max
+            ]
+        )
         old_parc_id = self.active_parcellation_id
         old_parc_enabled = self.parcellation_enabled
 
         self._activate_coarse_level(tf)
         self.last_uv = None
         self._last_sub_to_base = None
+        self._last_flatten_cache = None
         self._cut_removed_since_flatten = True
         self._parcellation_cache.clear()
 
         if self.patch_fine_mask is not None:
             if old_seed_fine is not None:
-                self.patch_seed_coarse = int(
-                    self._query_active_coarse_inf(
-                        self.pts_inf[old_seed_fine : old_seed_fine + 1]
-                    )[0]
-                )
+                self.patch_seed_fine = old_seed_fine
+                self.patch_seed_coarse = int(self.fine_to_coarse_idx[old_seed_fine])
             if old_bnd_fine:
+                self.patch_boundary_waypoints_fine = list(old_bnd_fine)
                 self.patch_boundary_waypoints = [
-                    int(x)
-                    for x in self._query_active_coarse_inf(
-                        self.pts_inf[old_bnd_fine]
-                    ).tolist()
+                    int(self.fine_to_coarse_idx[f]) for f in old_bnd_fine
                 ]
             fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
                 self.patch_fine_mask,
@@ -772,26 +847,25 @@ class RealtimeFlattenEngine:
         for cut, fine_wps in zip(self.cuts, saved_cut_wps_fine):
             rerouted = False
             if (cut["source"] == "custom" or cut.get("edited")) and len(fine_wps) >= 2:
-                mapped_c = self._query_active_coarse_inf(
-                    self.pts_inf[fine_wps]
-                ).tolist()
-                dedup_wps: list[int] = []
-                for w in mapped_c:
-                    wi = int(w)
-                    if not dedup_wps or dedup_wps[-1] != wi:
-                        dedup_wps.append(wi)
-                if len(dedup_wps) >= 2:
-                    try:
-                        wp_clean, fine_idx, coarse_idx, _ = self._route_fine_waypoints(
-                            dedup_wps,
-                            snap_to_mwall=bool(cut.get("snap_to_mwall", False)),
-                        )
-                        cut["waypoints_coarse"] = wp_clean
-                        cut["fine_indices"] = fine_idx
-                        cut["coarse_indices"] = coarse_idx
-                        rerouted = True
-                    except ValueError:
-                        rerouted = False
+                try:
+                    (
+                        wp_clean,
+                        wp_fine_clean,
+                        fine_idx,
+                        coarse_idx,
+                        _,
+                    ) = self._route_fine_waypoints(
+                        waypoints_fine=fine_wps,
+                        snap_to_mwall=bool(cut.get("snap_to_mwall", False)),
+                    )
+                    cut["waypoints_coarse"] = wp_clean
+                    cut["waypoints_fine"] = wp_fine_clean
+                    cut["fine_indices"] = fine_idx
+                    cut["fine_path"] = fine_idx
+                    cut["coarse_indices"] = coarse_idx
+                    rerouted = True
+                except ValueError:
+                    rerouted = False
             if not rerouted:
                 coarse_raw = self._project_unordered_cut_to_coarse(
                     cut["fine_indices"]
@@ -801,6 +875,12 @@ class RealtimeFlattenEngine:
                 )
                 cut["coarse_indices"] = coarse_verts
                 cut["waypoints_coarse"] = wps
+                if "fine_path" not in cut or "waypoints_fine" not in cut:
+                    f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
+                        cut["fine_indices"]
+                    )
+                    cut["fine_path"] = f_spine
+                    cut["waypoints_fine"] = f_wps
                 if not cut.get("edited") and cut["source"] != "custom":
                     cut["snap_to_mwall"] = snap_mw
 
@@ -812,6 +892,7 @@ class RealtimeFlattenEngine:
         return {
             **self.get_init_payload(),
             "type": "mesh_reloaded",
+            "hemi": self.hemi,
             "switch_ms": float(round(switch_ms, 2)),
         }
 
@@ -861,6 +942,11 @@ class RealtimeFlattenEngine:
         return np.array([], dtype=np.int64)
 
     def _build_fixed_shape_xla(self):
+        cache_key = (int(self.n_coarse_steps), int(self.cap_deg))
+        existing = _SHARED_MULTI_STEP_FNS.get(cache_key)
+        if existing is not None:
+            return existing
+
         n_coarse_steps = self.n_coarse_steps
 
         @jax.jit
@@ -998,19 +1084,24 @@ class RealtimeFlattenEngine:
                 ),
             )
 
+        _SHARED_MULTI_STEP_FNS[cache_key] = multi_step_fixed
         return multi_step_fixed
 
     def _warmup_xla(self) -> None:
-        dummy_uv = jnp.zeros((self.v_max, 2), dtype=jnp.float32)
-        dummy_f = jnp.asarray(self.f_base, dtype=jnp.int32)
-        dummy_fa = jnp.ones(self.f_max, dtype=jnp.float32)
-        dummy_eu = jnp.zeros(self.e_max, dtype=jnp.int32)
-        dummy_ev = jnp.zeros(self.e_max, dtype=jnp.int32)
-        dummy_et = jnp.zeros(self.e_max, dtype=jnp.float32)
-        dummy_ew = jnp.zeros(self.e_max, dtype=jnp.float32)
-        dummy_bn = jnp.zeros((self.v_max, self.cap_deg), dtype=jnp.int32)
-        dummy_bm = jnp.zeros((self.v_max, self.cap_deg), dtype=jnp.bool_)
-        dummy_sc = jnp.ones(self.v_max, dtype=jnp.float32)
+        dummy_uv = jnp.zeros((self.v_cap, 2), dtype=jnp.float32)
+        faces_pad = np.zeros((self.f_cap, 3), dtype=np.int32)
+        faces_pad[: self.f_max] = self.f_base
+        dummy_f = jnp.asarray(faces_pad, dtype=jnp.int32)
+        fa_pad = np.zeros(self.f_cap, dtype=jnp.float32)
+        fa_pad[: self.f_max] = 1.0
+        dummy_fa = jnp.asarray(fa_pad, dtype=jnp.float32)
+        dummy_eu = jnp.zeros(self.e_cap, dtype=jnp.int32)
+        dummy_ev = jnp.zeros(self.e_cap, dtype=jnp.int32)
+        dummy_et = jnp.zeros(self.e_cap, dtype=jnp.float32)
+        dummy_ew = jnp.zeros(self.e_cap, dtype=jnp.float32)
+        dummy_bn = jnp.zeros((self.v_cap, self.cap_deg), dtype=jnp.int32)
+        dummy_bm = jnp.zeros((self.v_cap, self.cap_deg), dtype=jnp.bool_)
+        dummy_sc = jnp.ones(self.v_cap, dtype=jnp.float32)
         self._multi_step_fn(
             dummy_uv,
             dummy_f,
@@ -1030,6 +1121,48 @@ class RealtimeFlattenEngine:
             jnp.int32(1),
             jnp.float32(0.2),
         )[0].block_until_ready()
+
+    def pack_fine_mesh_binary(self) -> bytes:
+        """Pack native full-resolution 3D surface geometry and index maps into binary."""
+        n_fine = int(len(self.pts_inf))
+        n_faces = int(len(self.polys))
+        n_coarse = int(self.v_max)
+        n_mw_border = int(len(self.mwall_border_fine))
+        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+
+        header = struct.pack(
+            "<4s7I",
+            b"AFM1",
+            n_fine,
+            n_faces,
+            n_coarse,
+            n_mw_border,
+            hemi_code,
+            0,
+            0,
+        )
+        verts_f32 = np.ascontiguousarray(
+            self.pts_inf - self.inf_center, dtype="<f4"
+        )
+        faces_u32 = np.ascontiguousarray(self.polys, dtype="<u4")
+        curv_f32 = np.ascontiguousarray(self.curv, dtype="<f4")
+        f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
+        c2f_i32 = np.ascontiguousarray(self.coarse_to_full_idx, dtype="<i4")
+        mwb_u32 = np.ascontiguousarray(self.mwall_border_fine, dtype="<u4")
+        mwm_u8 = np.ascontiguousarray(self._mwall_mask, dtype=np.uint8)
+
+        return b"".join(
+            [
+                header,
+                verts_f32.tobytes(),
+                faces_u32.tobytes(),
+                curv_f32.tobytes(),
+                f2c_i32.tobytes(),
+                c2f_i32.tobytes(),
+                mwb_u32.tobytes(),
+                mwm_u8.tobytes(),
+            ]
+        )
 
     def _query_active_coarse_inf(self, pts_inf_sub: np.ndarray) -> np.ndarray:
         """Map fine inflated points to coarse vertex indices (avoiding excluded mwall)."""
@@ -1320,20 +1453,117 @@ class RealtimeFlattenEngine:
                 waypoints.append(int(spine[-1]))
         return np.asarray(spine, dtype=np.int64), waypoints, snap_to_mwall
 
+    def _extract_ordered_fine_spine_and_waypoints(
+        self, fine_verts: np.ndarray, n_waypoints: int = 5
+    ) -> tuple[np.ndarray, list[int], bool]:
+        """Extract a clean 1D chordless fine-mesh spine and editable control handles."""
+        verts = np.unique(np.asarray(fine_verts, dtype=np.int64))
+        if len(verts) == 0:
+            return verts, [], False
+        if len(verts) == 1:
+            return verts, [int(verts[0])], False
+
+        sub_all = self.fine_inf_csr[verts][:, verts]
+        n_comp, comp_labels = csgraph.connected_components(sub_all, directed=False)
+        if n_comp > 1:
+            main_cid = int(np.argmax(np.bincount(comp_labels)))
+            main_verts = verts[comp_labels == main_cid]
+        else:
+            main_verts = verts
+
+        snap_to_mwall = False
+        anchor_mwall = None
+        if self._mwall_border_tree is not None and len(self.mwall_border_fine) > 0:
+            dists_mw, nn_mw = self._mwall_border_tree.query(self.pts_inf[main_verts])
+            start_local = int(np.argmin(dists_mw))
+            if float(dists_mw[start_local]) <= 12.0:
+                snap_to_mwall = True
+                anchor_mwall = int(self.mwall_border_fine[int(nn_mw[start_local])])
+        else:
+            start_local = int(np.argmax(self.pts_inf[main_verts, 1]))
+
+        sub_csr = self.fine_inf_csr[main_verts][:, main_verts]
+        dists, preds = csgraph.dijkstra(
+            sub_csr, directed=False, indices=start_local, return_predecessors=True
+        )
+        finite = np.isfinite(dists)
+        if not np.any(finite):
+            w_idx = np.linspace(
+                0, len(main_verts) - 1, min(n_waypoints, len(main_verts)), dtype=int
+            )
+            return main_verts, [int(main_verts[i]) for i in w_idx], snap_to_mwall
+
+        end_local = int(np.argmax(np.where(finite, dists, -1.0)))
+        spine_local: list[int] = []
+        cur = end_local
+        guard = 0
+        while cur >= 0 and guard <= len(main_verts):
+            spine_local.append(cur)
+            if cur == start_local:
+                break
+            cur = int(preds[cur])
+            guard += 1
+        spine_local.reverse()
+
+        spine = [int(main_verts[i]) for i in spine_local]
+        if anchor_mwall is not None:
+            if anchor_mwall == spine[-1] and len(spine) >= 2:
+                spine.reverse()
+            elif anchor_mwall not in set(spine):
+                bridge = self._shortest_straight_path_inf(
+                    anchor_mwall, spine[0], coarse=False, avoid_mwall=self.exclude_mwall
+                )
+                if bridge and len(bridge) >= 2:
+                    spine_set = set(spine)
+                    prefix = [v for v in bridge[:-1] if v not in spine_set]
+                    spine = prefix + spine
+        spine = _make_chordless_simple_path(spine, self.fine_inf_csr)
+
+        k = max(2, min(int(n_waypoints), len(spine)))
+        if len(spine) == 1:
+            waypoints = [spine[0], spine[0]]
+        else:
+            sample_pos = np.linspace(0, len(spine) - 1, k, dtype=int)
+            waypoints = []
+            for pos in sample_pos.tolist():
+                fv = int(spine[pos])
+                if not waypoints or waypoints[-1] != fv:
+                    waypoints.append(fv)
+            if len(waypoints) == 1:
+                waypoints.append(int(spine[-1]))
+        return np.asarray(spine, dtype=np.int64), waypoints, snap_to_mwall
+
     def _route_fine_waypoints(
-        self, waypoints_coarse: list[int], snap_to_mwall: bool
-    ) -> tuple[list[int], np.ndarray, np.ndarray, float]:
-        """Route straight, chordless fine and coarse paths from coarse waypoints."""
-        if len(waypoints_coarse) < 2:
-            raise ValueError("At least 2 coarse waypoints are required for a cut.")
-
+        self,
+        waypoints_coarse: list[int] | None = None,
+        snap_to_mwall: bool = True,
+        waypoints_fine: list[int] | None = None,
+    ) -> tuple[list[int], list[int], np.ndarray, np.ndarray, float]:
+        """Route straight, chordless fine and coarse paths from fine or coarse waypoints."""
         t0 = time.perf_counter()
-        wp_clean = [int(w) for w in waypoints_coarse]
-        for w in wp_clean:
-            if w < 0 or w >= self.v_max:
-                raise ValueError(f"Coarse waypoint {w} out of bounds [0, {self.v_max}).")
+        n_fine_total = len(self.pts_inf)
+        use_fine_input = waypoints_fine is not None and len(waypoints_fine) >= 2
 
-        fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
+        if use_fine_input:
+            assert waypoints_fine is not None
+            fine_waypoints = [int(f) for f in waypoints_fine]
+            for fv in fine_waypoints:
+                if fv < 0 or fv >= n_fine_total:
+                    raise ValueError(
+                        f"Fine waypoint {fv} out of bounds [0, {n_fine_total})."
+                    )
+            wp_clean = [int(self.fine_to_coarse_idx[fv]) for fv in fine_waypoints]
+        else:
+            if waypoints_coarse is None or len(waypoints_coarse) < 2:
+                raise ValueError("At least 2 waypoints are required for a cut.")
+            wp_clean = [int(w) for w in waypoints_coarse]
+            for w in wp_clean:
+                if w < 0 or w >= self.v_max:
+                    raise ValueError(
+                        f"Coarse waypoint {w} out of bounds [0, {self.v_max})."
+                    )
+            fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
+
         in_subpatch = (
             self.patch_coarse_mask is not None
             and self.patch_fine_mask is not None
@@ -1350,13 +1580,19 @@ class RealtimeFlattenEngine:
                     )
                     wp_clean[idx_w] = int(patch_c_idx[int(np.argmin(d_c))])
 
-            fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
+            if not use_fine_input:
+                fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
             for idx_f, fv in enumerate(fine_waypoints):
                 if not self.patch_fine_mask[fv] and len(patch_f_idx) > 0:
                     d_f = np.linalg.norm(
                         self.pts_inf[patch_f_idx] - self.pts_inf[fv], axis=1
                     )
                     fine_waypoints[idx_f] = int(patch_f_idx[int(np.argmin(d_f))])
+            if use_fine_input:
+                for idx_f, fv in enumerate(fine_waypoints):
+                    c_cand = int(self.fine_to_coarse_idx[fv])
+                    if self.patch_coarse_mask[c_cand]:
+                        wp_clean[idx_f] = c_cand
 
             if snap_to_mwall:
                 if len(self.patch_border_coarse) > 0:
@@ -1374,7 +1610,11 @@ class RealtimeFlattenEngine:
                             break
                     wp_clean[0] = chosen_c
 
-                anchor_pt = self.pts_inf[int(self.coarse_to_full_idx[wp_clean[0]])]
+                anchor_pt = (
+                    self.pts_inf[fine_waypoints[0]]
+                    if use_fine_input
+                    else self.pts_inf[int(self.coarse_to_full_idx[wp_clean[0]])]
+                )
                 if len(self.patch_border_fine) > 0:
                     d_bf = np.linalg.norm(
                         self.pts_inf[self.patch_border_fine] - anchor_pt, axis=1
@@ -1387,14 +1627,19 @@ class RealtimeFlattenEngine:
                             chosen_f = cand_f
                             break
                     fine_waypoints[0] = chosen_f
-                else:
+                elif not use_fine_input:
                     fine_waypoints[0] = int(self.coarse_to_full_idx[wp_clean[0]])
         elif snap_to_mwall and self._mwall_border_tree is not None:
             _, nn_idx = self._mwall_border_tree.query(self.pts_inf[fine_waypoints[0]])
             fine_waypoints[0] = int(self.mwall_border_fine[int(nn_idx)])
-            c0 = int(self._query_active_coarse_inf(self.pts_inf[fine_waypoints[0] : fine_waypoints[0] + 1])[0])
+            c0 = int(
+                self._query_active_coarse_inf(
+                    self.pts_inf[fine_waypoints[0] : fine_waypoints[0] + 1]
+                )[0]
+            )
             wp_clean[0] = c0
-            fine_waypoints[0] = int(self.coarse_to_full_idx[c0])
+            if not use_fine_input:
+                fine_waypoints[0] = int(self.coarse_to_full_idx[c0])
 
         fine_path: list[int] = []
         for src_v, dst_v in zip(fine_waypoints[:-1], fine_waypoints[1:]):
@@ -1414,46 +1659,68 @@ class RealtimeFlattenEngine:
             else:
                 fine_path.extend(seg[1:])
 
-        coarse_path: list[int] = []
-        for src_c, dst_c in zip(wp_clean[:-1], wp_clean[1:]):
-            seg_c = self._shortest_straight_path_inf(
-                src_c,
-                dst_c,
-                coarse=True,
-                avoid_mwall=self.exclude_mwall,
-                restrict_to_subpatch=in_subpatch,
-            )
-            if not seg_c:
-                raise ValueError(
-                    f"No coarse path found between vertices {src_c} and {dst_c}"
-                )
-            if not coarse_path:
-                coarse_path.extend(seg_c)
-            else:
-                coarse_path.extend(seg_c[1:])
-
-        # Erase any accidental cross-segment cycles cleanly
-        if len(wp_clean) > 2:
-            dedup_c: list[int] = []
-            seen_c: dict[int, int] = {}
-            for v in coarse_path:
-                if v in seen_c:
-                    keep = seen_c[v]
-                    for rem in dedup_c[keep + 1 :]:
-                        seen_c.pop(rem, None)
-                    del dedup_c[keep + 1 :]
+        if len(fine_waypoints) > 2:
+            dedup_f: list[int] = []
+            seen_f: dict[int, int] = {}
+            for v in fine_path:
+                if v in seen_f:
+                    keep = seen_f[v]
+                    for rem in dedup_f[keep + 1 :]:
+                        seen_f.pop(rem, None)
+                    del dedup_f[keep + 1 :]
                 else:
-                    seen_c[v] = len(dedup_c)
-                    dedup_c.append(v)
-            coarse_path = dedup_c
+                    seen_f[v] = len(dedup_f)
+                    dedup_f.append(v)
+            fine_path = dedup_f
 
         fine_indices = np.asarray(fine_path, dtype=np.int64)
+        if use_fine_input:
+            coarse_proj = self._project_ordered_path_to_coarse(fine_indices)
+            coarse_path = _make_chordless_simple_path(
+                coarse_proj.tolist(), self.coarse_inf_csr
+            )
+        else:
+            coarse_path = []
+            for src_c, dst_c in zip(wp_clean[:-1], wp_clean[1:]):
+                seg_c = self._shortest_straight_path_inf(
+                    src_c,
+                    dst_c,
+                    coarse=True,
+                    avoid_mwall=self.exclude_mwall,
+                    restrict_to_subpatch=in_subpatch,
+                )
+                if not seg_c:
+                    raise ValueError(
+                        f"No coarse path found between vertices {src_c} and {dst_c}"
+                    )
+                if not coarse_path:
+                    coarse_path.extend(seg_c)
+                else:
+                    coarse_path.extend(seg_c[1:])
+
+            if len(wp_clean) > 2:
+                dedup_c: list[int] = []
+                seen_c: dict[int, int] = {}
+                for v in coarse_path:
+                    if v in seen_c:
+                        keep = seen_c[v]
+                        for rem in dedup_c[keep + 1 :]:
+                            seen_c.pop(rem, None)
+                        del dedup_c[keep + 1 :]
+                    else:
+                        seen_c[v] = len(dedup_c)
+                        dedup_c.append(v)
+                coarse_path = dedup_c
+
         coarse_indices = np.asarray(coarse_path, dtype=np.int64)
         route_ms = (time.perf_counter() - t0) * 1000.0
-        return wp_clean, fine_indices, coarse_indices, route_ms
+        return wp_clean, fine_waypoints, fine_indices, coarse_indices, route_ms
 
     @staticmethod
     def _serialize_cut(cut: dict[str, Any]) -> dict[str, Any]:
+        fine_path = cut.get("fine_path")
+        if fine_path is None:
+            fine_path = cut["fine_indices"]
         return {
             "id": cut["id"],
             "name": cut["name"],
@@ -1463,6 +1730,8 @@ class RealtimeFlattenEngine:
             "n_fine": int(len(cut["fine_indices"])),
             "coarse_indices": [int(x) for x in cut["coarse_indices"]],
             "waypoints_coarse": [int(x) for x in cut.get("waypoints_coarse", [])],
+            "fine_path": [int(x) for x in fine_path],
+            "waypoints_fine": [int(x) for x in cut.get("waypoints_fine", [])],
             "snap_to_mwall": bool(cut.get("snap_to_mwall", False)),
         }
 
@@ -1478,6 +1747,7 @@ class RealtimeFlattenEngine:
             "n_coarse": int(np.sum(self._mwall_coarse_mask)),
             "coarse_indices": np.flatnonzero(self._mwall_coarse_mask).astype(int).tolist(),
             "border_coarse": self.mwall_border_coarse.astype(int).tolist(),
+            "border_fine": self.mwall_border_fine.astype(int).tolist(),
         }
 
     def set_medial_wall(self, excluded: bool) -> dict[str, Any]:
@@ -1485,6 +1755,7 @@ class RealtimeFlattenEngine:
         new_val = bool(excluded)
         if self.exclude_mwall != new_val:
             self.exclude_mwall = new_val
+            self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
             # Re-evaluate active sub-patch mask under updated medial-wall exclusion
             if self.patch_mode == "preset" and self.patch_preset_id:
@@ -1511,25 +1782,33 @@ class RealtimeFlattenEngine:
     def get_patch_payload(self) -> dict[str, Any]:
         """Serialize the active region / sub-patch configuration and masks."""
         is_subpatch = self.patch_coarse_mask is not None
+        n_fine_total = int(len(self.pts_inf))
         if is_subpatch:
             disp_mask = self.patch_coarse_mask.astype(int).tolist()
             n_coarse = int(np.sum(self.patch_coarse_mask))
-            n_fine = (
-                int(np.sum(self.patch_fine_mask))
+            fine_bool = (
+                self.patch_fine_mask
                 if self.patch_fine_mask is not None
-                else 0
+                else np.ones(n_fine_total, dtype=bool)
             )
+            n_fine = int(np.sum(fine_bool))
             border_c = self.patch_border_coarse.astype(int).tolist()
+            border_f = self.patch_border_fine.astype(int).tolist()
+            fine_mask_b64: str | None = base64.b64encode(
+                np.packbits(fine_bool.astype(np.uint8)).tobytes()
+            ).decode("ascii")
         else:
             if self.exclude_mwall and np.any(self._mwall_coarse_mask):
                 disp_mask = (~self._mwall_coarse_mask).astype(int).tolist()
                 n_coarse = int(np.sum(~self._mwall_coarse_mask))
-                n_fine = int(len(self.pts_inf) - len(self.mwall))
+                n_fine = int(n_fine_total - len(self.mwall))
             else:
                 disp_mask = np.ones(self.v_max, dtype=int).tolist()
                 n_coarse = int(self.v_max)
-                n_fine = int(len(self.pts_inf))
+                n_fine = n_fine_total
             border_c = []
+            border_f = []
+            fine_mask_b64 = None
         return {
             "mode": self.patch_mode,
             "preset_id": self.patch_preset_id,
@@ -1541,20 +1820,32 @@ class RealtimeFlattenEngine:
                 if self.patch_seed_coarse is not None
                 else None
             ),
+            "seed_fine": (
+                int(self.patch_seed_fine)
+                if self.patch_seed_fine is not None
+                else None
+            ),
             "radius_mm": (
                 float(round(self.patch_radius_mm, 1))
                 if self.patch_radius_mm is not None
                 else None
             ),
             "boundary_waypoints": [int(x) for x in self.patch_boundary_waypoints],
+            "boundary_waypoints_fine": [
+                int(x) for x in self.patch_boundary_waypoints_fine
+            ],
             "boundary_path_coarse": [int(x) for x in self.patch_boundary_path_coarse],
+            "boundary_path_fine": [int(x) for x in self.patch_boundary_path_fine],
             "fence_to_mwall": bool(self.patch_fence_to_mwall),
             "invert": bool(self.patch_invert),
             "apply_cuts": bool(self.apply_cuts_in_subpatch),
             "n_coarse": n_coarse,
             "n_fine": n_fine,
+            "n_fine_total": n_fine_total,
             "coarse_mask": disp_mask,
             "border_coarse": border_c,
+            "border_fine": border_f,
+            "fine_mask_b64": fine_mask_b64,
         }
 
     def get_init_payload(self) -> dict[str, Any]:
@@ -1583,6 +1874,7 @@ class RealtimeFlattenEngine:
             ],
             "parcellations": self.list_parcellations(),
             "parcellation": self.get_parcellation_payload(),
+            "last_flatten": self._last_flatten_cache,
         }
 
     def _get_freesurfer_lut(self) -> dict[str, tuple[int, int, int]]:
@@ -1809,6 +2101,9 @@ class RealtimeFlattenEngine:
             vertex_labels, face_labels = self._project_fine_labels_to_coarse(
                 labels_fine
             )
+            fine_labels_b64 = base64.b64encode(
+                np.ascontiguousarray(labels_fine, dtype="<i2").tobytes()
+            ).decode("ascii")
             self._parcellation_cache[pid] = {
                 "id": pid,
                 "label": display_label,
@@ -1817,6 +2112,7 @@ class RealtimeFlattenEngine:
                 "parcels": parcels,
                 "vertex_labels": vertex_labels.astype(int).tolist(),
                 "face_labels": face_labels.astype(int).tolist(),
+                "fine_vertex_labels_b64": fine_labels_b64,
             }
 
         self.active_parcellation_id = pid
@@ -1902,6 +2198,9 @@ class RealtimeFlattenEngine:
             coarse_verts, waypoints, snap_mw = (
                 self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
             )
+            fine_spine, waypoints_fine, _ = (
+                self._extract_ordered_fine_spine_and_waypoints(fine_verts)
+            )
             template_cuts.append(
                 {
                     "id": f"template_{key}",
@@ -1910,13 +2209,16 @@ class RealtimeFlattenEngine:
                     "enabled": True,
                     "source": "template",
                     "fine_indices": fine_verts,
+                    "fine_path": fine_spine,
                     "coarse_indices": coarse_verts,
                     "waypoints_coarse": waypoints,
+                    "waypoints_fine": waypoints_fine,
                     "snap_to_mwall": snap_mw,
                 }
             )
 
         self.cuts = template_cuts + custom_cuts
+        self._last_flatten_cache = None
         return self.get_cuts_payload()
 
     def _candidate_cut_search_dirs(
@@ -1986,6 +2288,20 @@ class RealtimeFlattenEngine:
                         coarse_verts, wps, snap_mw = (
                             self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
                         )
+                        raw_f_path = raw_c.get("fine_path")
+                        raw_f_wps = raw_c.get("waypoints_fine")
+                        if (
+                            isinstance(raw_f_path, list)
+                            and len(raw_f_path) >= 2
+                            and isinstance(raw_f_wps, list)
+                            and len(raw_f_wps) >= 2
+                        ):
+                            f_spine = np.asarray(raw_f_path, dtype=np.int64)
+                            f_wps = [int(x) for x in raw_f_wps]
+                        else:
+                            f_spine, f_wps, _ = (
+                                self._extract_ordered_fine_spine_and_waypoints(f_idx)
+                            )
                         cid = str(raw_c.get("id") or f"saved_{idx_c + 1}")
                         restored.append(
                             {
@@ -1998,8 +2314,10 @@ class RealtimeFlattenEngine:
                                 "enabled": bool(raw_c.get("enabled", True)),
                                 "source": str(raw_c.get("source") or "saved"),
                                 "fine_indices": f_idx,
+                                "fine_path": f_spine,
                                 "coarse_indices": coarse_verts,
                                 "waypoints_coarse": wps,
+                                "waypoints_fine": f_wps,
                                 "snap_to_mwall": bool(
                                     raw_c.get("snap_to_mwall", snap_mw)
                                 ),
@@ -2007,6 +2325,7 @@ class RealtimeFlattenEngine:
                         )
                     if restored:
                         self.cuts = restored
+                        self._last_flatten_cache = None
                         self._cut_removed_since_flatten = True
                         return {
                             "cuts": self.get_cuts_payload(),
@@ -2049,6 +2368,9 @@ class RealtimeFlattenEngine:
                     coarse_verts, wps, snap_mw = (
                         self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
                     )
+                    f_spine, f_wps, _ = (
+                        self._extract_ordered_fine_spine_and_waypoints(f_verts)
+                    )
                     k = len(patch_cuts)
                     color = (
                         TEMPLATE_CUT_SPECS[k][2]
@@ -2063,13 +2385,16 @@ class RealtimeFlattenEngine:
                             "enabled": True,
                             "source": "patch",
                             "fine_indices": f_verts,
+                            "fine_path": f_spine,
                             "coarse_indices": coarse_verts,
                             "waypoints_coarse": wps,
+                            "waypoints_fine": f_wps,
                             "snap_to_mwall": snap_mw,
                         }
                     )
                 if patch_cuts:
                     self.cuts = patch_cuts
+                    self._last_flatten_cache = None
                     self._cut_removed_since_flatten = True
                     return {
                         "cuts": self.get_cuts_payload(),
@@ -2083,13 +2408,22 @@ class RealtimeFlattenEngine:
 
     def add_geodesic_cut(
         self,
-        waypoints_coarse: list[int],
+        waypoints_coarse: list[int] | None = None,
         snap_to_mwall: bool = True,
         name: str | None = None,
+        waypoints_fine: list[int] | None = None,
     ) -> tuple[dict[str, Any], float]:
-        """Route a new geodesic cut along the native fine mesh from coarse waypoints."""
-        wp_clean, fine_indices, coarse_indices, route_ms = self._route_fine_waypoints(
-            waypoints_coarse, snap_to_mwall=snap_to_mwall
+        """Route a new geodesic cut along the native fine mesh from fine or coarse waypoints."""
+        (
+            wp_clean,
+            wp_fine_clean,
+            fine_indices,
+            coarse_indices,
+            route_ms,
+        ) = self._route_fine_waypoints(
+            waypoints_coarse=waypoints_coarse,
+            snap_to_mwall=snap_to_mwall,
+            waypoints_fine=waypoints_fine,
         )
 
         self._custom_cut_counter += 1
@@ -2106,11 +2440,14 @@ class RealtimeFlattenEngine:
             "enabled": True,
             "source": "custom",
             "fine_indices": fine_indices,
+            "fine_path": fine_indices,
             "coarse_indices": coarse_indices,
             "waypoints_coarse": wp_clean,
+            "waypoints_fine": wp_fine_clean,
             "snap_to_mwall": bool(snap_to_mwall),
         }
         self.cuts.append(cut_dict)
+        self._last_flatten_cache = None
         if self.patch_coarse_mask is not None and not self.apply_cuts_in_subpatch:
             self.apply_cuts_in_subpatch = True
             self._cut_removed_since_flatten = True
@@ -2119,9 +2456,10 @@ class RealtimeFlattenEngine:
     def update_geodesic_cut(
         self,
         cut_id: str,
-        waypoints_coarse: list[int],
+        waypoints_coarse: list[int] | None = None,
         snap_to_mwall: bool | None = None,
         name: str | None = None,
+        waypoints_fine: list[int] | None = None,
     ) -> tuple[dict[str, Any], float]:
         """Update waypoints of an existing cut and re-route its fine geodesic path."""
         for cut in self.cuts:
@@ -2131,14 +2469,25 @@ class RealtimeFlattenEngine:
                     if snap_to_mwall is None
                     else bool(snap_to_mwall)
                 )
-                wp_clean, fine_indices, coarse_indices, route_ms = (
-                    self._route_fine_waypoints(waypoints_coarse, snap_to_mwall=snap)
+                (
+                    wp_clean,
+                    wp_fine_clean,
+                    fine_indices,
+                    coarse_indices,
+                    route_ms,
+                ) = self._route_fine_waypoints(
+                    waypoints_coarse=waypoints_coarse,
+                    snap_to_mwall=snap,
+                    waypoints_fine=waypoints_fine,
                 )
                 cut["fine_indices"] = fine_indices
+                cut["fine_path"] = fine_indices
                 cut["coarse_indices"] = coarse_indices
                 cut["waypoints_coarse"] = wp_clean
+                cut["waypoints_fine"] = wp_fine_clean
                 cut["snap_to_mwall"] = snap
                 cut["edited"] = True
+                self._last_flatten_cache = None
                 if name is not None and str(name).strip():
                     cut["name"] = str(name).strip()
                 if self.patch_coarse_mask is not None and not self.apply_cuts_in_subpatch:
@@ -2151,6 +2500,8 @@ class RealtimeFlattenEngine:
         for cut in self.cuts:
             if cut["id"] == cut_id:
                 new_enabled = bool(enabled)
+                if cut["enabled"] != new_enabled:
+                    self._last_flatten_cache = None
                 if cut["enabled"] and not new_enabled:
                     self._cut_removed_since_flatten = True
                 cut["enabled"] = new_enabled
@@ -2168,6 +2519,7 @@ class RealtimeFlattenEngine:
         for idx, cut in enumerate(self.cuts):
             if cut["id"] == cut_id:
                 if cut["enabled"]:
+                    self._last_flatten_cache = None
                     self._cut_removed_since_flatten = True
                 self.cuts.pop(idx)
                 return
@@ -2175,6 +2527,7 @@ class RealtimeFlattenEngine:
 
     def clear_cuts(self) -> None:
         if any(c["enabled"] for c in self.cuts):
+            self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
         self.cuts.clear()
 
@@ -2185,9 +2538,12 @@ class RealtimeFlattenEngine:
         self.patch_preset_id = "full"
         self.patch_name = "Full Hemisphere"
         self.patch_seed_coarse = None
+        self.patch_seed_fine = None
         self.patch_radius_mm = None
         self.patch_boundary_waypoints = []
+        self.patch_boundary_waypoints_fine = []
         self.patch_boundary_path_coarse = np.array([], dtype=np.int64)
+        self.patch_boundary_path_fine = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall = True
         self.patch_invert = False
         self.patch_fine_mask = None
@@ -2195,6 +2551,7 @@ class RealtimeFlattenEngine:
         self.patch_border_coarse = np.array([], dtype=np.int64)
         self.patch_border_fine = np.array([], dtype=np.int64)
         if was_subpatch:
+            self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
         return self.get_patch_payload()
 
@@ -2316,23 +2673,37 @@ class RealtimeFlattenEngine:
 
     def set_subpatch_geodesic(
         self,
-        seed_coarse: int,
+        seed_coarse: int | None = None,
         radius_mm: float = 55.0,
         preset_id: str | None = None,
         name: str | None = None,
         apply_cuts: bool | None = None,
+        seed_fine: int | None = None,
     ) -> dict[str, Any]:
         """Select a regional cortical patch within geodesic ``radius_mm`` of a seed."""
-        seed_c = int(seed_coarse)
-        if seed_c < 0 or seed_c >= self.v_max:
-            raise ValueError(f"Seed coarse vertex {seed_c} out of bounds [0, {self.v_max}).")
+        n_fine_total = len(self.pts_inf)
         rad = float(np.clip(radius_mm, 15.0, 140.0))
-        seed_f = int(self.coarse_to_full_idx[seed_c])
+        if seed_fine is not None:
+            seed_f = int(seed_fine)
+            if seed_f < 0 or seed_f >= n_fine_total:
+                raise ValueError(
+                    f"Seed fine vertex {seed_f} out of bounds [0, {n_fine_total})."
+                )
+            seed_c = int(self.fine_to_coarse_idx[seed_f])
+        else:
+            if seed_coarse is None:
+                raise ValueError("set_subpatch_geodesic requires seed_coarse or seed_fine.")
+            seed_c = int(seed_coarse)
+            if seed_c < 0 or seed_c >= self.v_max:
+                raise ValueError(
+                    f"Seed coarse vertex {seed_c} out of bounds [0, {self.v_max})."
+                )
+            seed_f = int(self.coarse_to_full_idx[seed_c])
+
         if self.exclude_mwall and self._mwall_mask[seed_f] and self._mwall_border_tree is not None:
             _, nn_mw = self._mwall_border_tree.query(self.pts_inf[seed_f])
             seed_f = int(self.mwall_border_fine[int(nn_mw)])
-            _, c_s = self.coarse_inf_tree.query(self.pts_inf[seed_f] - self.inf_center)
-            seed_c = int(c_s)
+            seed_c = int(self.fine_to_coarse_idx[seed_f])
 
         csr_graph = self.cortex_fine_csr if self.exclude_mwall else self.fine_csr
         dists = csgraph.dijkstra(
@@ -2347,9 +2718,12 @@ class RealtimeFlattenEngine:
         self.patch_preset_id = preset_id
         self.patch_name = name or f"Geodesic Patch (r={rad:.0f} mm)"
         self.patch_seed_coarse = seed_c
+        self.patch_seed_fine = seed_f
         self.patch_radius_mm = rad
         self.patch_boundary_waypoints = []
+        self.patch_boundary_waypoints_fine = []
         self.patch_boundary_path_coarse = np.array([], dtype=np.int64)
+        self.patch_boundary_path_fine = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall = True
         self.patch_invert = False
         if apply_cuts is not None:
@@ -2358,6 +2732,7 @@ class RealtimeFlattenEngine:
         self.patch_coarse_mask = coarse_mask
         self.patch_border_coarse = border_coarse
         self.patch_border_fine = border_fine
+        self._last_flatten_cache = None
         self._cut_removed_since_flatten = True
         return self.get_patch_payload()
 
@@ -2406,6 +2781,7 @@ class RealtimeFlattenEngine:
         seed_coarse = int(self._query_active_coarse_inf(self.pts_inf[seed_fine : seed_fine + 1])[0])
         return self.set_subpatch_geodesic(
             seed_coarse=seed_coarse,
+            seed_fine=seed_fine,
             radius_mm=rad,
             preset_id=pid,
             name=str(preset["name"]),
@@ -2414,24 +2790,37 @@ class RealtimeFlattenEngine:
 
     def set_subpatch_boundary(
         self,
-        waypoints_coarse: list[int],
+        waypoints_coarse: list[int] | None = None,
         fence_to_mwall: bool = True,
         invert: bool = False,
         apply_cuts: bool | None = None,
         name: str | None = None,
+        waypoints_fine: list[int] | None = None,
     ) -> dict[str, Any]:
         """Partition surface along a geodesic fence or closed loop from waypoints."""
         use_fence = bool(fence_to_mwall and self.exclude_mwall and self._mwall_border_tree is not None)
-        if len(waypoints_coarse) < (2 if use_fence else 3):
-            req = 2 if use_fence else 3
-            raise ValueError(f"At least {req} waypoints are required for boundary patch.")
-
-        wp_clean = [int(w) for w in waypoints_coarse]
-        for w in wp_clean:
-            if w < 0 or w >= self.v_max:
-                raise ValueError(f"Boundary waypoint {w} out of bounds [0, {self.v_max}).")
-
-        fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
+        req = 2 if use_fence else 3
+        n_fine_total = len(self.pts_inf)
+        if waypoints_fine is not None and len(waypoints_fine) >= req:
+            fine_waypoints = [int(f) for f in waypoints_fine]
+            for fv in fine_waypoints:
+                if fv < 0 or fv >= n_fine_total:
+                    raise ValueError(
+                        f"Boundary fine waypoint {fv} out of bounds [0, {n_fine_total})."
+                    )
+            wp_clean = [int(self.fine_to_coarse_idx[fv]) for fv in fine_waypoints]
+        else:
+            if waypoints_coarse is None or len(waypoints_coarse) < req:
+                raise ValueError(
+                    f"At least {req} waypoints are required for boundary patch."
+                )
+            wp_clean = [int(w) for w in waypoints_coarse]
+            for w in wp_clean:
+                if w < 0 or w >= self.v_max:
+                    raise ValueError(
+                        f"Boundary waypoint {w} out of bounds [0, {self.v_max})."
+                    )
+            fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
         if use_fence and self._mwall_border_tree is not None:
             _, nn0 = self._mwall_border_tree.query(self.pts_inf[fine_waypoints[0]])
             fine_waypoints[0] = int(self.mwall_border_fine[int(nn0)])
@@ -2494,9 +2883,12 @@ class RealtimeFlattenEngine:
         self.patch_preset_id = None
         self.patch_name = name or "Drawn Boundary Patch"
         self.patch_seed_coarse = None
+        self.patch_seed_fine = None
         self.patch_radius_mm = None
         self.patch_boundary_waypoints = wp_clean
+        self.patch_boundary_waypoints_fine = list(fine_waypoints)
         self.patch_boundary_path_coarse = path_coarse
+        self.patch_boundary_path_fine = fence_arr
         self.patch_fence_to_mwall = bool(fence_to_mwall)
         self.patch_invert = bool(invert)
         if apply_cuts is not None:
@@ -2505,6 +2897,7 @@ class RealtimeFlattenEngine:
         self.patch_coarse_mask = coarse_mask
         self.patch_border_coarse = border_coarse
         self.patch_border_fine = border_fine
+        self._last_flatten_cache = None
         self._cut_removed_since_flatten = True
         return self.get_patch_payload()
 
@@ -2513,6 +2906,7 @@ class RealtimeFlattenEngine:
         new_val = bool(apply_cuts)
         if self.apply_cuts_in_subpatch != new_val:
             self.apply_cuts_in_subpatch = new_val
+            self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
         return self.get_patch_payload()
 
@@ -2644,6 +3038,7 @@ class RealtimeFlattenEngine:
             on_event(
                 {
                     "type": "flatten_start",
+                    "hemi": self.hemi,
                     "warm_start": actual_warm,
                     "active_faces": active_faces.astype(int).tolist(),
                     "n_active_verts": int(len(v_sub)),
@@ -2651,7 +3046,7 @@ class RealtimeFlattenEngine:
                 }
             )
 
-        # 2. K-ring distances on active submesh, padded into fixed V_max / E_max
+        # 2. K-ring distances on active submesh, padded into fixed V_cap / E_cap
         t0 = time.perf_counter()
         nb_sub, tgt_sub, msk_sub, tot_nb = compute_kring_geodesic_distances_angular(
             v_sub,
@@ -2664,18 +3059,18 @@ class RealtimeFlattenEngine:
             nb_sub, tgt_sub, msk_sub
         )
         n_e = len(eu_s)
-        eu_pad = np.zeros(self.e_max, dtype=np.int32)
-        ev_pad = np.zeros(self.e_max, dtype=np.int32)
-        et_pad = np.zeros(self.e_max, dtype=np.float32)
-        ew_pad = np.zeros(self.e_max, dtype=np.float32)
+        eu_pad = np.zeros(self.e_cap, dtype=np.int32)
+        ev_pad = np.zeros(self.e_cap, dtype=np.int32)
+        et_pad = np.zeros(self.e_cap, dtype=np.float32)
+        ew_pad = np.zeros(self.e_cap, dtype=np.float32)
         eu_pad[:n_e] = sub_to_base[eu_s]
         ev_pad[:n_e] = sub_to_base[ev_s]
         et_pad[:n_e] = et_s
         ew_pad[:n_e] = ew_s
 
-        bn_pad = np.zeros((self.v_max, self.cap_deg), dtype=np.int32)
-        bm_pad = np.zeros((self.v_max, self.cap_deg), dtype=bool)
-        sc_pad = np.ones(self.v_max, dtype=np.float32)
+        bn_pad = np.zeros((self.v_cap, self.cap_deg), dtype=np.int32)
+        bm_pad = np.zeros((self.v_cap, self.cap_deg), dtype=bool)
+        sc_pad = np.ones(self.v_cap, dtype=np.float32)
         bn_s, bm_s, _, _, sc_s = prepare_compact_smoothing_data(
             f_sub, len(v_sub), cap_degree=self.cap_deg
         )
@@ -2688,8 +3083,9 @@ class RealtimeFlattenEngine:
 
         # 3. Initial UV: warm-start or Lateral-aligned Tutte initialization with positive CCW area
         t0 = time.perf_counter()
+        uv_init_pad = np.zeros((self.v_cap, 2), dtype=np.float32)
         if actual_warm and warm_uv_init is not None:
-            uv_init = warm_uv_init
+            uv_init_pad[: self.v_max] = warm_uv_init[: self.v_max]
         else:
             bnd_sub = igl.boundary_loop(f_sub.astype(np.int64))
             uv_sub = flipfree_init(v_sub, f_sub, method="tutte", boundary=bnd_sub)
@@ -2706,15 +3102,19 @@ class RealtimeFlattenEngine:
             if np.median(areas) < 0:
                 uv_sub[:, 0] = -uv_sub[:, 0]
             uv_sub = self._align_uv_to_lateral_view(uv_sub, sub_to_base)
-            uv_init = np.zeros((self.v_max, 2), dtype=np.float32)
-            uv_init[sub_to_base] = uv_sub.astype(np.float32)
+            uv_init_pad[sub_to_base] = uv_sub.astype(np.float32)
         timings["init_ms"] = (time.perf_counter() - t0) * 1000.0
 
         # 4. Run pre-compiled fixed-shape XLA solver in streaming chunks
         t_solve = time.perf_counter()
-        uv_j = jnp.asarray(uv_init, dtype=jnp.float32)
-        faces_j = jnp.asarray(self.f_base, dtype=jnp.int32)
-        fa_j = jnp.asarray(face_active_bool.astype(np.float32))
+        faces_pad = np.zeros((self.f_cap, 3), dtype=np.int32)
+        faces_pad[: self.f_max] = self.f_base
+        fa_pad = np.zeros(self.f_cap, dtype=np.float32)
+        fa_pad[: self.f_max] = face_active_bool.astype(np.float32)
+
+        uv_j = jnp.asarray(uv_init_pad, dtype=jnp.float32)
+        faces_j = jnp.asarray(faces_pad, dtype=jnp.int32)
+        fa_j = jnp.asarray(fa_pad, dtype=jnp.float32)
         eu_j = jnp.asarray(eu_pad)
         ev_j = jnp.asarray(ev_pad)
         et_j = jnp.asarray(et_pad)
@@ -2829,6 +3229,7 @@ class RealtimeFlattenEngine:
                     on_event(
                         {
                             "type": "flatten_frame",
+                            "hemi": self.hemi,
                             "phase": f"{phase_name} (n_avg={na})",
                             "progress": float(min(0.95, chunk_idx / max(total_chunks, 1))),
                             "elapsed_ms": float(
@@ -2874,6 +3275,7 @@ class RealtimeFlattenEngine:
                 on_event(
                     {
                         "type": "flatten_frame",
+                        "hemi": self.hemi,
                         "phase": "Final NAR (n_avg=0)",
                         "progress": 1.0,
                         "elapsed_ms": float((time.perf_counter() - t_all) * 1000.0),
@@ -2933,12 +3335,24 @@ class RealtimeFlattenEngine:
 
         done_payload = {
             "type": "flatten_done",
+            "hemi": self.hemi,
             "timings": timings,
             "uv": np.round(uv_full_final, 3).tolist(),
             "vertex_distortion_pct": np.round(v_dist_full, 2).tolist(),
             "flipped_mask": flipped_mask.astype(int).tolist(),
             "flips": int(flips_final),
             "mean_pct_err": float(round(mean_pct_err, 3)),
+        }
+        self._last_flatten_cache = {
+            "active_faces": active_faces.astype(int).tolist(),
+            "n_active_verts": int(len(v_sub)),
+            "n_active_faces": int(len(f_sub)),
+            "uv": done_payload["uv"],
+            "vertex_distortion_pct": done_payload["vertex_distortion_pct"],
+            "flipped_mask": done_payload["flipped_mask"],
+            "flips": done_payload["flips"],
+            "mean_pct_err": done_payload["mean_pct_err"],
+            "timings": timings,
         }
         if on_event is not None:
             on_event(done_payload)
@@ -3012,7 +3426,13 @@ class RealtimeFlattenEngine:
             "patch": {
                 k: v
                 for k, v in self.get_patch_payload().items()
-                if k not in ("coarse_mask", "border_coarse")
+                if k
+                not in (
+                    "coarse_mask",
+                    "border_coarse",
+                    "border_fine",
+                    "fine_mask_b64",
+                )
             },
             "cuts": [
                 {

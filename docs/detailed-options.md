@@ -2,11 +2,12 @@
 
 This page describes all available CLI commands and options.
 
-autoflatten provides a CLI with six commands:
+autoflatten provides a CLI with seven commands:
 
 | Command | Description |
 |---------|-------------|
 | `autoflatten /path/to/subject` | Full pipeline: projection + flattening |
+| `autoflatten edit /path/to/subject` | Interactively inspect and edit cuts or patches in the browser |
 | `autoflatten project /path/to/subject` | Projection only: create patch file |
 | `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch |
 | `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted |
@@ -55,6 +56,33 @@ autoflatten flatten lh.autoflatten.patch.3d --base-surface /path/to/lh.smoothwm
 # Customize pyflatten parameters
 autoflatten flatten lh.autoflatten.patch.3d --k-ring 25 --n-neighbors 40
 ```
+
+## Interactive Editor
+
+Launch the real-time browser editor to inspect flatmaps, drag-edit cuts, overlay FreeSurfer `.annot` parcellations, switch between `8k` and `16k` coarse mesh resolutions, or author custom regional patches (see [Interactive Editor](interactive-editor.md) for the full guide):
+
+```bash
+# Open interactive editor with both hemispheres side-by-side
+autoflatten edit /path/to/subjects/sub-01
+
+# Preload FreeSurfer aparc parcellation (or pass --hemi lh / --hemi rh)
+autoflatten edit /path/to/subjects/sub-01 --parcellation aparc
+
+# Headless server on custom port without opening a local browser
+autoflatten edit /path/to/subjects/sub-01 --port 8765 --no-browser
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--hemi` | `both` | Hemisphere(s) to load and flatten (`both`, `lh`, or `rh`) |
+| `--parcellation` | - | FreeSurfer parcellation name (`aparc`, `aparc.a2009s`, `aparc.DKTatlas`) or `.annot` path to preload |
+| `-o`, `--output-dir` | subject's `surf/` | Output directory for exported `.patch.3d` and `*_cuts.json` files |
+| `--subjects-dir` | parent of `subject_dir` | FreeSurfer `SUBJECTS_DIR` containing `fsaverage` |
+| `--template-file` | built-in template | Custom JSON template file defining default cuts |
+| `--target-faces` | `16000` | Initial coarse mesh face count (`16000` ≈ 8k vertices, `32000` ≈ 16k vertices) |
+| `--host` | `127.0.0.1` | Bind host address |
+| `--port` | `8765` | HTTP/WebSocket server port |
+| `--no-browser` | `False` | Do not open a browser window automatically |
 
 ## Visualization
 

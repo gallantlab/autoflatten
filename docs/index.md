@@ -13,6 +13,7 @@
 ## Features
 
 - **Automatic cut mapping** from a template to individual subjects
+- **Interactive web editor** (`autoflatten edit`) for real-time cut inspection, drag-to-edit cuts, FreeSurfer parcellation (`aparc`) overlays, and custom regional sub-patches (ATL, VTC, etc.)
 - **Two backends for the flattening process**:
     - **pyflatten** (default): JAX-accelerated Python implementation - fast and reliable
     - **freesurfer**: FreeSurfer `mris_flatten` wrapper
@@ -37,6 +38,9 @@ autoflatten /path/to/subjects/sub-01 --output-dir /path/to/output
 # Process both hemispheres in parallel
 autoflatten /path/to/subjects/sub-01 --parallel
 
+# Launch the interactive web editor to inspect or adjust cuts
+autoflatten edit /path/to/subjects/sub-01
+
 # Visualize the 3D surface with cuts
 autoflatten plot-projection lh.autoflatten.patch.3d
 
@@ -53,7 +57,7 @@ autoflatten render-snapshots snapshots.npz --subject-dir /path/to/subject
 - Python 3.10+
 - FreeSurfer 6.0+ (for projection phase only)
 
-See the [Getting Started](getting-started.md) guide for detailed installation instructions.
+See the [Getting Started](getting-started.md) guide for detailed installation instructions, or the [Interactive Editor](interactive-editor.md) guide to inspect and edit cuts interactively.
 
 ## Links
 

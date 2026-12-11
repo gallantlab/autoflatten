@@ -6,11 +6,13 @@ This script implements a pipeline for automatic flattening of cortical surfaces
 using medial wall and cut vertices from fsaverage mapped to a target subject.
 
 CLI Structure:
-    autoflatten /path/to/subject     - Full pipeline: project + flatten (default)
+    autoflatten /path/to/subject          - Full pipeline: project + flatten (default)
+    autoflatten edit /path/to/subject     - Interactively inspect and edit cuts/patches in browser
     autoflatten project /path/to/subject  - Projection only: creates patch file
-    autoflatten flatten PATCH_FILE   - Flattening only: flattens existing patch
+    autoflatten flatten PATCH_FILE        - Flattening only: flattens existing patch
     autoflatten plot-projection PATCH     - Visualize projection (3D surface with cuts)
     autoflatten plot-flatmap FLAT_PATCH   - Visualize flattened surface
+    autoflatten render-snapshots NPZ      - Render animation frames from snapshots
 """
 
 import argparse
@@ -1023,8 +1025,8 @@ def cmd_render_snapshots(args):
         return 1
 
 
-def cmd_gui(args):
-    """Launch the real-time interactive cut-and-flatten web GUI."""
+def cmd_edit(args):
+    """Launch the real-time interactive cut-and-flatten web editor."""
     subject_dir = os.path.abspath(args.subject_dir)
     if not os.path.isdir(subject_dir):
         print(f"Error: Subject directory not found: {subject_dir}")
@@ -1050,7 +1052,7 @@ def cmd_gui(args):
             parcellation=getattr(args, "parcellation", None),
         )
     except Exception as e:
-        print(f"Error starting GUI server: {e}")
+        print(f"Error starting interactive editor server: {e}")
         traceback.print_exc()
         return 1
 
@@ -1274,6 +1276,9 @@ Examples:
   # Full pipeline (projection + flattening) using pyflatten backend:
   autoflatten /path/to/subjects/sub-01
 
+  # Interactively inspect/edit cuts or create custom patches in the browser:
+  autoflatten edit /path/to/subjects/sub-01
+
   # Projection only (create patch file):
   autoflatten project /path/to/subjects/sub-01
 
@@ -1462,64 +1467,67 @@ Examples:
     )
     parser_render.set_defaults(func=cmd_render_snapshots)
 
-    # 'gui' subcommand
-    parser_gui = subparsers.add_parser(
-        "gui",
-        help="Launch real-time interactive cut-and-flatten web GUI",
+    # 'edit' subcommand
+    parser_edit = subparsers.add_parser(
+        "edit",
+        help="Interactively inspect and edit cuts or patches in the browser",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "subject_dir",
         help="Path to the FreeSurfer subject directory",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--hemi",
-        choices=["lh", "rh"],
-        default="lh",
-        help="Hemisphere to inspect and flatten (default: lh)",
+        choices=["both", "lh", "rh"],
+        default="both",
+        help="Hemisphere(s) to load and flatten (default: both)",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--subjects-dir",
         help="FreeSurfer SUBJECTS_DIR containing fsaverage (optional)",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--template-file",
         help="Path to custom JSON template file defining cuts",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--parcellation",
         help=(
             "FreeSurfer parcellation name (e.g. aparc, aparc.a2009s, aparc.DKTatlas) "
             "or path to a .annot file to preload"
         ),
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--host",
         default="127.0.0.1",
         help="Bind host address (default: 127.0.0.1)",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--port",
         type=int,
         default=8765,
         help="HTTP/WebSocket server port (default: 8765)",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--target-faces",
         type=int,
         default=16000,
         help="Target face count for interactive coarse surface (default: 16000)",
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "-o",
         "--output-dir",
-        help="Default output directory for exported patches and cuts JSON",
+        help=(
+            "Default output directory for exported patches and cuts JSON "
+            "(default: <subject_dir>/surf)"
+        ),
     )
-    parser_gui.add_argument(
+    parser_edit.add_argument(
         "--no-browser",
         action="store_true",
         help="Do not open a web browser window automatically",
     )
-    parser_gui.set_defaults(func=cmd_gui)
+    parser_edit.set_defaults(func=cmd_edit)
 
     # Handle default case: autoflatten /path/to/subject [options]
     # Insert 'run' subcommand when first arg looks like a path
@@ -1529,7 +1537,7 @@ Examples:
         "plot-flatmap",
         "plot-projection",
         "render-snapshots",
-        "gui",
+        "edit",
         "run",
     }
     if (
@@ -1552,8 +1560,8 @@ Examples:
         return cmd_plot_projection(args)
     elif args.command == "render-snapshots":
         return cmd_render_snapshots(args)
-    elif args.command == "gui":
-        return cmd_gui(args)
+    elif args.command == "edit":
+        return cmd_edit(args)
     elif args.command == "run":
         return cmd_run_full_pipeline(args)
     else:
