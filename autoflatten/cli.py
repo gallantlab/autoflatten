@@ -88,6 +88,8 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
                 "print_every": args.print_every,
                 "snapshot_path": args.save_snapshots,
                 "snapshot_every": args.snapshot_every,
+                "coarse_to_fine": args.coarse_to_fine,
+                "fast": args.fast,
             }
         )
     elif args.backend == "freesurfer":
@@ -274,12 +276,20 @@ def run_projection(
             mapped_count = len(vertices)
             print(f"  {key}: {orig_count} -> {mapped_count} vertices")
 
+        # Load inflated surface once and reuse across continuity check, hole fill, and patch creation
+        pts, polys = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
+
         # Ensure cuts are continuous
         print("\nContinuity Fixing")
         print("-" * 17)
         step_start = time.time()
         vertex_dict_fixed = ensure_continuous_cuts(
-            vertex_dict_mapped.copy(), subject, hemi, subjects_dir=subjects_dir
+            vertex_dict_mapped.copy(),
+            subject,
+            hemi,
+            subjects_dir=subjects_dir,
+            pts_inflated=pts,
+            polys=polys,
         )
         step_elapsed = time.time() - step_start
         print(f"Continuity fixing completed in {step_elapsed:.2f}s")
@@ -305,6 +315,8 @@ def run_projection(
                 hemi,
                 medial_wall_vertices=vertex_dict_fixed.get("mwall"),
                 subjects_dir=subjects_dir,
+                pts_inflated=pts,
+                polys=polys,
             )
             step_elapsed = time.time() - step_start
             print(f"Geodesic refinement completed in {step_elapsed:.2f}s")
@@ -323,10 +335,9 @@ def run_projection(
                 "Skipped (continuity-only is the default; use --refine-geodesic to enable)"
             )
 
-        # Get subject surface data
+        # Subject surface data
         print("\nPatch Creation")
         print("-" * 14)
-        pts, polys = load_surface(subject, "inflated", hemi, subjects_dir=subjects_dir)
         print(f"Surface loaded: {len(pts)} vertices, {len(polys)} faces")
 
         # Fill holes in patch (detect and exclude hole boundary vertices)
@@ -1079,10 +1090,17 @@ def add_pyflatten_args(parser):
         "points (~3x faster, slightly higher distortion)",
     )
     group.add_argument(
+        "--coarse-to-fine",
+        action="store_true",
+        help="Use coarse-to-fine decimated initialization before fine local "
+        "refinement",
+    )
+    group.add_argument(
         "--print-every",
         type=int,
-        default=1,
-        help="Print progress every N iterations (default: 1 = every iteration)",
+        default=None,
+        help="Print progress every N iterations (default: 100, or value from "
+        "--pyflatten-config; use 1 for per-iteration logging)",
     )
     group.add_argument(
         "--skip-phase",

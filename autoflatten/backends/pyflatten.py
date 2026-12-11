@@ -5,6 +5,7 @@ using JAX-accelerated gradient descent optimization.
 """
 
 from typing import Optional
+import warnings
 
 from .base import FlattenBackend
 
@@ -71,9 +72,11 @@ class PyflattenBackend(FlattenBackend):
         n_jobs: int = -1,
         cache_distances: bool = False,
         tqdm_position: int = 0,
-        print_every: int = 1,
+        print_every: Optional[int] = None,
         snapshot_path: Optional[str] = None,
         snapshot_every: int = 10,
+        coarse_to_fine: bool = False,
+        fast: bool = False,
         **kwargs,
     ) -> str:
         """Flatten a cortical surface patch using pyflatten.
@@ -123,14 +126,24 @@ class PyflattenBackend(FlattenBackend):
             Whether to cache computed k-ring distances
         tqdm_position : int
             Position of tqdm progress bar (for stacking bars in parallel execution)
-        print_every : int
-            Print progress every N iterations (default: 1 = every iteration)
+        print_every : int, optional
+            Print progress every N iterations. If None, uses the config default
+            (100), keeping batched XLA multi-step execution active and
+            preserving any value from ``config_path``.
         snapshot_path : str, optional
             If provided, save intermediate UV snapshots to this ``.npz``
             file for animation. See :class:`autoflatten.animation.SnapshotCollector`.
         snapshot_every : int
             Save a snapshot every N optimization iterations (default: 10).
             Only used when *snapshot_path* is set.
+        coarse_to_fine : bool
+            If True (and ``config_path`` is None), use the coarse-to-fine
+            multigrid configuration preset (``coarse_to_fine_fast`` when
+            ``fast=True``, otherwise ``coarse_to_fine_default``).
+        fast : bool
+            Whether the ``--fast`` speed preset was requested. Used to select
+            ``coarse_to_fine_fast`` cleanly even when individual parameters like
+            ``n_neighbors_per_ring`` are customized.
         **kwargs
             Additional arguments (ignored)
 
@@ -154,6 +167,20 @@ class PyflattenBackend(FlattenBackend):
         # Load or create configuration
         if config_path is not None:
             config = FlattenConfig.from_json_file(config_path)
+            if coarse_to_fine:
+                warnings.warn(
+                    "coarse_to_fine is ignored when config_path is provided; set "
+                    "coarse_to_fine.enabled=true in the JSON config instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        elif coarse_to_fine:
+            use_fast = fast or (n_neighbors_per_ring == 6 and n_coarse_steps == 7)
+            config = (
+                FlattenConfig.coarse_to_fine_fast()
+                if use_fast
+                else FlattenConfig.coarse_to_fine_default()
+            )
         else:
             config = FlattenConfig()
 
@@ -161,8 +188,16 @@ class PyflattenBackend(FlattenBackend):
         config.kring.k_ring = k_ring
         config.kring.n_neighbors_per_ring = n_neighbors_per_ring
         config.verbose = verbose
-        config.print_every = print_every
+        if print_every is not None:
+            config.print_every = print_every
         if init_method is not None:
+            if config.coarse_to_fine.enabled and init_method == "freesurfer":
+                warnings.warn(
+                    "init_method='freesurfer' is ignored when coarse_to_fine is "
+                    "enabled (using coarse-to-fine init with 'tutte' fallback).",
+                    UserWarning,
+                    stacklevel=2,
+                )
             config.init_method = init_method
         if n_coarse_steps is not None:
             config.line_search.n_coarse_steps = n_coarse_steps
@@ -191,7 +226,15 @@ class PyflattenBackend(FlattenBackend):
                 print(f"  Base surface: {surface_path}")
                 print(f"  Output: {output_path}")
                 print(f"  K-ring: {k_ring}, neighbors/ring: {n_neighbors_per_ring}")
-                print(f"  Init method: {config.init_method}")
+                if config.coarse_to_fine.enabled:
+                    fallback = (
+                        config.init_method
+                        if config.init_method in ("tutte", "lscm")
+                        else "tutte"
+                    )
+                    print(f"  Init method: coarse_to_fine (fallback={fallback})")
+                else:
+                    print(f"  Init method: {config.init_method}")
 
             # Create flattener
             flattener = SurfaceFlattener(config)

@@ -123,13 +123,14 @@ class TestArgumentParsers:
         # defaults (7 / 12, or 6 with --fast).
         assert args.k_ring is None
         assert args.n_neighbors is None
-        assert args.print_every == 1
+        assert args.print_every is None
         assert args.skip_phase is None
         assert args.skip_spring_smoothing is False
         assert args.skip_neg_area is False
         assert args.neg_area is False
         assert args.init_method is None
         assert args.fast is False
+        assert args.coarse_to_fine is False
         assert args.pyflatten_config is None
         assert args.n_cores == -1
         assert args.debug_save_distances is False
@@ -604,3 +605,19 @@ class TestMainFunction:
                 assert args.subject_dir == str(subject_dir)
                 assert args.hemispheres == "lh"
                 assert args.refine_geodesic is True
+
+    def test_coarse_to_fine_cli_flag(self):
+        """--coarse-to-fine and --fast should populate backend_kwargs cleanly."""
+        from autoflatten.cli import _build_backend_kwargs
+
+        parser = argparse.ArgumentParser()
+        add_backend_args(parser)
+        add_pyflatten_args(parser)
+
+        args = parser.parse_args(["--coarse-to-fine", "--fast", "--n-neighbors", "8"])
+        assert args.coarse_to_fine is True
+        assert args.fast is True
+        kwargs = _build_backend_kwargs(args)
+        assert kwargs["coarse_to_fine"] is True
+        assert kwargs["fast"] is True
+        assert kwargs["n_neighbors_per_ring"] == 8

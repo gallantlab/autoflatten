@@ -53,6 +53,74 @@ def prepare_metric_data(k_rings, target_distances):
     return neighbors_padded, targets_padded, mask
 
 
+def prepare_undirected_metric_edges(neighbors, targets, mask):
+    """Deduplicate symmetric directed k-ring pairs into weighted undirected edges.
+
+    Because mesh shortest-path distances are symmetric (``d_ij == d_ji``),
+    collapsing ``(i, j)`` and ``(j, i)`` into a single canonical edge
+    ``(min(i, j), max(i, j))`` with multiplicity weight ``1`` or ``2`` preserves
+    the exact metric energy ``J_d`` and its gradient while cutting memory traffic.
+
+    Parameters
+    ----------
+    neighbors : ndarray of shape (V, max_neighbors)
+        Padded neighbor indices.
+    targets : ndarray of shape (V, max_neighbors)
+        Target geodesic distances.
+    mask : ndarray of shape (V, max_neighbors)
+        Boolean validity mask.
+
+    Returns
+    -------
+    edge_u : ndarray of shape (E,) of int32
+        Canonical first vertex index (``edge_u <= edge_v``).
+    edge_v : ndarray of shape (E,) of int32
+        Canonical second vertex index.
+    edge_targets : ndarray of shape (E,) of float32
+        Target geodesic distances.
+    edge_weights : ndarray of shape (E,) of float32
+        Multiplicity weight (1.0 or 2.0) for metric energy.
+    err_weights : ndarray of shape (E,) of float32
+        Multiplicity weight counting only entries with ``target > 0``.
+    total_err_target : float
+        Sum of all valid positive target distances (denominator for ``%err``).
+    """
+    src_idx, col_idx = np.nonzero(mask)
+    if src_idx.size == 0:
+        empty_i = np.empty(0, dtype=np.int32)
+        empty_f = np.empty(0, dtype=np.float32)
+        return empty_i, empty_i, empty_f, empty_f, empty_f, 0.0
+
+    dst_idx = neighbors[src_idx, col_idx]
+    tgt_vals = targets[src_idx, col_idx]
+
+    u = np.minimum(src_idx, dst_idx).astype(np.int64)
+    v = np.maximum(src_idx, dst_idx).astype(np.int64)
+    keys = (u << 32) | v
+
+    order = np.argsort(keys)
+    keys_s = keys[order]
+    u_s = u[order]
+    v_s = v[order]
+    t_s = tgt_vals[order]
+
+    is_new = np.empty(len(keys_s), dtype=bool)
+    is_new[0] = True
+    is_new[1:] = keys_s[1:] != keys_s[:-1]
+    starts = np.flatnonzero(is_new)
+
+    edge_u = u_s[starts].astype(np.int32)
+    edge_v = v_s[starts].astype(np.int32)
+    edge_targets = t_s[starts].astype(np.float32)
+    edge_weights = np.diff(np.append(starts, len(keys_s))).astype(np.float32)
+
+    pos_mask = (t_s > 0).astype(np.float32)
+    err_weights = np.add.reduceat(pos_mask, starts).astype(np.float32)
+    total_err_target = float(t_s[t_s > 0].sum())
+
+    return edge_u, edge_v, edge_targets, edge_weights, err_weights, total_err_target
+
+
 @jax.jit
 def compute_metric_energy(uv, neighbors, targets, mask):
     """Compute metric distortion energy J_d (vectorized, JIT-compiled).
@@ -336,6 +404,19 @@ def compute_spring_displacement(uv, neighbors, mask, counts, skip_mask=None):
 # =============================================================================
 
 
+def _unique_directed_edges(faces):
+    """Return sorted unique directed 1-ring edges ``(u_src, u_dst)`` as int64 arrays."""
+    if len(faces) == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    f = np.asarray(faces, dtype=np.int64)
+    src = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+    dst = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+    keys = (src << 32) | dst
+    u_keys = np.unique(keys)
+    return u_keys >> 32, u_keys & 0xFFFFFFFF
+
+
 def prepare_smoothing_data(faces, n_vertices):
     """Build padded neighbor arrays for gradient smoothing.
 
@@ -358,32 +439,82 @@ def prepare_smoothing_data(faces, n_vertices):
     counts : ndarray of shape (V,)
         Normalization factors (degree + 1 for self)
     """
-    from collections import defaultdict
+    u_src, u_dst = _unique_directed_edges(faces)
+    if u_src.size == 0 or n_vertices == 0:
+        return (
+            np.zeros((n_vertices, 0), dtype=np.int32),
+            np.zeros((n_vertices, 0), dtype=bool),
+            np.ones(n_vertices, dtype=np.int64),
+        )
 
-    # Build adjacency list from faces
-    adj = defaultdict(set)
-    for f in faces:
-        for i in range(3):
-            adj[f[i]].add(f[(i + 1) % 3])
-            adj[f[i]].add(f[(i + 2) % 3])
+    deg = np.bincount(u_src, minlength=n_vertices)
+    max_degree = int(deg.max())
+    offsets = np.zeros(n_vertices + 1, dtype=np.int64)
+    np.cumsum(deg, out=offsets[1:])
+    cols = np.arange(len(u_src), dtype=np.int64) - np.repeat(offsets[:-1], deg)
 
-    # Find max degree for padding
-    max_degree = max(len(adj[i]) for i in range(n_vertices))
-
-    # Build padded arrays
     neighbors = np.zeros((n_vertices, max_degree), dtype=np.int32)
     mask = np.zeros((n_vertices, max_degree), dtype=bool)
-
-    for i in range(n_vertices):
-        nbrs = list(adj[i])
-        n = len(nbrs)
-        neighbors[i, :n] = nbrs
-        mask[i, :n] = True
-
-    # Counts include self: (degree + 1)
-    counts = np.sum(mask, axis=1) + 1
+    neighbors[u_src, cols] = u_dst.astype(np.int32)
+    mask[u_src, cols] = True
+    counts = deg + 1
 
     return neighbors, mask, counts
+
+
+def prepare_compact_smoothing_data(faces, n_vertices, cap_degree=8):
+    """Build compact (capped-width + sparse overflow) smoothing structures.
+
+    Most cortical vertices have degree <= 7, whereas ``max_degree`` can be 18+.
+    Storing up to ``cap_degree`` neighbors densely and placing the rare excess
+    edges in a short sparse overflow list avoids ~65% masked gather waste while
+    computing the exact same Jacobi average.
+
+    Parameters
+    ----------
+    faces : ndarray of shape (F, 3)
+        Triangle face indices.
+    n_vertices : int
+        Number of vertices in the mesh.
+    cap_degree : int, default=8
+        Maximum dense neighbor slots per vertex before using overflow arrays.
+
+    Returns
+    -------
+    base_neighbors : ndarray of shape (V, width) of int32
+    base_mask : ndarray of shape (V, width) of bool
+    overflow_dst : ndarray of shape (M,) of int32
+    overflow_nbr : ndarray of shape (M,) of int32
+    counts : ndarray of shape (V,) of float32
+    """
+    u_src, u_dst = _unique_directed_edges(faces)
+    if u_src.size == 0 or n_vertices == 0:
+        return (
+            np.zeros((n_vertices, 0), dtype=np.int32),
+            np.zeros((n_vertices, 0), dtype=bool),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            np.ones(n_vertices, dtype=np.float32),
+        )
+
+    deg = np.bincount(u_src, minlength=n_vertices)
+    counts = (deg + 1).astype(np.float32)
+    width = min(cap_degree, int(deg.max()))
+    offsets = np.zeros(n_vertices + 1, dtype=np.int64)
+    np.cumsum(deg, out=offsets[1:])
+    cols = np.arange(len(u_src), dtype=np.int64) - np.repeat(offsets[:-1], deg)
+
+    in_base = cols < width
+    base_neighbors = np.zeros((n_vertices, width), dtype=np.int32)
+    base_mask = np.zeros((n_vertices, width), dtype=bool)
+    base_neighbors[u_src[in_base], cols[in_base]] = u_dst[in_base].astype(np.int32)
+    base_mask[u_src[in_base], cols[in_base]] = True
+
+    overflow = ~in_base
+    overflow_dst = u_src[overflow].astype(np.int32)
+    overflow_nbr = u_dst[overflow].astype(np.int32)
+
+    return base_neighbors, base_mask, overflow_dst, overflow_nbr, counts
 
 
 @jax.jit
@@ -424,29 +555,35 @@ def smooth_gradient_once(grad, neighbors, mask, counts):
     return smoothed
 
 
-def _make_smooth_gradient_n(n_iters):
-    """Create a JIT-compiled function for n iterations of smoothing.
+@jax.jit
+def _smooth_gradient_dynamic(grad, neighbors, mask, counts, n_iters):
+    """Single-compile dynamic-iteration gradient smoothing."""
 
-    Using a factory function ensures each n_iters value gets its own
-    compiled function, avoiding recompilation overhead.
-    """
+    def body_fn(_, g):
+        return smooth_gradient_once(g, neighbors, mask, counts)
 
-    @jax.jit
-    def smooth_n(grad, neighbors, mask, counts):
-        def body_fn(_, g):
-            return smooth_gradient_once(g, neighbors, mask, counts)
-
-        return jax.lax.fori_loop(0, n_iters, body_fn, grad)
-
-    return smooth_n
+    return jax.lax.fori_loop(0, n_iters, body_fn, grad)
 
 
-# Cache of compiled smoothing functions for common iteration counts
-_smooth_gradient_cache = {}
+@jax.jit
+def smooth_gradient_compact(
+    grad, base_neighbors, base_mask, overflow_dst, overflow_nbr, counts, n_iters
+):
+    """Apply ``n_iters`` of Jacobi gradient smoothing using compact adjacency."""
+
+    def body_fn(_, g):
+        nbr_sum = jnp.sum(
+            jnp.where(base_mask[:, :, None], g[base_neighbors], 0.0), axis=1
+        )
+        if overflow_dst.shape[0] > 0:
+            nbr_sum = nbr_sum.at[overflow_dst].add(g[overflow_nbr])
+        return (g + nbr_sum) / counts[:, None]
+
+    return jax.lax.fori_loop(0, n_iters, body_fn, grad)
 
 
 def smooth_gradient(grad, neighbors, mask, counts, n_iters):
-    """Apply n iterations of gradient smoothing (cached JIT compilation).
+    """Apply n iterations of gradient smoothing (single-compile dynamic JIT).
 
     Uses FreeSurfer-style uniform neighbor averaging. The effective smoothing
     radius grows as sqrt(n_iters) in terms of vertex hops.
@@ -475,8 +612,6 @@ def smooth_gradient(grad, neighbors, mask, counts, n_iters):
     if n_iters <= 0:
         return grad
 
-    # Get or create cached compiled function
-    if n_iters not in _smooth_gradient_cache:
-        _smooth_gradient_cache[n_iters] = _make_smooth_gradient_n(n_iters)
-
-    return _smooth_gradient_cache[n_iters](grad, neighbors, mask, counts)
+    return _smooth_gradient_dynamic(
+        grad, neighbors, mask, counts, jnp.asarray(n_iters, dtype=jnp.int32)
+    )

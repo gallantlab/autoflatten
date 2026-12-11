@@ -34,6 +34,9 @@ from .algorithm import (
 from ..logging import restore_logging, setup_logging
 
 from .config import (
+    CoarseToFineConfig,
+    DistanceOptimalScaleConfig,
+    FinalNegativeAreaRemovalConfig,
     FlattenConfig,
     KRingConfig,
     ConvergenceConfig,
@@ -65,7 +68,12 @@ from .energy import (
     get_vertices_with_negative_area,
 )
 
-from .init import flipfree_init, scale_to_area
+from .init import (
+    coarse_to_fine_init,
+    flipfree_init,
+    prolongate_intrinsic_numba,
+    scale_to_area,
+)
 
 __all__ = [
     # Main class
@@ -73,11 +81,14 @@ __all__ = [
     "TopologyError",
     # Configuration
     "FlattenConfig",
+    "CoarseToFineConfig",
+    "DistanceOptimalScaleConfig",
     "KRingConfig",
     "ConvergenceConfig",
     "LineSearchConfig",
     "PhaseConfig",
     "NegativeAreaRemovalConfig",
+    "FinalNegativeAreaRemovalConfig",
     "SpringSmoothingConfig",
     "get_kring_cache_filename",
     # Logging
@@ -106,7 +117,9 @@ __all__ = [
     "smooth_gradient",
     "compute_spring_displacement",
     "get_vertices_with_negative_area",
-    # Flip-free initialization
+    # Flip-free and coarse-to-fine initialization
     "flipfree_init",
     "scale_to_area",
+    "prolongate_intrinsic_numba",
+    "coarse_to_fine_init",
 ]

@@ -62,6 +62,35 @@ def build_mesh_graph(vertices, faces):
     return sparse.csr_matrix((data, (row, col)), shape=(n_vertices, n_vertices))
 
 
+def _optimal_scale_from_bins(bin_counts, bin_r_sums, scales):
+    """Evaluate ``mean(|s * d2 - dg| / dg)`` across ``scales`` from bin histograms."""
+    n_tot = bin_counts.sum()
+    if n_tot <= 0:
+        return 1.0
+    r_tot = bin_r_sums.sum()
+    # bins correspond to ascending 1/scales = (1/scales)[::-1]; reverse prefix sums
+    # so index m aligns with scales[m].
+    pref_c = np.cumsum(bin_counts)[:-1][::-1]
+    pref_r = np.cumsum(bin_r_sums)[:-1][::-1]
+    c_gt = n_tot - pref_c
+    r_gt = r_tot - pref_r
+    errs = ((pref_c - c_gt) + scales * (r_gt - pref_r)) / n_tot
+    return float(scales[int(np.argmin(errs))])
+
+
+def _optimal_scale_grid(d2, dg, scales=None):
+    """Exact O(N) evaluation of ``argmin_s mean(|s * d2 - dg| / dg)`` over ``scales``."""
+    if scales is None:
+        scales = np.linspace(0.85, 1.20, 71)
+    r = d2 / dg
+    inv_asc = (1.0 / scales)[::-1]
+    bins = np.searchsorted(inv_asc, r, side="left")
+    n_bins = len(scales) + 1
+    bin_counts = np.bincount(bins, minlength=n_bins).astype(np.float64)
+    bin_r_sums = np.bincount(bins, weights=r, minlength=n_bins)
+    return _optimal_scale_from_bins(bin_counts, bin_r_sums, scales)
+
+
 def distance_optimal_scale(vertices, faces, uv, n_sources=200, seed=0, radius=None):
     """Global scale ``s*`` that makes a flat map metrically match true geodesic distances.
 
@@ -95,7 +124,7 @@ def distance_optimal_scale(vertices, faces, uv, n_sources=200, seed=0, radius=No
     f = np.ascontiguousarray(faces, dtype=np.int64)
     uv = np.ascontiguousarray(uv, dtype=np.float64)
     n_v = v.shape[0]
-    if n_v == 0:
+    if n_v < 2 or len(f) == 0:
         return 1.0
 
     rng = np.random.default_rng(seed)
@@ -104,24 +133,31 @@ def distance_optimal_scale(vertices, faces, uv, n_sources=200, seed=0, radius=No
     data = igl.HeatGeodesicsData()
     igl.heat_geodesics_precompute(v, f, data)
 
-    d2_all, dg_all = [], []
+    scales = np.linspace(0.85, 1.20, 71)
+    inv_asc = (1.0 / scales)[::-1]
+    n_bins = len(scales) + 1
+    bin_counts = np.zeros(n_bins, dtype=np.float64)
+    bin_r_sums = np.zeros(n_bins, dtype=np.float64)
+
+    uv_x = uv[:, 0]
+    uv_y = uv[:, 1]
     for s in srcs:
         geo = igl.heat_geodesics_solve(data, np.array([s], dtype=np.int64))
-        mask = geo > 1e-6
+        chord = np.linalg.norm(v - v[s], axis=1)
+        # Reject corrupted heat solves that violate the Euclidean chord lower bound
+        if int(((chord > 1e-6) & (geo < 0.5 * chord)).sum()) > 5:
+            continue
+        mask = (geo > 1e-6) & (geo >= 0.5 * chord)
         if radius is not None:
             mask &= geo <= radius
         if not np.any(mask):
             continue
-        d2_all.append(np.linalg.norm(uv[mask] - uv[s], axis=1))
-        dg_all.append(geo[mask])
+        r = np.hypot(uv_x[mask] - uv_x[s], uv_y[mask] - uv_y[s]) / geo[mask]
+        bins = np.searchsorted(inv_asc, r, side="left")
+        bin_counts += np.bincount(bins, minlength=n_bins)
+        bin_r_sums += np.bincount(bins, weights=r, minlength=n_bins)
 
-    if not d2_all:
-        return 1.0
-    d2 = np.concatenate(d2_all)
-    dg = np.concatenate(dg_all)
-    scales = np.linspace(0.85, 1.20, 71)
-    errs = np.array([np.mean(np.abs(sc * d2 - dg) / dg) for sc in scales])
-    return float(scales[int(np.argmin(errs))])
+    return _optimal_scale_from_bins(bin_counts, bin_r_sums, scales)
 
 
 def get_k_ring(faces, n_vertices, k):
@@ -324,17 +360,30 @@ def get_k_ring_fast(faces, n_vertices, k):
     return k_rings
 
 
+def _build_adj_csr(faces, n_vertices):
+    """Build sorted CSR adjacency arrays ``(adj_flat, adj_offsets)`` from faces."""
+    if len(faces) == 0 or n_vertices == 0:
+        return np.empty(0, dtype=np.int64), np.zeros(n_vertices + 1, dtype=np.int64)
+    f = np.asarray(faces, dtype=np.int64)
+    src = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+    dst = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+    keys = (src << 32) | dst
+    u_keys = np.unique(keys)
+    u_src = u_keys >> 32
+    u_dst = (u_keys & 0xFFFFFFFF).astype(np.int64)
+    counts = np.bincount(u_src, minlength=n_vertices)
+    offsets = np.zeros(n_vertices + 1, dtype=np.int64)
+    np.cumsum(counts, out=offsets[1:])
+    return u_dst, offsets
+
+
 def get_k_ring_fast_flat(faces, n_vertices, k):
     """k-ring neighbors in flat (concatenated) form: ``(k_rings_flat, offsets)``.
 
     Same computation as :func:`get_k_ring_fast` but returns the flat arrays directly so
     callers that also compute per-vertex distances can avoid rebuilding the layout.
     """
-    adj = igl.adjacency_list(faces.astype(np.int64))
-    adj_flat = np.concatenate([np.array(a, dtype=np.int64) for a in adj])
-    adj_offsets = np.zeros(n_vertices + 1, dtype=np.int64)
-    for i, a in enumerate(adj):
-        adj_offsets[i + 1] = adj_offsets[i] + len(a)
+    adj_flat, adj_offsets = _build_adj_csr(faces, n_vertices)
 
     # Compute k-rings in parallel (one scratch buffer per chunk)
     n_chunks = max(1, min(numba.get_num_threads(), max(1, n_vertices // 2000)))
@@ -612,7 +661,14 @@ def _kring_distances_kernel(
 
 
 def compute_kring_geodesic_distances(
-    vertices, faces, k, correction=None, use_numba=True, n_threads=None, tqdm_position=0
+    vertices,
+    faces,
+    k,
+    correction=None,
+    use_numba=True,
+    n_threads=None,
+    tqdm_position=0,
+    return_padded=False,
 ):
     """Compute geodesic distances from each vertex to its k-ring neighbors.
 
@@ -637,12 +693,15 @@ def compute_kring_geodesic_distances(
         Number of threads for parallel k-ring computation
     tqdm_position : int, optional
         Position of tqdm progress bar (for stacking bars in parallel execution)
+    return_padded : bool, optional
+        If True, return ``(neighbors_padded, targets_padded, mask, total_neighbors)``
+        directly instead of ragged per-vertex lists.
 
     Returns
     -------
-    k_rings : list of ndarray
+    k_rings : list of ndarray (when ``return_padded=False``)
         k_rings[i] contains indices of vertices in k-ring of vertex i
-    distances : list of ndarray
+    distances : list of ndarray (when ``return_padded=False``)
         distances[i] contains geodesic distances from vertex i
         to each vertex in its k-ring (same order as k_rings[i])
     """
@@ -673,6 +732,22 @@ def compute_kring_geodesic_distances(
             correction,
             n_chunks,
         )
+        if return_padded:
+            counts = np.diff(offsets)
+            max_nb = int(counts.max()) if n_vertices > 0 else 0
+            neighbors_padded = np.zeros((n_vertices, max_nb), dtype=np.int32)
+            targets_padded = np.zeros((n_vertices, max_nb), dtype=np.float64)
+            mask = np.zeros((n_vertices, max_nb), dtype=bool)
+            total_neighbors = int(offsets[n_vertices])
+            if total_neighbors > 0:
+                rows = np.repeat(np.arange(n_vertices, dtype=np.int64), counts)
+                cols = np.arange(total_neighbors, dtype=np.int64) - np.repeat(
+                    offsets[:-1], counts
+                )
+                neighbors_padded[rows, cols] = rings_flat.astype(np.int32)
+                targets_padded[rows, cols] = dist_flat
+                mask[rows, cols] = True
+            return neighbors_padded, targets_padded, mask, total_neighbors
         k_rings = [rings_flat[offsets[v] : offsets[v + 1]] for v in range(n_vertices)]
         distances = [dist_flat[offsets[v] : offsets[v + 1]] for v in range(n_vertices)]
         return k_rings, distances
@@ -688,6 +763,11 @@ def compute_kring_geodesic_distances(
             leave=True,
         )
     ]
+    if return_padded:
+        from .energy import prepare_metric_data
+
+        neighbors_padded, targets_padded, mask = prepare_metric_data(k_rings, distances)
+        return neighbors_padded, targets_padded, mask, int(mask.sum())
     return k_rings, distances
 
 
@@ -697,8 +777,11 @@ def compute_kring_geodesic_distances(
 
 
 @njit(parallel=True, cache=True)
-def _get_rings_by_level_numba(adj_flat, adj_offsets, k):
+def _get_rings_by_level_numba(adj_flat, adj_offsets, k, n_chunks):
     """Compute k-ring neighbors organized by level in parallel using Numba.
+
+    Parallelism is over chunks with per-chunk scratch allocated once and reset
+    only on touched vertices, matching :func:`_get_k_rings_numba`.
 
     Parameters
     ----------
@@ -708,6 +791,8 @@ def _get_rings_by_level_numba(adj_flat, adj_offsets, k):
         Offsets into adj_flat for each vertex (length n_vertices + 1)
     k : int
         Number of rings
+    n_chunks : int
+        Number of parallel chunks (typically the thread count)
 
     Returns
     -------
@@ -717,34 +802,51 @@ def _get_rings_by_level_numba(adj_flat, adj_offsets, k):
         level_offsets[v, l] is the start offset for vertex v, level l in rings_flat
     """
     n_vertices = len(adj_offsets) - 1
+    chunk_size = (n_vertices + n_chunks - 1) // n_chunks
+
+    visited = np.zeros((n_chunks, n_vertices), dtype=np.bool_)
+    cur = np.empty((n_chunks, n_vertices), dtype=np.int64)
+    nxt = np.empty((n_chunks, n_vertices), dtype=np.int64)
+    touched = np.empty((n_chunks, n_vertices), dtype=np.int64)
 
     # First pass: compute sizes for each vertex at each level
     sizes = np.zeros((n_vertices, k), dtype=np.int64)
 
-    for v in prange(n_vertices):
-        visited = np.zeros(n_vertices, dtype=np.bool_)
-        visited[v] = True
+    for c in prange(n_chunks):
+        vis = visited[c]
+        tch = touched[c]
+        v_start = c * chunk_size
+        v_end = min(v_start + chunk_size, n_vertices)
+        for v in range(v_start, v_end):
+            cl = cur[c]
+            nl = nxt[c]
+            nt = 0
+            vis[v] = True
+            tch[nt] = v
+            nt += 1
+            cl[0] = v
+            csz = 1
 
-        current_level = np.empty(n_vertices, dtype=np.int64)
-        next_level = np.empty(n_vertices, dtype=np.int64)
-        current_size = 1
-        current_level[0] = v
+            for level in range(k):
+                nsz = 0
+                for i in range(csz):
+                    u = cl[i]
+                    start = adj_offsets[u]
+                    end = adj_offsets[u + 1]
+                    for j in range(start, end):
+                        neighbor = adj_flat[j]
+                        if not vis[neighbor]:
+                            vis[neighbor] = True
+                            tch[nt] = neighbor
+                            nt += 1
+                            nl[nsz] = neighbor
+                            nsz += 1
+                sizes[v, level] = nsz
+                cl, nl = nl, cl
+                csz = nsz
 
-        for level in range(k):
-            next_size = 0
-            for i in range(current_size):
-                u = current_level[i]
-                start = adj_offsets[u]
-                end = adj_offsets[u + 1]
-                for j in range(start, end):
-                    neighbor = adj_flat[j]
-                    if not visited[neighbor]:
-                        visited[neighbor] = True
-                        next_level[next_size] = neighbor
-                        next_size += 1
-            sizes[v, level] = next_size
-            current_level, next_level = next_level, current_level
-            current_size = next_size
+            for i in range(nt):
+                vis[tch[i]] = False
 
     # Build offsets: level_offsets[v, l] = start of vertex v, level l
     level_offsets = np.zeros((n_vertices, k + 1), dtype=np.int64)
@@ -761,35 +863,46 @@ def _get_rings_by_level_numba(adj_flat, adj_offsets, k):
     rings_flat = np.empty(total_size, dtype=np.int64)
 
     # Second pass: fill rings
-    for v in prange(n_vertices):
-        visited = np.zeros(n_vertices, dtype=np.bool_)
-        visited[v] = True
+    for c in prange(n_chunks):
+        vis = visited[c]
+        tch = touched[c]
+        v_start = c * chunk_size
+        v_end = min(v_start + chunk_size, n_vertices)
+        for v in range(v_start, v_end):
+            cl = cur[c]
+            nl = nxt[c]
+            nt = 0
+            vis[v] = True
+            tch[nt] = v
+            nt += 1
+            cl[0] = v
+            csz = 1
 
-        current_level = np.empty(n_vertices, dtype=np.int64)
-        next_level = np.empty(n_vertices, dtype=np.int64)
-        current_size = 1
-        current_level[0] = v
+            for level in range(k):
+                nsz = 0
+                for i in range(csz):
+                    u = cl[i]
+                    start = adj_offsets[u]
+                    end = adj_offsets[u + 1]
+                    for j in range(start, end):
+                        neighbor = adj_flat[j]
+                        if not vis[neighbor]:
+                            vis[neighbor] = True
+                            tch[nt] = neighbor
+                            nt += 1
+                            nl[nsz] = neighbor
+                            nsz += 1
 
-        for level in range(k):
-            next_size = 0
-            for i in range(current_size):
-                u = current_level[i]
-                start = adj_offsets[u]
-                end = adj_offsets[u + 1]
-                for j in range(start, end):
-                    neighbor = adj_flat[j]
-                    if not visited[neighbor]:
-                        visited[neighbor] = True
-                        next_level[next_size] = neighbor
-                        next_size += 1
+                # Store this level's results
+                out_start = level_offsets[v, level]
+                for i in range(nsz):
+                    rings_flat[out_start + i] = nl[i]
 
-            # Store this level's results
-            out_start = level_offsets[v, level]
-            for i in range(next_size):
-                rings_flat[out_start + i] = next_level[i]
+                cl, nl = nl, cl
+                csz = nsz
 
-            current_level, next_level = next_level, current_level
-            current_size = next_size
+            for i in range(nt):
+                vis[tch[i]] = False
 
     return rings_flat, level_offsets
 
@@ -814,16 +927,13 @@ def get_rings_by_level_fast(faces, n_vertices, k):
         rings[v][level] contains vertices at exactly level+1 hops from vertex v
         (level 0 = 1-ring, level 1 = 2-ring, etc.)
     """
-    # Build adjacency list and flatten for Numba
-    adj = igl.adjacency_list(faces.astype(np.int64))
-
-    adj_flat = np.concatenate([np.array(a, dtype=np.int64) for a in adj])
-    adj_offsets = np.zeros(n_vertices + 1, dtype=np.int64)
-    for i, a in enumerate(adj):
-        adj_offsets[i + 1] = adj_offsets[i] + len(a)
+    adj_flat, adj_offsets = _build_adj_csr(faces, n_vertices)
 
     # Compute rings in parallel
-    rings_flat, level_offsets = _get_rings_by_level_numba(adj_flat, adj_offsets, k)
+    n_chunks = max(1, min(numba.get_num_threads(), max(1, n_vertices // 2000)))
+    rings_flat, level_offsets = _get_rings_by_level_numba(
+        adj_flat, adj_offsets, k, n_chunks
+    )
 
     # Convert back to list of list of arrays
     all_rings = []
@@ -1063,8 +1173,8 @@ def _select_angular_samples_njit(angles, n_samples):
 def _angular_kring_kernel(
     vertices,
     normals,
-    rings_flat,
-    level_offsets,
+    adj_flat,
+    adj_offsets,
     indptr,
     indices,
     data,
@@ -1074,20 +1184,15 @@ def _angular_kring_kernel(
     max_nb,
     n_chunks,
 ):
-    """Fused, parallel per-vertex angular sampling + limited Dijkstra.
+    """Fused, parallel per-vertex k-ring BFS + angular sampling + limited Dijkstra.
 
     Reproduces the serial loop of :func:`compute_kring_geodesic_distances_angular`
-    bit-for-bit (tangent-plane projection -> per-ring angular sampling -> limited
-    Dijkstra) but parallelized over chunks so all CPU cores are used. Each chunk owns
-    its own scratch (dist / visited / target / heap), allocated once and reset only on
-    the touched entries between vertices; a naive port that called
-    ``_limited_dijkstra_numba`` inside the ``prange`` allocated five O(n_vertices) arrays
-    per vertex, melting the allocator across threads (see ``_kring_distances_kernel``).
-    Each chunk writes only its own output rows, so there are no races and the result is
-    deterministic.
+    bit-for-bit (BFS level discovery -> tangent-plane projection -> per-ring angular
+    sampling -> limited Dijkstra) in a single pass with chunked per-thread scratch
+    allocated once and reset only on touched vertices. Eliminates intermediate
+    ``rings_flat`` / ``level_offsets`` buffers.
 
-    Returns dense ``(n_vertices, max_nb)`` neighbor/distance arrays plus a per-vertex count;
-    the caller slices each row to ``count`` to rebuild the ragged lists.
+    Returns dense ``(n_vertices, max_nb)`` neighbor/distance arrays plus a per-vertex count.
     """
     n_vertices = vertices.shape[0]
     nv = len(indptr) - 1
@@ -1096,11 +1201,14 @@ def _angular_kring_kernel(
     out_dist = np.zeros((n_vertices, max_nb), dtype=np.float64)
     out_count = np.zeros(n_vertices, dtype=np.int64)
 
-    # Per-chunk scratch, allocated once (not per vertex). Priority queue is an unsorted
-    # array with linear-scan extract-min (see the Dijkstra loop below) -- matching the
-    # serial _limited_dijkstra_numba, which is fast enough for these local neighborhoods.
-    # Capacity is 3*nv because a vertex may be pushed several times before it is popped
-    # (stale entries are skipped via `visited`), so the queue can exceed nv.
+    # Per-chunk BFS scratch (allocated once, reset via bfs_touched)
+    bfs_visited = np.zeros((n_chunks, nv), dtype=np.bool_)
+    bfs_cur = np.empty((n_chunks, nv), dtype=np.int64)
+    bfs_nxt = np.empty((n_chunks, nv), dtype=np.int64)
+    bfs_touched = np.empty((n_chunks, nv), dtype=np.int64)
+
+    # Per-chunk Dijkstra scratch (allocated once, reset via touched). Priority queue is
+    # an unsorted array with linear-scan extract-min -- matching _limited_dijkstra_numba.
     dist = np.full((n_chunks, nv), INF)
     visited = np.zeros((n_chunks, nv), dtype=np.bool_)
     is_target = np.zeros((n_chunks, nv), dtype=np.bool_)
@@ -1112,6 +1220,8 @@ def _angular_kring_kernel(
     chunk_size = (n_vertices + n_chunks - 1) // n_chunks
 
     for c in prange(n_chunks):
+        bvis = bfs_visited[c]
+        btch = bfs_touched[c]
         d_t = dist[c]
         vis = visited[c]
         tgt = is_target[c]
@@ -1145,26 +1255,48 @@ def _angular_kring_kernel(
             vy = nz * ux - nx * uz
             vz = nx * uy - ny * ux
 
+            # Single-pass k-level BFS fused with per-ring tangent projection & sampling.
+            cl = bfs_cur[c]
+            nl = bfs_nxt[c]
+            bfs_nt = 0
+            bvis[v] = True
+            btch[bfs_nt] = v
+            bfs_nt += 1
+            cl[0] = v
+            csz = 1
+
             count = 0
-            for level in range(k):
-                start = level_offsets[v, level]
-                end = level_offsets[v, level + 1]
-                m = end - start
-                if m == 0:
-                    continue
-                angles = np.empty(m, dtype=np.float64)
-                for i in range(m):
-                    idx = rings_flat[start + i]
-                    px = vertices[idx, 0] - cx
-                    py = vertices[idx, 1] - cy
-                    pz = vertices[idx, 2] - cz
-                    xx = px * ux + py * uy + pz * uz
-                    yy = px * vx + py * vy + pz * vz
-                    angles[i] = np.arctan2(yy, xx)
-                sel = _select_angular_samples_njit(angles, n_samples)
-                for s in range(sel.shape[0]):
-                    out_nb[v, count] = rings_flat[start + sel[s]]
-                    count += 1
+            for _ in range(k):
+                nsz = 0
+                for i in range(csz):
+                    u_bfs = cl[i]
+                    for j in range(adj_offsets[u_bfs], adj_offsets[u_bfs + 1]):
+                        nb = adj_flat[j]
+                        if not bvis[nb]:
+                            bvis[nb] = True
+                            btch[bfs_nt] = nb
+                            bfs_nt += 1
+                            nl[nsz] = nb
+                            nsz += 1
+                if nsz > 0:
+                    angles = np.empty(nsz, dtype=np.float64)
+                    for i in range(nsz):
+                        idx = nl[i]
+                        px = vertices[idx, 0] - cx
+                        py = vertices[idx, 1] - cy
+                        pz = vertices[idx, 2] - cz
+                        xx = px * ux + py * uy + pz * uz
+                        yy = px * vx + py * vy + pz * vz
+                        angles[i] = np.arctan2(yy, xx)
+                    sel = _select_angular_samples_njit(angles, n_samples)
+                    for s in range(sel.shape[0]):
+                        out_nb[v, count] = nl[sel[s]]
+                        count += 1
+                cl, nl = nl, cl
+                csz = nsz
+
+            for i in range(bfs_nt):
+                bvis[btch[i]] = False
 
             out_count[v] = count
             if count == 0:
@@ -1241,6 +1373,7 @@ def compute_kring_geodesic_distances_angular(
     use_numba=True,
     n_threads=None,
     tqdm_position=0,
+    return_padded=False,
 ):
     """Compute geodesic distances with angular sampling at each ring.
 
@@ -1266,12 +1399,15 @@ def compute_kring_geodesic_distances_angular(
         Number of threads for Numba
     tqdm_position : int, optional
         Position of tqdm progress bar (for stacking bars in parallel execution)
+    return_padded : bool, optional
+        If True, return ``(neighbors_padded, targets_padded, mask, total_neighbors)``
+        directly instead of ragged per-vertex lists.
 
     Returns
     -------
-    k_rings : list of ndarray
+    k_rings : list of ndarray (when ``return_padded=False``)
         Sampled neighbor indices for each vertex
-    distances : list of ndarray
+    distances : list of ndarray (when ``return_padded=False``)
         Geodesic distances to sampled neighbors
     """
     n_vertices = len(vertices)
@@ -1292,16 +1428,10 @@ def compute_kring_geodesic_distances_angular(
 
     print(f"Angular sampling ({n_samples_per_ring} per ring)...")
     if use_numba:
-        # Fused parallel path: build flat rings, then run the prange kernel over all
-        # vertices (tangent projection + angular sampling + limited Dijkstra). Output is
-        # bit-identical to the serial loop below but uses all cores.
+        # Fused parallel path: single-pass BFS + tangent projection + angular sampling +
+        # limited Dijkstra over chunk-local scratch.
         print(f"Computing {k}-ring neighbors by level...")
-        adj = igl.adjacency_list(faces.astype(np.int64))
-        adj_flat = np.concatenate([np.array(a, dtype=np.int64) for a in adj])
-        adj_offsets = np.zeros(n_vertices + 1, dtype=np.int64)
-        for i, a in enumerate(adj):
-            adj_offsets[i + 1] = adj_offsets[i] + len(a)
-        rings_flat, level_offsets = _get_rings_by_level_numba(adj_flat, adj_offsets, k)
+        adj_flat, adj_offsets = _build_adj_csr(faces, n_vertices)
 
         verts64 = np.ascontiguousarray(vertices, dtype=np.float64)
         norms64 = np.ascontiguousarray(normals, dtype=np.float64)
@@ -1311,8 +1441,8 @@ def compute_kring_geodesic_distances_angular(
         out_nb, out_dist, out_count = _angular_kring_kernel(
             verts64,
             norms64,
-            rings_flat,
-            level_offsets,
+            adj_flat,
+            adj_offsets,
             graph.indptr,
             graph.indices,
             graph.data,
@@ -1322,12 +1452,26 @@ def compute_kring_geodesic_distances_angular(
             k * n_samples_per_ring,
             n_chunks,
         )
+        total_neighbors = int(out_count.sum())
+        avg_neighbors = total_neighbors / n_vertices if n_vertices > 0 else 0.0
+        print(
+            f"Average neighbors per vertex: {avg_neighbors:.1f} "
+            f"(max possible: {k * n_samples_per_ring})"
+        )
+        if return_padded:
+            max_used = int(out_count.max()) if n_vertices > 0 else 0
+            mask = np.arange(max_used)[None, :] < out_count[:, None]
+            neighbors_padded = np.where(mask, out_nb[:, :max_used], 0).astype(np.int32)
+            targets_padded = out_dist[:, :max_used]
+            return neighbors_padded, targets_padded, mask, total_neighbors
+
         sampled_neighbors = [
             out_nb[v, : out_count[v]].copy() for v in range(n_vertices)
         ]
         sampled_distances = [
             out_dist[v, : out_count[v]].copy() for v in range(n_vertices)
         ]
+        return sampled_neighbors, sampled_distances
     else:
         # Serial fallback (kept for parity / debugging).
         print(f"Computing {k}-ring neighbors by level...")
@@ -1368,10 +1512,18 @@ def compute_kring_geodesic_distances_angular(
 
     # Summary stats
     total_neighbors = sum(len(n) for n in sampled_neighbors)
-    avg_neighbors = total_neighbors / n_vertices
+    avg_neighbors = total_neighbors / n_vertices if n_vertices > 0 else 0.0
     print(
         f"Average neighbors per vertex: {avg_neighbors:.1f} "
         f"(max possible: {k * n_samples_per_ring})"
     )
+
+    if return_padded:
+        from .energy import prepare_metric_data
+
+        neighbors_padded, targets_padded, mask = prepare_metric_data(
+            sampled_neighbors, sampled_distances
+        )
+        return neighbors_padded, targets_padded, mask, total_neighbors
 
     return sampled_neighbors, sampled_distances
