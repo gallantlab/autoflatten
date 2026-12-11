@@ -1107,6 +1107,7 @@ def cmd_gui(args):
             export_dir=args.output_dir,
             open_browser=not args.no_browser,
             template_path=args.template_file,
+            parcellation=getattr(args, "parcellation", None),
         )
     except Exception as e:
         print(f"Error starting GUI server: {e}")
@@ -1576,6 +1577,13 @@ Examples:
     parser_gui.add_argument(
         "--template-file",
         help="Path to custom JSON template file defining cuts",
+    )
+    parser_gui.add_argument(
+        "--parcellation",
+        help=(
+            "FreeSurfer parcellation name (e.g. aparc, aparc.a2009s, aparc.DKTatlas) "
+            "or path to a .annot file to preload"
+        ),
     )
     parser_gui.add_argument(
         "--host",

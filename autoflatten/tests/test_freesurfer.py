@@ -11,11 +11,14 @@ import pytest
 
 import autoflatten.freesurfer as fs
 from autoflatten.freesurfer import (
+    DESIKAN_KILLIANY_LUT,
     create_label_file,
     create_patch_file,
     create_patch_from_keep,
     is_freesurfer_available,
+    read_freesurfer_annot,
     read_freesurfer_label,
+    read_freesurfer_lut,
     run_mris_flatten,
 )
 
@@ -798,3 +801,114 @@ class TestRunMrisFlatten:
 
         if os.path.exists(temp_root):
             shutil.rmtree(temp_root)
+
+
+def test_read_freesurfer_lut_builtin_and_custom_file(tmp_path, monkeypatch):
+    """Test FreeSurferColorLUT.txt parsing and built-in Desikan-Killiany LUT."""
+    monkeypatch.delenv("FREESURFER_HOME", raising=False)
+    lut = read_freesurfer_lut()
+    assert lut["bankssts"] == (25, 100, 40)
+    assert lut["ctx-lh-cuneus"] == (220, 20, 100)
+    assert lut["ctx-rh-pericalcarine"] == (120, 100, 60)
+    assert lut["insula"] == (255, 192, 32)
+    assert len(DESIKAN_KILLIANY_LUT) == 36
+
+    with pytest.raises(FileNotFoundError):
+        read_freesurfer_lut(tmp_path / "missing_lut.txt")
+
+    fs_home = tmp_path / "fshome"
+    fs_home.mkdir()
+    lut_file = fs_home / "FreeSurferColorLUT.txt"
+    lut_file.write_text(
+        "# FreeSurfer LUT\n"
+        "11101 ctx_lh_G_and_S_frontomargin 23 220 60 0\n"
+        "99999 custom_roi 12 34 56 0\n"
+    )
+    monkeypatch.setenv("FREESURFER_HOME", str(fs_home))
+    lut_env = read_freesurfer_lut()
+    assert lut_env["ctx_lh_G_and_S_frontomargin"] == (23, 220, 60)
+    assert lut_env["custom_roi"] == (12, 34, 56)
+
+
+def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
+    """Test reading v2, sparse DKT-style v2, v1, and ctab-less .annot files."""
+    import nibabel as nib
+
+    # 1. Standard v2 .annot written via nibabel, including non-LUT custom parcel
+    #    and an aparc parcel with non-standard ctab RGB that should snap to FreeSurfer LUT
+    ctab = np.array(
+        [
+            [25, 5, 25, 0, 0],     # unknown -> -1
+            [99, 88, 77, 0, 0],    # pericalcarine (perturbed ctab -> snaps to LUT 120,100,60)
+            [220, 20, 100, 0, 0],  # cuneus -> LUT 220,20,100
+            [11, 22, 33, 0, 0],    # custom_visual_roi -> keeps ctab 11,22,33
+        ],
+        dtype=np.int32,
+    )
+    names = ["unknown", "pericalcarine", "cuneus", "custom_visual_roi"]
+    raw_labels = np.array([-1, 0, 1, 2, 3, 1], dtype=np.int32)
+    annot_v2 = tmp_path / "lh.aparc.annot"
+    nib.freesurfer.write_annot(str(annot_v2), raw_labels, ctab, names)
+
+    labels, parcels = read_freesurfer_annot(annot_v2)
+    assert len(parcels) == 3
+    assert [p["name"] for p in parcels] == [
+        "pericalcarine",
+        "cuneus",
+        "custom_visual_roi",
+    ]
+    assert parcels[0]["rgb"] == [120, 100, 60]
+    assert parcels[0]["hex"] == "#78643c"
+    assert parcels[1]["rgb"] == [220, 20, 100]
+    assert parcels[1]["hex"] == "#dc1464"
+    assert parcels[2]["rgb"] == [11, 22, 33]
+    assert parcels[2]["hex"] == "#0b1621"
+    np.testing.assert_array_equal(labels, np.array([-1, -1, 0, 1, 2, 0], dtype=np.int32))
+
+    # 2. Sparse v2 .annot (like aparc.DKTatlas.annot where entries_to_read < max_struc)
+    sparse_path = tmp_path / "lh.aparc.DKTatlas.annot"
+    cuneus_code = 220 | (20 << 8) | (100 << 16)
+    insula_code = 255 | (192 << 8) | (32 << 16)
+    with open(sparse_path, "wb") as fp:
+        fp.write(struct.pack(">i", 4))
+        fp.write(
+            struct.pack(
+                ">8i",
+                0, 0,
+                1, cuneus_code,
+                2, insula_code,
+                3, cuneus_code,
+            )
+        )
+        fp.write(struct.pack(">i", 1))   # has_ctab
+        fp.write(struct.pack(">i", -2))  # v2 format
+        fp.write(struct.pack(">i", 36))  # max_struc = 36 (sparse!)
+        orig = b"colortable_desikan_killiany.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        fp.write(struct.pack(">i", 2))   # only 2 entries present: idx 5 & idx 35
+        for idx, nm, (r, g, b) in [
+            (5, b"cuneus\x00", (220, 20, 100)),
+            (35, b"insula\x00", (255, 192, 32)),
+        ]:
+            fp.write(struct.pack(">2i", idx, len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, 0))
+
+    s_labels, s_parcels = read_freesurfer_annot(sparse_path)
+    assert [p["name"] for p in s_parcels] == ["cuneus", "insula"]
+    assert [p["annot_index"] for p in s_parcels] == [5, 35]
+    assert s_parcels[1]["rgb"] == [255, 192, 32]
+    np.testing.assert_array_equal(s_labels, np.array([-1, 0, 1, 0], dtype=np.int32))
+
+    # 3. No-ctab .annot fallback (recovers RGB + name from FreeSurfer LUT)
+    no_ctab_path = tmp_path / "lh.noctab.annot"
+    lingual_code = 225 | (140 << 8) | (140 << 16)
+    with open(no_ctab_path, "wb") as fp:
+        fp.write(struct.pack(">i", 3))
+        fp.write(struct.pack(">6i", 0, 0, 1, lingual_code, 2, cuneus_code))
+        fp.write(struct.pack(">i", 0))  # has_ctab = 0
+
+    nc_labels, nc_parcels = read_freesurfer_annot(no_ctab_path, hemi="lh")
+    names_by_id = {p["id"]: p["name"] for p in nc_parcels}
+    assert names_by_id[int(nc_labels[1])] == "lingual"
+    assert names_by_id[int(nc_labels[2])] == "cuneus"
+    assert int(nc_labels[0]) == -1

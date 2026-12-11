@@ -52,7 +52,9 @@ from autoflatten.flatten.init import flipfree_init, scale_to_area
 from autoflatten.freesurfer import (
     create_patch_file,
     extract_patch_faces,
+    read_freesurfer_annot,
     read_freesurfer_label,
+    read_freesurfer_lut,
     read_surface,
 )
 from autoflatten.utils import load_json, save_json
@@ -73,6 +75,29 @@ CUSTOM_CUT_COLORS: list[str] = [
     "#f43f5e",
     "#8b5cf6",
 ]
+
+PARCELLATION_DISPLAY_NAMES: dict[str, str] = {
+    "aparc": "aparc (Desikan-Killiany)",
+    "aparc.a2009s": "aparc.a2009s (Destrieux)",
+    "aparc.DKTatlas": "aparc.DKTatlas (DKT)",
+    "aparc.DKTatlas40": "aparc.DKTatlas40 (DKT40)",
+    "aparc.pial": "aparc.pial",
+    "BA_exvivo": "BA_exvivo (Brodmann)",
+    "BA_exvivo.thresh": "BA_exvivo.thresh (Brodmann Thresh)",
+    "PALS_B12_Brodmann": "PALS_B12_Brodmann",
+    "PALS_B12_Lobes": "PALS_B12_Lobes",
+    "PALS_B12_OrbitoFrontal": "PALS_B12_OrbitoFrontal",
+    "PALS_B12_Visuotopic": "PALS_B12_Visuotopic",
+    "Yeo2011_7Networks_N1000": "Yeo2011 (7 Networks)",
+    "Yeo2011_17Networks_N1000": "Yeo2011 (17 Networks)",
+}
+
+_PARCELLATION_PRIORITY: dict[str, int] = {
+    "aparc": 0,
+    "aparc.DKTatlas": 1,
+    "aparc.DKTatlas40": 2,
+    "aparc.a2009s": 3,
+}
 
 PATCH_PRESETS: list[dict[str, Any]] = [
     {
@@ -369,6 +394,7 @@ class RealtimeFlattenEngine:
         subjects_dir: str | None = None,
         target_coarse_faces: int = 16000,
         template_path: str | None = None,
+        parcellation: str | None = None,
     ):
         if hemi not in ("lh", "rh"):
             raise ValueError(f"hemi must be 'lh' or 'rh', got {hemi!r}")
@@ -583,6 +609,16 @@ class RealtimeFlattenEngine:
         self.patch_coarse_mask: np.ndarray | None = None
         self.patch_border_coarse: np.ndarray = np.array([], dtype=np.int64)
         self.patch_border_fine: np.ndarray = np.array([], dtype=np.int64)
+
+        # Cortical parcellation (.annot) state & caches
+        self._fs_lut: dict[str, tuple[int, int, int]] | None = None
+        self._fsavg_to_subj_nn: np.ndarray | None = None
+        self._custom_parcellations: dict[str, Path] = {}
+        self._parcellation_cache: dict[str, dict[str, Any]] = {}
+        self.active_parcellation_id: str | None = None
+        self.parcellation_enabled: bool = False
+        if parcellation:
+            self.load_parcellation(parcellation)
 
         self.startup_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -1348,6 +1384,260 @@ class RealtimeFlattenEngine:
                 {"id": p["id"], "name": p["name"], "radius_mm": p["radius_mm"]}
                 for p in PATCH_PRESETS
             ],
+            "parcellations": self.list_parcellations(),
+            "parcellation": self.get_parcellation_payload(),
+        }
+
+    def _get_freesurfer_lut(self) -> dict[str, tuple[int, int, int]]:
+        if self._fs_lut is None:
+            self._fs_lut = read_freesurfer_lut()
+        return self._fs_lut
+
+    def _get_fsavg_to_subj_nn(self) -> np.ndarray:
+        if self._fsavg_to_subj_nn is None:
+            if self._src_sphere is None or self._trg_sphere is None:
+                raise RuntimeError(
+                    f"Cannot project fsaverage parcellation: {self.hemi}.sphere.reg "
+                    f"missing for {self.subject} or fsaverage."
+                )
+            src_norm = np.linalg.norm(self._src_sphere, axis=1, keepdims=True)
+            trg_norm = np.linalg.norm(self._trg_sphere, axis=1, keepdims=True)
+            src_u = self._src_sphere / np.maximum(src_norm, 1e-12)
+            trg_u = self._trg_sphere / np.maximum(trg_norm, 1e-12)
+            _, nn = cKDTree(src_u).query(trg_u)
+            self._fsavg_to_subj_nn = np.asarray(nn, dtype=np.int64)
+        return self._fsavg_to_subj_nn
+
+    def _discover_parcellation_sources(
+        self,
+    ) -> dict[str, tuple[Path, str, str]]:
+        """Return ``{parc_id: (annot_path, source, display_label)}``."""
+        prefix = f"{self.hemi}."
+        suffix = ".annot"
+        found: dict[str, tuple[Path, str, str]] = {}
+
+        for pid, cpath in self._custom_parcellations.items():
+            if cpath.is_file():
+                base_lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
+                found[pid] = (cpath, "file", base_lbl)
+
+        subj_label_dir = self.subject_dir / "label"
+        if subj_label_dir.is_dir():
+            for p in sorted(subj_label_dir.glob(f"{prefix}*{suffix}")):
+                if not p.is_file():
+                    continue
+                pid = p.name[len(prefix) : -len(suffix)]
+                if not pid or pid in found:
+                    continue
+                lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
+                found[pid] = (p, "subject", lbl)
+
+        if self._src_sphere is not None and self._trg_sphere is not None:
+            src_sphere_path = self._find_fsaverage_sphere()
+            if src_sphere_path is not None:
+                fsavg_label_dir = src_sphere_path.parent.parent / "label"
+                if fsavg_label_dir.is_dir():
+                    for p in sorted(fsavg_label_dir.glob(f"{prefix}*{suffix}")):
+                        if not p.is_file():
+                            continue
+                        pid = p.name[len(prefix) : -len(suffix)]
+                        if not pid or pid in found:
+                            continue
+                        base_lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
+                        found[pid] = (p, "fsaverage", f"{base_lbl} [fsaverage]")
+
+        return found
+
+    def list_parcellations(self) -> list[dict[str, Any]]:
+        """List available cortical parcellations (``.annot``) for this hemisphere."""
+        sources = self._discover_parcellation_sources()
+        source_rank = {"file": 0, "subject": 1, "fsaverage": 2}
+        ordered = sorted(
+            sources.items(),
+            key=lambda kv: (
+                source_rank.get(kv[1][1], 9),
+                _PARCELLATION_PRIORITY.get(kv[0], 50),
+                kv[0].lower(),
+            ),
+        )
+        return [
+            {
+                "id": pid,
+                "label": lbl,
+                "source": src,
+            }
+            for pid, (_, src, lbl) in ordered
+        ]
+
+    def _project_fine_labels_to_coarse(
+        self, labels_fine: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Project native-mesh parcel labels onto coarse vertices and triangles."""
+        vertex_labels = np.asarray(
+            labels_fine[self.coarse_to_full_idx], dtype=np.int32
+        )
+        if self.f_max == 0:
+            return vertex_labels, np.empty(0, dtype=np.int32)
+
+        l0 = vertex_labels[self.f_base[:, 0]]
+        l1 = vertex_labels[self.f_base[:, 1]]
+        l2 = vertex_labels[self.f_base[:, 2]]
+        face_labels = l0.copy()
+
+        unanimous = (l0 == l1) & (l1 == l2)
+        diff_idx = np.flatnonzero(~unanimous)
+        if len(diff_idx) > 0:
+            f_diff = self.f_base[diff_idx]
+            centroids_inf = (
+                self.v_base_inf[f_diff[:, 0]]
+                + self.v_base_inf[f_diff[:, 1]]
+                + self.v_base_inf[f_diff[:, 2]]
+            ) / 3.0 + self.inf_center
+            _, nn_fine = self._full_inf_tree.query(centroids_inf)
+            lc = np.asarray(
+                labels_fine[np.asarray(nn_fine, dtype=np.int64)], dtype=np.int32
+            )
+
+            a = l0[diff_idx]
+            b = l1[diff_idx]
+            c = l2[diff_idx]
+
+            # Fallback order:
+            # 1) Fine-mesh centroid label when valid and agreeing with >=1 corner
+            # 2) Valid 2-of-3 corner majority
+            # 3) Valid fine-mesh centroid label (e.g. 3-way junction or narrow sulcus)
+            # 4) First valid corner label (or -1 if all unlabeled)
+            resolved = np.where(a >= 0, a, np.where(b >= 0, b, c))
+            resolved = np.where(lc >= 0, lc, resolved)
+            maj_ab = (a == b) & (a >= 0)
+            maj_ac = (a == c) & (a >= 0)
+            maj_bc = (b == c) & (b >= 0)
+            resolved = np.where(maj_bc, b, resolved)
+            resolved = np.where(maj_ac, a, resolved)
+            resolved = np.where(maj_ab, a, resolved)
+            center_supported = (lc >= 0) & ((lc == a) | (lc == b) | (lc == c))
+            resolved = np.where(center_supported, lc, resolved)
+            face_labels[diff_idx] = resolved.astype(np.int32)
+
+        return vertex_labels, face_labels
+
+    def _normalize_parcellation_id(self, name_or_path: str) -> str:
+        raw = str(name_or_path).strip()
+        if not raw:
+            raise ValueError("Parcellation identifier cannot be empty.")
+
+        cand_path = Path(raw).expanduser()
+        if cand_path.is_file():
+            resolved = cand_path.resolve()
+            fname = resolved.name
+            prefix = f"{self.hemi}."
+            if fname.startswith(prefix) and fname.endswith(".annot"):
+                pid = fname[len(prefix) : -len(".annot")]
+            elif fname.endswith(".annot"):
+                pid = fname[: -len(".annot")]
+            else:
+                pid = fname
+            prev = self._custom_parcellations.get(pid)
+            if prev != resolved:
+                self._custom_parcellations[pid] = resolved
+                self._parcellation_cache.pop(pid, None)
+            return pid
+
+        cleaned = raw
+        prefix = f"{self.hemi}."
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+        if cleaned.endswith(".annot"):
+            cleaned = cleaned[: -len(".annot")]
+        return cleaned
+
+    def load_parcellation(self, parcellation: str) -> dict[str, Any]:
+        """Load a FreeSurfer parcellation (e.g. ``'aparc'``) and enable display."""
+        pid = self._normalize_parcellation_id(parcellation)
+        sources = self._discover_parcellation_sources()
+        if pid not in sources:
+            avail = ", ".join(sorted(sources.keys())) or "none"
+            raise FileNotFoundError(
+                f"Parcellation {parcellation!r} not found for {self.subject} "
+                f"({self.hemi}). Available: {avail}"
+            )
+
+        if pid not in self._parcellation_cache:
+            annot_path, source, display_label = sources[pid]
+            labels_raw, parcels = read_freesurfer_annot(
+                str(annot_path),
+                hemi=self.hemi,
+                lut=self._get_freesurfer_lut(),
+            )
+            n_fine = len(self.pts_inf)
+            if source == "fsaverage":
+                if self._src_sphere is None or len(labels_raw) != len(self._src_sphere):
+                    raise ValueError(
+                        f"fsaverage annotation {annot_path.name} has "
+                        f"{len(labels_raw)} vertices, expected "
+                        f"{len(self._src_sphere) if self._src_sphere is not None else 0}."
+                    )
+                labels_fine = labels_raw[self._get_fsavg_to_subj_nn()]
+            elif len(labels_raw) == n_fine:
+                labels_fine = labels_raw
+            elif (
+                self._src_sphere is not None
+                and self._trg_sphere is not None
+                and len(labels_raw) == len(self._src_sphere)
+            ):
+                labels_fine = labels_raw[self._get_fsavg_to_subj_nn()]
+                source = "fsaverage"
+            else:
+                raise ValueError(
+                    f"Annotation {annot_path.name} vertex count ({len(labels_raw)}) "
+                    f"does not match {self.hemi} surface ({n_fine})."
+                )
+
+            vertex_labels, face_labels = self._project_fine_labels_to_coarse(
+                labels_fine
+            )
+            self._parcellation_cache[pid] = {
+                "id": pid,
+                "label": display_label,
+                "source": source,
+                "n_parcels": int(len(parcels)),
+                "parcels": parcels,
+                "vertex_labels": vertex_labels.astype(int).tolist(),
+                "face_labels": face_labels.astype(int).tolist(),
+            }
+
+        self.active_parcellation_id = pid
+        self.parcellation_enabled = True
+        return self.get_parcellation_payload()  # type: ignore[return-value]
+
+    def set_parcellation_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Toggle parcellation overlay visibility on or off."""
+        new_enabled = bool(enabled)
+        if new_enabled and self.active_parcellation_id is None:
+            avail = self.list_parcellations()
+            if not avail:
+                raise FileNotFoundError(
+                    f"No FreeSurfer parcellations (.annot) available for "
+                    f"{self.subject} ({self.hemi})."
+                )
+            return self.load_parcellation(avail[0]["id"])
+        self.parcellation_enabled = new_enabled
+        payload = self.get_parcellation_payload()
+        if payload is not None:
+            return payload
+        return {"enabled": False, "id": None}
+
+    def get_parcellation_payload(self) -> dict[str, Any] | None:
+        """Serialize the active parcellation state, or None if none loaded."""
+        if (
+            self.active_parcellation_id is None
+            or self.active_parcellation_id not in self._parcellation_cache
+        ):
+            return None
+        cached = self._parcellation_cache[self.active_parcellation_id]
+        return {
+            **cached,
+            "enabled": bool(self.parcellation_enabled),
         }
 
     def load_template_cuts(self) -> list[dict[str, Any]]:
