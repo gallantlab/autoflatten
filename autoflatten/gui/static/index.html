@@ -55,6 +55,84 @@
       width: 100vw;
     }
 
+    .app-shell.simple-mode .adv-only {
+      display: none !important;
+    }
+
+    .app-shell:not(.simple-mode) .simple-only {
+      display: none !important;
+    }
+
+    .mode-switch-bar {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      background: #090e18;
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+
+    .mode-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+      white-space: nowrap;
+    }
+
+    .mode-btn:hover {
+      color: #f8fafc;
+    }
+
+    .mode-btn.active {
+      background: var(--bg-elev);
+      color: #f8fafc;
+      border-color: var(--border-hi);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+
+    .mode-btn.adv.active {
+      background: rgba(56, 189, 248, 0.18);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.55);
+    }
+
+    .subpatch-pill-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 7px;
+      padding: 6px 9px;
+      font-size: 11.5px;
+      color: #6ee7b7;
+    }
+
+    .res-control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .res-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+
     /* ---------------- HEADER ---------------- */
     header.topbar {
       display: flex;
@@ -1018,7 +1096,7 @@
   </style>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell simple-mode" id="appShell">
     <!-- TOP HEADER -->
     <header class="topbar">
       <div class="brand-group">
@@ -1072,27 +1150,46 @@
     <div class="workspace">
       <!-- LEFT SIDEBAR -->
       <aside class="sidebar">
+        <!-- Simple vs Advanced Mode Switch -->
+        <div class="mode-switch-bar" role="group" aria-label="Interface Complexity Mode">
+          <button type="button" class="mode-btn active" id="btnModeSimple" title="Streamlined controls for inspecting and adjusting AutoFlatten cuts">
+            Simple
+          </button>
+          <button type="button" class="mode-btn adv" id="btnAdvancedMode" title="Full controls for custom cut authoring, regional sub-patches (ATL, VTC, etc.), and overlay tuning">
+            Advanced Mode
+          </button>
+        </div>
+
+        <!-- Compact active sub-patch indicator when returning to Simple Mode -->
+        <div class="subpatch-pill-banner simple-only" id="simpleSubpatchBanner" style="display:none;">
+          <span id="lblSimpleSubpatchName">Patch: Regional</span>
+          <button type="button" class="btn btn-sm" id="btnSimpleResetPatch">Full Brain</button>
+        </div>
+
         <!-- Workflow Actions -->
         <section class="panel-section">
-          <div class="section-header"><span>Workflow Actions</span></div>
-          <button class="btn" id="btnLoadTemplate">Load 5 Template Cuts</button>
+          <div class="section-header">
+            <span class="simple-only">Actions</span>
+            <span class="adv-only">Workflow Actions</span>
+          </div>
           <button class="btn btn-primary" id="btnFlattenNow">Flatten Now</button>
-          <label class="check-row">
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnLoadTemplate" title="Load or reset the 5 default AutoFlatten template cuts">Reset Default Cuts</button>
+            <button class="btn btn-sm" id="btnExport">Export .patch.3d</button>
+          </div>
+          <label class="check-row adv-only">
             <input type="checkbox" id="chkAutoFlatten" checked />
             <span>Auto-Flatten on Edit</span>
           </label>
-          <label class="check-row">
+          <label class="check-row adv-only">
             <input type="checkbox" id="chkWarmStart" checked />
             <span>Warm-Start UV</span>
           </label>
-          <div class="btn-row">
-            <button class="btn btn-danger btn-sm" id="btnClearCuts">Clear All Cuts</button>
-            <button class="btn btn-sm" id="btnExport">Export .patch.3d</button>
-          </div>
+          <button class="btn btn-danger btn-sm adv-only" id="btnClearCuts">Clear All Cuts</button>
         </section>
 
-        <!-- Patch Region (Sub-Patch) -->
-        <section class="panel-section">
+        <!-- Patch Region (Sub-Patch) — Advanced Mode -->
+        <section class="panel-section adv-only" id="patchRegionSection">
           <div class="section-header">
             <span>Patch Region</span>
             <span class="count-chip" id="patchVertBadge">Full</span>
@@ -1159,18 +1256,18 @@
           <select class="select-input" id="selParcellation" title="Select FreeSurfer cortical parcellation (.annot)">
             <option value="">No parcellations found</option>
           </select>
-          <div class="slider-wrap" id="parcOpacityBox" style="display:none;">
+          <div class="slider-wrap adv-only" id="parcOpacityBox" style="display:none;">
             <div class="slider-head">
               <span>LUT Opacity</span>
               <strong id="lblParcOpacityVal">100%</strong>
             </div>
             <input type="range" id="rngParcOpacity" min="15" max="100" step="5" value="100" />
           </div>
-          <label class="check-row" id="rowParcBorders" style="display:none;">
+          <label class="check-row adv-only" id="rowParcBorders" style="display:none;">
             <input type="checkbox" id="chkParcBorders" checked />
             <span>Show Parcel Borders</span>
           </label>
-          <details class="parc-lut-details" id="parcLutDetails" style="display:none;">
+          <details class="parc-lut-details adv-only" id="parcLutDetails" style="display:none;">
             <summary id="parcLutSummary">FreeSurfer LUT Regions (0)</summary>
             <div class="parc-lut-list" id="parcLutList"></div>
           </details>
@@ -1179,8 +1276,8 @@
           </div>
         </section>
 
-        <!-- Cut Tool -->
-        <section class="panel-section">
+        <!-- Cut Tool — Advanced Mode -->
+        <section class="panel-section adv-only" id="cutToolSection">
           <div class="section-header"><span>Cut Tool</span></div>
           <button class="btn" id="btnDrawMode">Draw Cut Mode: OFF</button>
           <div class="hint-text">Click vertices in 3D when ON, or <b>Shift/Alt-click</b> anytime to pick!</div>
@@ -1213,39 +1310,69 @@
         <!-- Active Cuts List -->
         <section class="panel-section">
           <div class="section-header">
-            <span>Active Cuts</span>
+            <span class="simple-only">Cuts</span>
+            <span class="adv-only">Active Cuts</span>
             <span class="count-chip" id="cutsCountBadge">0</span>
           </div>
           <div class="cuts-list" id="cutsList">
             <div class="cuts-empty">No cuts loaded yet.</div>
+          </div>
+          <button class="btn btn-sm simple-only" id="btnSimpleDrawCut">+ Add Cut (Click 2 Points)</button>
+          <div class="hint-text simple-only">
+            Click any cut to drag its 3D handles and refine the flatmap.
           </div>
           <div class="editor-card" id="selectedCutEditor" style="display:none;">
             <div class="editor-head">
               <span id="lblEditCutName">Selected Cut</span>
               <span class="chip-mono" id="lblEditCutHandle">Pt 1 / 5</span>
             </div>
-            <label class="check-row">
+            <label class="check-row adv-only">
               <input type="checkbox" id="chkEditSnapMwall" />
               <span id="lblEditSnapMwall">Snap Root (#1) to Medial Wall</span>
             </label>
-            <div class="btn-row-3">
+            <div class="btn-row-3 adv-only">
               <button class="btn btn-sm" id="btnCutSubdivide" title="Insert intermediate control vertices along cut">+ Subdivide</button>
               <button class="btn btn-sm" id="btnCutExtend" title="Click 3D surface to append tip waypoint">+ Extend</button>
               <button class="btn btn-sm" id="btnCutDeletePt" title="Remove active handle (Del/Right-click)">Del Pt</button>
             </div>
-            <div class="btn-row">
+            <div class="btn-row adv-only">
               <button class="btn btn-sm" id="btnCutDone">Done Editing</button>
               <button class="btn btn-sm" id="btnCutFocus">Inspect Vertices</button>
             </div>
-            <div class="hint-text">
+            <button class="btn btn-sm simple-only" id="btnCutDoneSimple">Done Editing Cut</button>
+            <div class="hint-text simple-only">
+              Drag numbered handles on the 3D surface (Right-click handle to remove).
+            </div>
+            <div class="hint-text adv-only">
               Drag numbered handles (or curve) on 3D brain. Tap <b>Arrow keys</b> to nudge active vertex by 1 step; Right-click handle to remove.
             </div>
           </div>
         </section>
 
-        <!-- 2D Display Controls -->
+        <!-- Display & Mesh Resolution Controls -->
         <section class="panel-section">
-          <div class="section-header"><span>2D Display Controls</span></div>
+          <div class="section-header">
+            <span class="simple-only">Display &amp; Mesh</span>
+            <span class="adv-only">2D Display &amp; Mesh Resolution</span>
+          </div>
+
+          <div class="res-control-group">
+            <div class="res-label-row">
+              <span>Mesh Resolution</span>
+              <span class="count-chip" id="resVertsChip">8k</span>
+            </div>
+            <div class="segmented" id="resModeSeg">
+              <label class="active" id="lblRes8k" title="~8,000 coarse vertices (default, sub-second flattening)">
+                <input type="radio" name="meshRes" value="8k" checked />
+                <span>8k (Default)</span>
+              </label>
+              <label id="lblRes16k" title="~16,000 coarse vertices (finer cutting precision)">
+                <input type="radio" name="meshRes" value="16k" />
+                <span>16k (Precise)</span>
+              </label>
+            </div>
+          </div>
+
           <div class="segmented" id="colorModeSeg">
             <label class="active" id="lblModeCurv">
               <input type="radio" name="colorMode" value="curv" checked />
@@ -1257,7 +1384,7 @@
             </label>
           </div>
 
-          <div class="legend-box" id="distortionLegend">
+          <div class="legend-box" id="distortionLegend" style="display:none;">
             <div class="legend-bar"></div>
             <div class="legend-ticks">
               <span>0%</span>
@@ -1271,7 +1398,7 @@
             <span>Show Flips (Red)</span>
           </label>
 
-          <label class="check-row">
+          <label class="check-row adv-only">
             <input type="checkbox" id="chkMatch3dScale" />
             <span>Match 3D Inflated Size (1:1)</span>
           </label>
@@ -1383,6 +1510,10 @@
         timings: null,
 
         // Tool & display controls
+        advancedMode: false,
+        didInitialAutoload: false,
+        resolutionId: "8k",
+        resolutionSwitching: false,
         drawMode: false,
         pendingWaypoints: [],  // Array<number>
         selectedCutId: null,
@@ -1512,6 +1643,13 @@
        * DOM REFERENCES
        * ================================================================ */
       const el = {
+        appShell: document.getElementById("appShell"),
+        btnModeSimple: document.getElementById("btnModeSimple"),
+        btnAdvancedMode: document.getElementById("btnAdvancedMode"),
+        simpleSubpatchBanner: document.getElementById("simpleSubpatchBanner"),
+        lblSimpleSubpatchName: document.getElementById("lblSimpleSubpatchName"),
+        btnSimpleResetPatch: document.getElementById("btnSimpleResetPatch"),
+
         badgeSubjectHemi: document.getElementById("badgeSubjectHemi"),
         statusPill: document.getElementById("statusPill"),
         statusText: document.getElementById("statusText"),
@@ -1556,7 +1694,9 @@
         btnCutExtend: document.getElementById("btnCutExtend"),
         btnCutDeletePt: document.getElementById("btnCutDeletePt"),
         btnCutDone: document.getElementById("btnCutDone"),
+        btnCutDoneSimple: document.getElementById("btnCutDoneSimple"),
         btnCutFocus: document.getElementById("btnCutFocus"),
+        btnSimpleDrawCut: document.getElementById("btnSimpleDrawCut"),
 
         patchVertBadge: document.getElementById("patchVertBadge"),
         selPatchPreset: document.getElementById("selPatchPreset"),
@@ -1595,6 +1735,10 @@
         lblModeCurv: document.getElementById("lblModeCurv"),
         lblModeCurvText: document.getElementById("lblModeCurvText"),
         lblModeDist: document.getElementById("lblModeDist"),
+        distortionLegend: document.getElementById("distortionLegend"),
+        resVertsChip: document.getElementById("resVertsChip"),
+        lblRes8k: document.getElementById("lblRes8k"),
+        lblRes16k: document.getElementById("lblRes16k"),
         chkShowFlips: document.getElementById("chkShowFlips"),
         chkMatch3dScale: document.getElementById("chkMatch3dScale"),
         btnResetView: document.getElementById("btnResetView"),
@@ -3907,6 +4051,54 @@
         });
         el.lblModeCurv.classList.toggle("active", mode === "curv");
         el.lblModeDist.classList.toggle("active", mode === "distortion");
+        if (el.distortionLegend) {
+          el.distortionLegend.style.display = mode === "distortion" ? "flex" : "none";
+        }
+      }
+
+      function setAdvancedMode(advanced) {
+        state.advancedMode = !!advanced;
+        if (el.appShell) {
+          el.appShell.classList.toggle("simple-mode", !state.advancedMode);
+        }
+        if (el.btnModeSimple) {
+          el.btnModeSimple.classList.toggle("active", !state.advancedMode);
+        }
+        if (el.btnAdvancedMode) {
+          el.btnAdvancedMode.classList.toggle("active", state.advancedMode);
+        }
+        if (el.btnLoadTemplate) {
+          el.btnLoadTemplate.textContent = state.advancedMode
+            ? "Load 5 Template Cuts"
+            : "Reset Default Cuts";
+        }
+        if (!state.advancedMode) {
+          el.chkAutoFlatten.checked = true;
+          el.chkInstantCut.checked = true;
+          state.patchPickMode = null;
+          state.pendingPatchWaypoints = [];
+          state.extendCutMode = false;
+        }
+        updatePatchUI();
+        updateSelectedCutEditorUI();
+        request3DRender();
+      }
+
+      function updateResolutionUI() {
+        const resId = state.resolutionId === "16k" ? "16k" : "8k";
+        document.querySelectorAll('input[name="meshRes"]').forEach((radio) => {
+          radio.checked = radio.value === resId;
+          radio.disabled = !!state.resolutionSwitching;
+        });
+        if (el.lblRes8k) el.lblRes8k.classList.toggle("active", resId === "8k");
+        if (el.lblRes16k) el.lblRes16k.classList.toggle("active", resId === "16k");
+        if (el.resVertsChip) {
+          el.resVertsChip.textContent = state.resolutionSwitching
+            ? "Switching..."
+            : state.nCoarseVerts > 0
+              ? `${state.nCoarseVerts.toLocaleString()} v`
+              : resId;
+        }
       }
 
       function updateParcellationUI() {
@@ -4330,6 +4522,12 @@
           el.rowExcludeMwall.style.display = state.mwall.available ? "flex" : "none";
           el.chkExcludeMwall.checked = !!state.mwall.excluded;
         }
+        if (el.simpleSubpatchBanner) {
+          el.simpleSubpatchBanner.style.display = p.is_subpatch ? "flex" : "none";
+          if (el.lblSimpleSubpatchName && p.is_subpatch) {
+            el.lblSimpleSubpatchName.textContent = `Patch: ${p.name || "Regional"}`;
+          }
+        }
         el.pane3d.classList.toggle(
           "pick-cursor",
           state.drawMode || state.extendCutMode || state.patchPickMode !== null
@@ -4533,9 +4731,20 @@
         if (on) {
           state.patchPickMode = null;
           state.extendCutMode = false;
+          if (!state.advancedMode) {
+            el.chkInstantCut.checked = true;
+          }
         }
         el.btnDrawMode.className = on ? "btn btn-active" : "btn";
         el.btnDrawMode.textContent = on ? "Draw Cut Mode: ON" : "Draw Cut Mode: OFF";
+        if (el.btnSimpleDrawCut) {
+          el.btnSimpleDrawCut.className = on
+            ? "btn btn-sm simple-only btn-active"
+            : "btn btn-sm simple-only";
+          el.btnSimpleDrawCut.textContent = on
+            ? "Click 2 Points on 3D... (Cancel)"
+            : "+ Add Cut (Click 2 Points)";
+        }
         updatePatchUI();
         updateSelectedCutEditorUI();
       }
@@ -4581,7 +4790,7 @@
 
         if (state.mwall && state.mwall.available) {
           const mwRow = document.createElement("div");
-          mwRow.className = "cut-item" + (state.mwall.excluded ? "" : " disabled");
+          mwRow.className = "cut-item adv-only" + (state.mwall.excluded ? "" : " disabled");
           mwRow.title = "Toggle Medial Wall exclusion from flattening";
 
           const mwDot = document.createElement("span");
@@ -4736,21 +4945,31 @@
         if (!msg || !msg.type) return;
 
         switch (msg.type) {
-          case "init_mesh": {
+          case "init_mesh":
+          case "mesh_reloaded": {
+            const isReload = msg.type === "mesh_reloaded";
+            const prevSelectedCutId = state.selectedCutId;
+            const prevSelectedWpIdx = state.selectedWaypointIdx;
+            state.resolutionSwitching = false;
             state.subject = msg.subject || "subject";
             state.hemi = msg.hemi || "lh";
             state.nFineVerts = msg.n_fine_verts || 0;
             state.nCoarseVerts = msg.n_coarse_verts || (msg.vertices_inf ? msg.vertices_inf.length : 0);
             state.nCoarseFaces = msg.n_coarse_faces || (msg.faces ? msg.faces.length : 0);
+            state.resolutionId =
+              msg.resolution_id || (state.nCoarseVerts >= 12000 ? "16k" : "8k");
 
             el.badgeSubjectHemi.textContent = `${state.subject} \u00b7 ${state.hemi}`;
-            if (typeof msg.startup_ms === "number") {
+            if (!isReload && typeof msg.startup_ms === "number") {
               el.teleStartup.textContent = `${msg.startup_ms.toFixed(0)} ms`;
+            } else if (isReload && typeof msg.switch_ms === "number") {
+              el.teleStartup.textContent = `${msg.switch_ms.toFixed(0)} ms`;
             }
             el.teleVerts.textContent = state.nCoarseVerts.toLocaleString();
             el.teleVertsCard.title =
               `Fine: ${state.nFineVerts.toLocaleString()} verts | ` +
               `Coarse: ${state.nCoarseVerts.toLocaleString()} verts, ${state.nCoarseFaces.toLocaleString()} faces`;
+            updateResolutionUI();
 
             // Flatten vertices & faces into typed arrays
             const N = state.nCoarseVerts;
@@ -4833,13 +5052,42 @@
             state.patch = msg.patch || state.patch;
             state.pendingWaypoints = [];
             state.pendingPatchWaypoints = [];
+            state.dragPreviewCutId = null;
+            state.dragPreviewWaypoints = null;
+            state.dragPreviewPath = null;
+            if (isReload) {
+              state.activeFaces = null;
+              state.activeFaceBaseIdx = null;
+              state.activeBaseFaceMask = null;
+              state.activeVertMask = null;
+              state.activeVertList = [];
+              state.uv = null;
+              state.distortionPct = null;
+              state.flippedMask = null;
+              const keptCut = prevSelectedCutId
+                ? state.cuts.find((c) => c.id === prevSelectedCutId)
+                : null;
+              if (keptCut) {
+                state.selectedCutId = keptCut.id;
+                const nWp = keptCut.waypoints_coarse ? keptCut.waypoints_coarse.length : 0;
+                state.selectedWaypointIdx =
+                  nWp > 0 ? Math.max(0, Math.min(nWp - 1, prevSelectedWpIdx)) : -1;
+              } else {
+                state.selectedCutId = null;
+                state.selectedWaypointIdx = -1;
+              }
+            }
             state.parcCache.clear();
             state.parcellation = null;
             state.parcBorderPairs = null;
             state.parcellations = Array.isArray(msg.parcellations) ? msg.parcellations : [];
-            state.selectedParcId =
-              state.parcellations.length > 0 ? state.parcellations[0].id : "";
-            state.showParcellation = false;
+            if (!isReload || !state.selectedParcId) {
+              state.selectedParcId =
+                state.parcellations.length > 0 ? state.parcellations[0].id : "";
+            }
+            if (!isReload) {
+              state.showParcellation = false;
+            }
             buildFaceLookup();
             buildCoarseAdjacency();
             if (Array.isArray(msg.patch_presets) && msg.patch_presets.length > 0) {
@@ -4861,8 +5109,27 @@
             updateSelectedCutEditorUI();
             renderCutsList();
             uploadMeshToGL();
-            setCameraPreset("reset");
-            setStatus("ready", "Ready", 100);
+            if (!isReload) {
+              const allowAutoload =
+                new URLSearchParams(location.search).get("autoload") !== "0";
+              if (
+                !state.didInitialAutoload &&
+                allowAutoload &&
+                state.cuts.length === 0 &&
+                msg.can_autoload_cuts
+              ) {
+                state.didInitialAutoload = true;
+                setCameraPreset("medial");
+                setStatus("running", "Loading AutoFlatten Cuts", 15);
+                sendAction({ action: "load_default_cuts", auto_flatten: true });
+              } else {
+                state.didInitialAutoload = true;
+                setCameraPreset("reset");
+                setStatus("ready", "Ready", 100);
+              }
+            } else {
+              setStatus("ready", "Ready", 100);
+            }
             request3DRender();
             request2DRender();
             break;
@@ -5050,6 +5317,11 @@
 
           case "error": {
             state.optimizing = false;
+            if (state.resolutionSwitching) {
+              state.resolutionSwitching = false;
+              state.resolutionId = state.nCoarseVerts >= 12000 ? "16k" : "8k";
+              updateResolutionUI();
+            }
             if (state.parcLoading) {
               state.parcLoading = false;
               state.showParcellation = !!state.parcellation && state.showParcellation;
@@ -5108,6 +5380,15 @@
        * ================================================================ */
       function initInteractions() {
         // --- Sidebar controls ---
+        if (el.btnModeSimple) {
+          el.btnModeSimple.onclick = () => setAdvancedMode(false);
+        }
+        if (el.btnAdvancedMode) {
+          el.btnAdvancedMode.onclick = () => setAdvancedMode(true);
+        }
+        if (el.btnSimpleResetPatch) {
+          el.btnSimpleResetPatch.onclick = () => el.btnPatchReset.click();
+        }
         el.btnReconnect.onclick = connectWebSocket;
 
         el.btnLoadTemplate.onclick = () => {
@@ -5332,6 +5613,12 @@
         };
 
         el.btnCutDone.onclick = () => selectCut(null);
+        if (el.btnCutDoneSimple) {
+          el.btnCutDoneSimple.onclick = () => selectCut(null);
+        }
+        if (el.btnSimpleDrawCut) {
+          el.btnSimpleDrawCut.onclick = () => setDrawMode(!state.drawMode);
+        }
         el.btnCutFocus.onclick = () => {
           const cut = getSelectedCut();
           if (!cut || !cut.coarse_indices || cut.coarse_indices.length === 0) return;
@@ -5365,11 +5652,29 @@
           request2DRender();
         };
 
+        document.querySelectorAll('input[name="meshRes"]').forEach((radio) => {
+          radio.onchange = () => {
+            const targetRes = radio.value;
+            if (targetRes === state.resolutionId || state.resolutionSwitching) return;
+            state.resolutionId = targetRes;
+            state.resolutionSwitching = true;
+            updateResolutionUI();
+            setStatus(
+              "running",
+              targetRes === "16k" ? "Building 16k Mesh..." : "Switching to 8k Mesh...",
+              15
+            );
+            sendAction({
+              action: "set_resolution",
+              resolution: targetRes,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          };
+        });
+
         document.querySelectorAll('input[name="colorMode"]').forEach((radio) => {
           radio.onchange = () => {
-            state.colorMode = radio.value;
-            el.lblModeCurv.classList.toggle("active", state.colorMode === "curv");
-            el.lblModeDist.classList.toggle("active", state.colorMode === "distortion");
+            set2DColorModeRadio(radio.value);
             request2DRender();
           };
         });

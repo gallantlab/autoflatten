@@ -88,6 +88,7 @@ class HealthHandler(tornado.web.RequestHandler):
                     "n_fine_verts": int(len(eng.pts_inf)),
                     "n_coarse_verts": int(eng.v_max),
                     "n_coarse_faces": int(eng.f_max),
+                    "resolution_id": eng._current_resolution_id(),
                     "n_cuts": len(eng.cuts),
                     "parcellation": eng.active_parcellation_id,
                     "parcellation_enabled": bool(eng.parcellation_enabled),
@@ -112,6 +113,9 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
         self._closed = False
         with self.state.lock:
             payload = self.state.engine.get_init_payload()
+            payload["can_autoload_cuts"] = self.state.engine.can_autoload_cuts(
+                [self.state.export_dir]
+            )
         self._safe_write(json.dumps(payload))
 
     def on_close(self) -> None:
@@ -154,17 +158,36 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
             self._safe_write(json.dumps({"type": "pong"}))
             return
 
-        if mtype == "load_template":
+        if mtype in ("load_template", "load_default_cuts"):
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", False))
+            use_default = mtype == "load_default_cuts"
             seq = self.state.bump_seq()
 
             def task() -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
-                        cuts = self.state.engine.load_template_cuts()
-                        self._emit_from_worker({"type": "cuts_updated", "cuts": cuts})
+                        if use_default:
+                            res = self.state.engine.load_default_cuts(
+                                [self.state.export_dir]
+                            )
+                            self._emit_from_worker(
+                                {
+                                    "type": "cuts_updated",
+                                    "cuts": res["cuts"],
+                                    "cuts_source": res["cuts_source"],
+                                }
+                            )
+                        else:
+                            cuts = self.state.engine.load_template_cuts()
+                            self._emit_from_worker(
+                                {
+                                    "type": "cuts_updated",
+                                    "cuts": cuts,
+                                    "cuts_source": "template",
+                                }
+                            )
                         if auto_flatten and seq == self.state.current_seq():
                             self.state.engine.flatten_streaming(
                                 warm_start=warm_start,
@@ -566,6 +589,64 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                             "parcellations": eng.list_parcellations(),
                         }
                     )
+
+            self.state.executor.submit(self._run_job, task)
+            return
+
+        if mtype == "set_resolution":
+            target = (
+                msg.get("target_faces")
+                or msg.get("target_coarse_faces")
+                or msg.get("resolution")
+                or msg.get("id")
+            )
+            if target is None:
+                self._safe_write(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": (
+                                "set_resolution requires 'resolution' ('8k'|'16k') "
+                                "or 'target_faces'."
+                            ),
+                        }
+                    )
+                )
+                return
+            auto_flatten = bool(msg.get("auto_flatten", True))
+            seq = self.state.bump_seq()
+
+            def task() -> None:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        eng = self.state.engine
+                        reload_payload = eng.set_coarse_resolution(target)
+                        reload_payload["can_autoload_cuts"] = eng.can_autoload_cuts(
+                            [self.state.export_dir]
+                        )
+                        self._emit_from_worker(reload_payload)
+                        has_boundary = bool(
+                            eng.exclude_mwall
+                            or eng.patch_coarse_mask is not None
+                            or any(c["enabled"] for c in eng.cuts)
+                        )
+                        should_flatten = (
+                            auto_flatten
+                            and has_boundary
+                            and (
+                                eng.patch_coarse_mask is not None
+                                or any(c["enabled"] for c in eng.cuts)
+                            )
+                        )
+                        if should_flatten and seq == self.state.current_seq():
+                            eng.flatten_streaming(
+                                warm_start=False,
+                                on_event=self._emit_from_worker,
+                                should_cancel=lambda: seq != self.state.current_seq(),
+                            )
+                    finally:
+                        self.state.is_busy = False
 
             self.state.executor.submit(self._run_job, task)
             return
