@@ -970,3 +970,364 @@ def extract_patch_faces(faces, patch_indices):
     old_to_new[patch_indices] = np.arange(len(patch_indices), dtype=np.int32)
 
     return old_to_new[selected_faces]
+
+
+# =============================================================================
+# FreeSurfer Color Table LUT & Cortical Parcellation (.annot) I/O
+# =============================================================================
+
+# Official FreeSurferColorLUT.txt / colortable_desikan_killiany.txt RGB entries
+# (indices 1000..1035 for ctx-lh-* and 2000..2035 for ctx-rh-*).
+DESIKAN_KILLIANY_LUT = {
+    "unknown": (25, 5, 25),
+    "bankssts": (25, 100, 40),
+    "caudalanteriorcingulate": (125, 100, 160),
+    "caudalmiddlefrontal": (100, 25, 0),
+    "corpuscallosum": (120, 70, 50),
+    "cuneus": (220, 20, 100),
+    "entorhinal": (220, 20, 10),
+    "fusiform": (180, 220, 140),
+    "inferiorparietal": (220, 60, 220),
+    "inferiortemporal": (180, 40, 120),
+    "isthmuscingulate": (140, 20, 140),
+    "lateraloccipital": (20, 30, 140),
+    "lateralorbitofrontal": (35, 75, 50),
+    "lingual": (225, 140, 140),
+    "medialorbitofrontal": (200, 35, 75),
+    "middletemporal": (160, 100, 50),
+    "parahippocampal": (20, 220, 60),
+    "paracentral": (60, 220, 60),
+    "parsopercularis": (220, 180, 140),
+    "parsorbitalis": (20, 100, 50),
+    "parstriangularis": (220, 60, 20),
+    "pericalcarine": (120, 100, 60),
+    "postcentral": (220, 20, 20),
+    "posteriorcingulate": (220, 180, 220),
+    "precentral": (60, 20, 220),
+    "precuneus": (160, 140, 180),
+    "rostralanteriorcingulate": (80, 20, 140),
+    "rostralmiddlefrontal": (75, 50, 125),
+    "superiorfrontal": (20, 220, 160),
+    "superiorparietal": (20, 180, 140),
+    "superiortemporal": (140, 220, 220),
+    "supramarginal": (80, 160, 20),
+    "frontalpole": (100, 0, 100),
+    "temporalpole": (70, 70, 70),
+    "transversetemporal": (150, 150, 200),
+    "insula": (255, 192, 32),
+}
+
+_UNKNOWN_PARCEL_NAMES = {"", "unknown", "none", "???", "unlabeled"}
+
+
+def read_freesurfer_lut(lut_path=None):
+    """Read a FreeSurfer color lookup table (``FreeSurferColorLUT.txt``).
+
+    Starts with the built-in Desikan-Killiany cortical lookup table
+    (``FreeSurferColorLUT.txt`` entries 1000..1035 / 2000..2035) and overlays
+    entries from ``lut_path`` when provided, or from
+    ``$FREESURFER_HOME/FreeSurferColorLUT.txt`` if available.
+
+    Parameters
+    ----------
+    lut_path : str or os.PathLike, optional
+        Explicit path to a FreeSurfer LUT text file. If None, checks
+        ``$FREESURFER_HOME/FreeSurferColorLUT.txt`` when present.
+
+    Returns
+    -------
+    lut : dict of {str: tuple of (int, int, int)}
+        Mapping from FreeSurfer structure name to ``(R, G, B)`` integers in
+        ``[0, 255]``.
+    """
+    lut = {}
+    for name, rgb in DESIKAN_KILLIANY_LUT.items():
+        lut[name] = rgb
+        lut[f"ctx-lh-{name}"] = rgb
+        lut[f"ctx-rh-{name}"] = rgb
+
+    resolved_path = None
+    if lut_path is not None:
+        resolved_path = os.fspath(lut_path)
+        if not os.path.isfile(resolved_path):
+            raise FileNotFoundError(f"FreeSurfer LUT file not found: {resolved_path}")
+    else:
+        fs_home = os.environ.get("FREESURFER_HOME")
+        if fs_home:
+            candidate = os.path.join(fs_home, "FreeSurferColorLUT.txt")
+            if os.path.isfile(candidate):
+                resolved_path = candidate
+
+    if resolved_path is not None:
+        with open(resolved_path, "r", encoding="utf-8", errors="replace") as fobj:
+            for raw_line in fobj:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                try:
+                    _ = int(parts[0])
+                    name = parts[1]
+                    r = max(0, min(255, int(parts[2])))
+                    g = max(0, min(255, int(parts[3])))
+                    b = max(0, min(255, int(parts[4])))
+                except ValueError:
+                    continue
+                lut[name] = (r, g, b)
+
+    return lut
+
+
+def _lookup_lut_rgb(name, hemi, lut, lut_lower=None):
+    """Look up an ``(R, G, B)`` color in a FreeSurfer LUT dictionary."""
+    clean = name.strip()
+    if not clean:
+        return None
+
+    bare = clean
+    for prefix in (
+        "ctx-lh-",
+        "ctx-rh-",
+        "ctx_lh_",
+        "ctx_rh_",
+        "lh.",
+        "rh.",
+        "lh_",
+        "rh_",
+    ):
+        if bare.lower().startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+
+    candidates = []
+    if hemi in ("lh", "rh"):
+        candidates.extend(
+            [
+                f"ctx-{hemi}-{bare}",
+                f"ctx_{hemi}_{bare}",
+                f"ctx-{hemi}-{clean}",
+                f"ctx_{hemi}_{clean}",
+            ]
+        )
+    candidates.extend([clean, bare])
+
+    for cand in candidates:
+        if cand in lut:
+            return lut[cand]
+
+    if lut_lower is not None:
+        for cand in candidates:
+            rgb = lut_lower.get(cand.lower())
+            if rgb is not None:
+                return rgb
+    return None
+
+
+def read_freesurfer_annot(filepath, hemi=None, lut=None):
+    """Read a FreeSurfer cortical parcellation (``.annot``) file.
+
+    Parses both old-format (v1) and new-format (v2) FreeSurfer ``.annot`` files,
+    including sparse structure-index tables such as ``aparc.DKTatlas.annot`` and
+    files lacking an embedded color table, while matching colors against the
+    FreeSurfer color lookup table (``ctab`` / ``FreeSurferColorLUT.txt``).
+
+    Parameters
+    ----------
+    filepath : str or os.PathLike
+        Path to the FreeSurfer ``.annot`` file (e.g. ``lh.aparc.annot``).
+    hemi : {'lh', 'rh'}, optional
+        Hemisphere used to resolve ``ctx-{hemi}-*`` LUT names. If None,
+        auto-detected from the filename prefix when possible.
+    lut : dict of {str: tuple of (int, int, int)}, optional
+        Pre-loaded FreeSurfer LUT dictionary from :func:`read_freesurfer_lut`.
+
+    Returns
+    -------
+    labels : ndarray of int32, shape (n_vertices,)
+        Compact parcel index ``0 .. len(parcels) - 1`` per surface vertex, or
+        ``-1`` for unlabeled / ``unknown`` vertices.
+    parcels : list of dict
+        Ordered parcel metadata entries, each containing:
+        ``id`` (compact 0-based index), ``annot_index`` (original LUT index),
+        ``name`` (structure name), ``rgb`` (``[R, G, B]``), and ``hex``
+        (``'#rrggbb'``).
+    """
+    path_str = os.fspath(filepath)
+    if hemi is None:
+        base = os.path.basename(path_str).lower()
+        if base.startswith("lh."):
+            hemi = "lh"
+        elif base.startswith("rh."):
+            hemi = "rh"
+
+    resolved_lut = lut if lut is not None else read_freesurfer_lut()
+    lut_lower = {k.lower(): v for k, v in resolved_lut.items()}
+
+    with open(path_str, "rb") as fobj:
+        hdr = np.fromfile(fobj, ">i4", 1)
+        if hdr.size == 0:
+            raise ValueError(f"Empty FreeSurfer annotation file: {path_str}")
+        vnum = int(hdr[0])
+        if vnum < 0:
+            raise ValueError(
+                f"Invalid vertex count {vnum} in annotation file: {path_str}"
+            )
+
+        raw_pairs = np.fromfile(fobj, ">i4", vnum * 2)
+        if raw_pairs.size != vnum * 2:
+            raise ValueError(
+                f"Truncated annotation file {path_str}: expected {vnum} vertex records"
+            )
+        pairs = raw_pairs.reshape(vnum, 2)
+        vno = pairs[:, 0].astype(np.int64)
+        raw_codes = pairs[:, 1].astype(np.int64)
+        if vnum > 0 and np.all((vno >= 0) & (vno < vnum)):
+            vertex_codes = np.zeros(vnum, dtype=np.int64)
+            vertex_codes[vno] = raw_codes
+        else:
+            vertex_codes = raw_codes.copy()
+
+        ctab_entries = []
+        tag_arr = np.fromfile(fobj, ">i4", 1)
+        if tag_arr.size > 0 and int(tag_arr[0]) != 0:
+            ver_arr = np.fromfile(fobj, ">i4", 1)
+            if ver_arr.size == 0:
+                raise ValueError(f"Truncated color table header in {path_str}")
+            ver_or_n = int(ver_arr[0])
+            if ver_or_n > 0:
+                n_entries = ver_or_n
+                orig_len_arr = np.fromfile(fobj, ">i4", 1)
+                orig_len = int(orig_len_arr[0]) if orig_len_arr.size > 0 else 0
+                if orig_len > 0:
+                    fobj.read(orig_len)
+                for idx in range(n_entries):
+                    name_len = int(np.fromfile(fobj, ">i4", 1)[0])
+                    raw_name = fobj.read(max(name_len, 0))
+                    name = (
+                        raw_name.split(b"\x00", 1)[0]
+                        .decode("utf-8", errors="replace")
+                        .strip()
+                    )
+                    rgbt = np.fromfile(fobj, ">i4", 4)
+                    if rgbt.size != 4:
+                        raise ValueError(f"Truncated color table entry in {path_str}")
+                    r, g, b, t = (int(x) for x in rgbt)
+                    ctab_entries.append((idx, name, r, g, b, t))
+            else:
+                ctab_version = -ver_or_n
+                if ctab_version != 2:
+                    raise ValueError(
+                        f"Unrecognized .annot color table version ({ctab_version})"
+                    )
+                _max_index = int(np.fromfile(fobj, ">i4", 1)[0])
+                orig_len = int(np.fromfile(fobj, ">i4", 1)[0])
+                if orig_len > 0:
+                    fobj.read(orig_len)
+                entries_to_read = int(np.fromfile(fobj, ">i4", 1)[0])
+                for _ in range(entries_to_read):
+                    idx = int(np.fromfile(fobj, ">i4", 1)[0])
+                    name_len = int(np.fromfile(fobj, ">i4", 1)[0])
+                    raw_name = fobj.read(max(name_len, 0))
+                    name = (
+                        raw_name.split(b"\x00", 1)[0]
+                        .decode("utf-8", errors="replace")
+                        .strip()
+                    )
+                    rgbt = np.fromfile(fobj, ">i4", 4)
+                    if rgbt.size != 4:
+                        raise ValueError(f"Truncated color table entry in {path_str}")
+                    r, g, b, t = (int(x) for x in rgbt)
+                    ctab_entries.append((idx, name, r, g, b, t))
+
+    parcels = []
+    code_to_compact = {}
+    unknown_codes = {0}
+
+    for orig_idx, name, r, g, b, t in ctab_entries:
+        rc = r & 0xFF
+        gc = g & 0xFF
+        bc = b & 0xFF
+        rgb_code = rc | (gc << 8) | (bc << 16)
+        if rgb_code == 0 or name.lower() in _UNKNOWN_PARCEL_NAMES or t >= 255:
+            unknown_codes.add(rgb_code)
+            continue
+        if rgb_code in code_to_compact:
+            continue
+
+        lut_rgb = _lookup_lut_rgb(name, hemi, resolved_lut, lut_lower=lut_lower)
+        if lut_rgb is not None:
+            disp_r, disp_g, disp_b = lut_rgb
+        else:
+            disp_r, disp_g, disp_b = rc, gc, bc
+
+        compact_id = len(parcels)
+        parcels.append(
+            {
+                "id": compact_id,
+                "annot_index": int(orig_idx),
+                "name": name,
+                "rgb": [int(disp_r), int(disp_g), int(disp_b)],
+                "hex": f"#{disp_r:02x}{disp_g:02x}{disp_b:02x}",
+            }
+        )
+        code_to_compact[rgb_code] = compact_id
+
+    # Handle any packed vertex RGB codes missing from the embedded ctab
+    nonzero_mask = vertex_codes != 0
+    if np.any(nonzero_mask):
+        nz_rgb_codes = vertex_codes[nonzero_mask] & 0xFFFFFF
+        uniq_codes = np.unique(nz_rgb_codes)
+        missing_codes = [
+            int(c)
+            for c in uniq_codes
+            if int(c) not in code_to_compact and int(c) not in unknown_codes
+        ]
+        if missing_codes:
+            rgb_to_name = {}
+            pref = f"ctx-{hemi}-" if hemi in ("lh", "rh") else "ctx-lh-"
+            for k, v in resolved_lut.items():
+                if k.startswith(pref):
+                    rgb_to_name[v] = k[len(pref) :]
+                elif v not in rgb_to_name:
+                    rgb_to_name[v] = k
+
+            for uc in missing_codes:
+                ur = uc & 0xFF
+                ug = (uc >> 8) & 0xFF
+                ub = (uc >> 16) & 0xFF
+                if (ur, ug, ub) in ((0, 0, 0), (25, 5, 25)):
+                    unknown_codes.add(uc)
+                    continue
+                inferred_name = rgb_to_name.get(
+                    (ur, ug, ub), f"parcel_{len(parcels) + 1}"
+                )
+                if inferred_name.lower() in _UNKNOWN_PARCEL_NAMES:
+                    unknown_codes.add(uc)
+                    continue
+                compact_id = len(parcels)
+                parcels.append(
+                    {
+                        "id": compact_id,
+                        "annot_index": compact_id + 1,
+                        "name": inferred_name,
+                        "rgb": [int(ur), int(ug), int(ub)],
+                        "hex": f"#{ur:02x}{ug:02x}{ub:02x}",
+                    }
+                )
+                code_to_compact[uc] = compact_id
+
+    labels = np.full(vnum, -1, dtype=np.int32)
+    if np.any(nonzero_mask) and code_to_compact:
+        nz_codes = vertex_codes[nonzero_mask] & 0xFFFFFF
+        keys_sorted = np.array(sorted(code_to_compact.keys()), dtype=np.int64)
+        vals_sorted = np.array(
+            [code_to_compact[int(k)] for k in keys_sorted], dtype=np.int32
+        )
+        pos = np.searchsorted(keys_sorted, nz_codes)
+        pos_clipped = np.minimum(pos, len(keys_sorted) - 1)
+        matched = keys_sorted[pos_clipped] == nz_codes
+        labels[nonzero_mask] = np.where(matched, vals_sorted[pos_clipped], -1)
+
+    return labels, parcels

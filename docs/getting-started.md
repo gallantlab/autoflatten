@@ -64,4 +64,5 @@ autoflatten --version
 
 ## Next Steps
 
-See the [Example Output](example-output.md) page to understand the output files, or the [Detailed Options](detailed-options.md) page for all CLI options.
+- Launch the [Interactive Editor](interactive-editor.md) (`autoflatten edit /path/to/subject`) to inspect flatmaps, tweak cuts in real time, overlay FreeSurfer parcellations, or create regional sub-patches.
+- See the [Example Output](example-output.md) page to understand the output files, or the [Detailed Options](detailed-options.md) page for all CLI options.
