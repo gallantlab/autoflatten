@@ -956,6 +956,62 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
             assert eng_rh.get_init_payload()["last_flatten"] is None
             assert eng_lh.get_init_payload()["last_flatten"] is not None
 
+            # Edit LH medial wall boundary loop via standard update_cut ("mwall")
+            mw_init = eng_lh.get_mwall_payload()
+            assert mw_init["closed"] is True
+            assert mw_init["edited"] is False
+            assert len(mw_init["waypoints_fine"]) >= 3
+            assert mw_init["fine_path"][0] == mw_init["fine_path"][-1]
+            orig_mw_n = mw_init["n_fine"]
+
+            mw_wps = list(mw_init["waypoints_fine"])
+            orig_mw_segs = eng_lh._split_path_at_waypoints(
+                mw_init["fine_path"], mw_wps, closed=True
+            )
+            wp0 = mw_wps[0]
+            # Step waypoint 0 one cortical neighbor outward from the +X medial wall cap
+            cort_nbs = [
+                int(v)
+                for v in eng_lh.fine_inf_csr[wp0].indices
+                if not eng_lh._mwall_mask[int(v)]
+            ]
+            outward_nb = min(cort_nbs, key=lambda v: float(eng_lh.pts_inf[v, 0]))
+            mw_wps[0] = outward_nb
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "update_cut",
+                        "hemi": "lh",
+                        "cut_id": "mwall",
+                        "waypoints_fine": mw_wps,
+                        "auto_flatten": True,
+                        "warm_start": True,
+                    }
+                )
+            )
+            mw_upd = None
+            got_done_mw = False
+            while not got_done_mw:
+                ev = await _recv()
+                if ev["type"] == "cuts_updated" and ev["hemi"] == "lh":
+                    mw_upd = ev
+                elif ev["type"] == "flatten_done" and ev["hemi"] == "lh":
+                    got_done_mw = True
+            assert mw_upd is not None
+            assert mw_upd["updated_cut_id"] == "mwall"
+            assert mw_upd["mwall"]["edited"] is True
+            assert mw_upd["mwall"]["waypoints_fine"][0] == outward_nb
+            new_mw_segs = eng_lh._split_path_at_waypoints(
+                mw_upd["mwall"]["fine_path"],
+                mw_upd["mwall"]["waypoints_fine"],
+                closed=True,
+            )
+            for s_idx in range(1, len(mw_wps) - 1):
+                assert orig_mw_segs[s_idx] is not None
+                assert new_mw_segs[s_idx] is not None
+                assert np.array_equal(orig_mw_segs[s_idx], new_mw_segs[s_idx])
+
             # Export both hemispheres in one call
             await ws.write_message(json.dumps({"action": "export", "hemi": "both"}))
             exp = await _recv()
@@ -964,6 +1020,29 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
             for item in exp["exports"]:
                 assert Path(item["patch_path"]).is_file()
                 assert Path(item["cuts_json_path"]).is_file()
+
+            # Reset template cuts on LH -> medial wall resets to default unedited mask
+            await ws.write_message(
+                json.dumps(
+                    {"action": "load_template", "hemi": "lh", "auto_flatten": False}
+                )
+            )
+            rst = await _recv()
+            assert rst["type"] == "cuts_updated" and rst["hemi"] == "lh"
+            assert rst["mwall"]["edited"] is False
+            assert rst["mwall"]["n_fine"] == orig_mw_n
+
+            # Reload saved default cuts -> edited medial wall restores from realtime_cuts.json
+            await ws.write_message(
+                json.dumps(
+                    {"action": "load_default_cuts", "hemi": "lh", "auto_flatten": False}
+                )
+            )
+            reloaded = await _recv()
+            assert reloaded["type"] == "cuts_updated" and reloaded["hemi"] == "lh"
+            assert reloaded["cuts_source"] == "saved_json"
+            assert reloaded["mwall"]["edited"] is True
+            assert reloaded["mwall"]["waypoints_fine"][0] == outward_nb
         finally:
             if ws is not None:
                 ws.close()

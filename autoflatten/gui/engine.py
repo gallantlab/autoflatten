@@ -470,6 +470,12 @@ class RealtimeFlattenEngine:
         self._src_sphere: np.ndarray | None = None
         self._trg_sphere: np.ndarray | None = None
         self.mwall = self._resolve_medial_wall()
+        self._default_mwall = self.mwall.copy()
+        self._mwall_edited: bool = False
+        self.mwall_loop_fine: np.ndarray = np.array([], dtype=np.int64)
+        self.mwall_loop_coarse: np.ndarray = np.array([], dtype=np.int64)
+        self.mwall_waypoints_fine: list[int] = []
+        self.mwall_waypoints_coarse: list[int] = []
 
         # Persistent native CSR graphs: full mesh (cuts) and cortex-only (sub-patches)
         self.fine_csr = _build_surface_csr(self.pts_fid, self.polys)
@@ -482,7 +488,7 @@ class RealtimeFlattenEngine:
         self._full_fid_tree = cKDTree(self.pts_fid)
         keep_cort_f = ~np.any(mwall_mask[self.polys], axis=1)
         self.cortex_polys = np.ascontiguousarray(self.polys[keep_cort_f], dtype=np.int32)
-        self.cortex_fine_csr = _build_surface_csr(self.pts_fid, self.cortex_polys)
+        self.cortex_fine_csr: sp.csr_matrix | None = None
 
         # Warm up Numba CSR Dijkstra kernel so interactive cut routing stays <20 ms
         if self.fine_csr.nnz > 0:
@@ -538,6 +544,7 @@ class RealtimeFlattenEngine:
         )
 
         self._activate_coarse_level(self.target_coarse_faces)
+        self._refresh_mwall_loop_and_waypoints(n_waypoints=12)
 
         self.cuts: list[dict[str, Any]] = []
         self._custom_cut_counter = 0
@@ -822,6 +829,16 @@ class RealtimeFlattenEngine:
         self._last_flatten_cache = None
         self._cut_removed_since_flatten = True
         self._parcellation_cache.clear()
+        self._refresh_mwall_loop_and_waypoints(
+            waypoints_fine=(
+                list(self.mwall_waypoints_fine)
+                if len(self.mwall_waypoints_fine) >= 3
+                else None
+            ),
+            loop_fine=(
+                self.mwall_loop_fine if len(self.mwall_loop_fine) >= 3 else None
+            ),
+        )
 
         if self.patch_fine_mask is not None:
             if old_seed_fine is not None:
@@ -1167,10 +1184,11 @@ class RealtimeFlattenEngine:
     def _query_active_coarse_inf(self, pts_inf_sub: np.ndarray) -> np.ndarray:
         """Map fine inflated points to coarse vertex indices (avoiding excluded mwall)."""
         pts_c = pts_inf_sub - self.inf_center
+        workers = -1 if len(pts_c) >= 4096 else 1
         if self.exclude_mwall and len(self._cortex_coarse_indices) > 0:
-            _, nn = self._cortex_coarse_inf_tree.query(pts_c)
+            _, nn = self._cortex_coarse_inf_tree.query(pts_c, workers=workers)
             return self._cortex_coarse_indices[np.asarray(nn, dtype=np.int64)]
-        _, c_idx = self.coarse_inf_tree.query(pts_c)
+        _, c_idx = self.coarse_inf_tree.query(pts_c, workers=workers)
         return np.asarray(c_idx, dtype=np.int64)
 
     def _project_unordered_cut_to_coarse(self, fine_indices: np.ndarray) -> np.ndarray:
@@ -1533,11 +1551,81 @@ class RealtimeFlattenEngine:
                 waypoints.append(int(spine[-1]))
         return np.asarray(spine, dtype=np.int64), waypoints, snap_to_mwall
 
+    @staticmethod
+    def _split_path_at_waypoints(
+        fine_path: np.ndarray | list[int],
+        waypoints_fine: list[int],
+        closed: bool = False,
+    ) -> list[np.ndarray | None]:
+        """Split an ordered fine path into per-segment sub-paths between waypoints."""
+        fp = np.asarray(fine_path, dtype=np.int64).ravel()
+        wps = [int(w) for w in waypoints_fine]
+        ring = fp[:-1] if (closed and len(fp) > 1 and fp[-1] == fp[0]) else fp
+        min_wps = 3 if closed else 2
+        if len(ring) < 2 or len(wps) < min_wps:
+            return []
+
+        pos: list[int] = []
+        cur = 0
+        for idx_w, w in enumerate(wps):
+            found = -1
+            for j in range(cur, len(ring)):
+                if int(ring[j]) == w:
+                    found = j
+                    break
+            if found < 0 and idx_w == 0:
+                for j in range(len(ring)):
+                    if int(ring[j]) == w:
+                        found = j
+                        break
+            pos.append(found)
+            if found >= 0:
+                cur = found
+
+        n_segs = len(wps) if closed else len(wps) - 1
+        segs: list[np.ndarray | None] = []
+        for i in range(n_segs):
+            if not closed or i < len(wps) - 1:
+                p0, p1 = pos[i], pos[i + 1]
+                if 0 <= p0 < p1:
+                    segs.append(ring[p0 : p1 + 1].copy())
+                else:
+                    segs.append(None)
+            else:
+                p0, p1 = pos[i], pos[0]
+                if p0 >= 0 and p1 >= 0 and p0 > p1:
+                    segs.append(
+                        np.concatenate([ring[p0:], ring[: p1 + 1]]).astype(np.int64)
+                    )
+                else:
+                    segs.append(None)
+        return segs
+
+    @staticmethod
+    def _find_preserved_subsegment(
+        prev_segments: list[np.ndarray | None], src_v: int, dst_v: int
+    ) -> list[int] | None:
+        """Return exact previous fine sub-path between ``src_v`` and ``dst_v`` if unchanged."""
+        for seg in prev_segments:
+            if seg is None or len(seg) < 2:
+                continue
+            if int(seg[0]) == src_v and int(seg[-1]) == dst_v:
+                return seg.tolist()
+            idx_src = np.flatnonzero(seg == src_v)
+            if len(idx_src) > 0:
+                p0 = int(idx_src[0])
+                idx_dst = np.flatnonzero(seg[p0 + 1 :] == dst_v)
+                if len(idx_dst) > 0:
+                    p1 = p0 + 1 + int(idx_dst[0])
+                    return seg[p0 : p1 + 1].tolist()
+        return None
+
     def _route_fine_waypoints(
         self,
         waypoints_coarse: list[int] | None = None,
         snap_to_mwall: bool = True,
         waypoints_fine: list[int] | None = None,
+        prev_segments: list[np.ndarray | None] | None = None,
     ) -> tuple[list[int], list[int], np.ndarray, np.ndarray, float]:
         """Route straight, chordless fine and coarse paths from fine or coarse waypoints."""
         t0 = time.perf_counter()
@@ -1643,13 +1731,32 @@ class RealtimeFlattenEngine:
 
         fine_path: list[int] = []
         for src_v, dst_v in zip(fine_waypoints[:-1], fine_waypoints[1:]):
-            seg = self._shortest_straight_path_inf(
-                src_v,
-                dst_v,
-                coarse=False,
-                avoid_mwall=self.exclude_mwall,
-                restrict_to_subpatch=in_subpatch,
-            )
+            seg: list[int] | None = None
+            if prev_segments:
+                cand_seg = self._find_preserved_subsegment(prev_segments, src_v, dst_v)
+                if cand_seg is not None:
+                    interior = cand_seg[1:-1]
+                    mwall_ok = not (
+                        self.exclude_mwall
+                        and len(interior) > 0
+                        and bool(np.any(self._mwall_mask[interior]))
+                    )
+                    patch_ok = not (
+                        in_subpatch
+                        and self.patch_fine_mask is not None
+                        and len(interior) > 0
+                        and bool(np.any(~self.patch_fine_mask[interior]))
+                    )
+                    if mwall_ok and patch_ok:
+                        seg = cand_seg
+            if seg is None:
+                seg = self._shortest_straight_path_inf(
+                    src_v,
+                    dst_v,
+                    coarse=False,
+                    avoid_mwall=self.exclude_mwall,
+                    restrict_to_subpatch=in_subpatch,
+                )
             if not seg:
                 raise ValueError(
                     f"No geodesic path found between fine vertices {src_v} and {dst_v}"
@@ -1738,16 +1845,393 @@ class RealtimeFlattenEngine:
     def get_cuts_payload(self) -> list[dict[str, Any]]:
         return [self._serialize_cut(c) for c in self.cuts]
 
+    def _extract_ordered_mwall_loop_fine(self) -> np.ndarray:
+        """Extract an ordered 1D cyclic boundary loop around the active medial wall."""
+        if not np.any(self._mwall_mask):
+            return np.array([], dtype=np.int64)
+        cort_faces = self.polys[~np.any(self._mwall_mask[self.polys], axis=1)]
+        if len(cort_faces) == 0:
+            return np.array([], dtype=np.int64)
+        main_v = _largest_face_component_verts(cort_faces, len(self.pts_inf))
+        main_faces = cort_faces[
+            main_v[cort_faces[:, 0]]
+            & main_v[cort_faces[:, 1]]
+            & main_v[cort_faces[:, 2]]
+        ]
+        if len(main_faces) == 0:
+            main_faces = cort_faces
+        loop = np.asarray(
+            igl.boundary_loop(main_faces.astype(np.int64)), dtype=np.int64
+        ).ravel()
+        if len(loop) == 0:
+            return self.mwall_border_fine.copy()
+        top_idx = int(np.argmax(self.pts_inf[loop, 2]))
+        loop = np.roll(loop, -top_idx)
+        if len(loop) >= 4:
+            step_chk = max(1, len(loop) // 8)
+            if float(self.pts_inf[loop[step_chk], 1]) < float(
+                self.pts_inf[loop[-step_chk], 1]
+            ):
+                loop = np.concatenate([loop[:1], loop[1:][::-1]])
+        return loop
+
+    def _refresh_mwall_loop_and_waypoints(
+        self,
+        waypoints_fine: list[int] | None = None,
+        loop_fine: np.ndarray | None = None,
+        n_waypoints: int = 12,
+    ) -> None:
+        """Update ordered medial wall boundary paths and editable control waypoints."""
+        loop = (
+            np.asarray(loop_fine, dtype=np.int64)
+            if (loop_fine is not None and len(loop_fine) >= 3)
+            else self._extract_ordered_mwall_loop_fine()
+        )
+        self.mwall_loop_fine = loop
+        if len(loop) >= 3:
+            if waypoints_fine is not None and len(waypoints_fine) >= 3:
+                self.mwall_waypoints_fine = [int(x) for x in waypoints_fine]
+            else:
+                k = max(3, min(int(n_waypoints), len(loop)))
+                sample_idx = np.linspace(0, len(loop), k, endpoint=False, dtype=int)
+                self.mwall_waypoints_fine = [int(loop[i]) for i in sample_idx.tolist()]
+            self.mwall_waypoints_coarse = [
+                int(self.fine_to_coarse_idx[fv]) for fv in self.mwall_waypoints_fine
+            ]
+            closed_fine = np.append(loop, int(loop[0]))
+            self.mwall_loop_coarse = self._project_ordered_path_to_coarse(closed_fine)
+        else:
+            self.mwall_waypoints_fine = []
+            self.mwall_waypoints_coarse = []
+            self.mwall_loop_coarse = self.mwall_border_coarse.copy()
+
+    def _reanchor_cuts_to_mwall(self) -> None:
+        """Re-anchor any ``snap_to_mwall`` cuts after the medial wall boundary moves."""
+        if self._mwall_border_tree is None or len(self.mwall_border_fine) == 0:
+            return
+        for cut in self.cuts:
+            if not cut.get("snap_to_mwall", False):
+                continue
+            if cut["source"] == "custom" or cut.get("edited"):
+                wps_f = [int(x) for x in cut.get("waypoints_fine", [])]
+                if len(wps_f) < 2:
+                    continue
+                kept_tail = [fv for fv in wps_f[1:] if not self._mwall_mask[fv]]
+                if not kept_tail:
+                    _, nn_tip = self._mwall_border_tree.query(self.pts_inf[wps_f[-1]])
+                    kept_tail = [int(self.mwall_border_fine[int(nn_tip)])]
+                try:
+                    (
+                        wp_clean,
+                        wp_fine_clean,
+                        fine_idx,
+                        coarse_idx,
+                        _,
+                    ) = self._route_fine_waypoints(
+                        waypoints_fine=[wps_f[0], *kept_tail],
+                        snap_to_mwall=True,
+                    )
+                    cut["waypoints_coarse"] = wp_clean
+                    cut["waypoints_fine"] = wp_fine_clean
+                    cut["fine_indices"] = fine_idx
+                    cut["fine_path"] = fine_idx
+                    cut["coarse_indices"] = coarse_idx
+                except ValueError:
+                    pass
+            else:
+                orig_spine = cut.get("_orig_fine_path")
+                if orig_spine is None:
+                    orig_spine = np.asarray(
+                        cut.get("fine_path", cut["fine_indices"]), dtype=np.int64
+                    ).copy()
+                    cut["_orig_fine_path"] = orig_spine
+                cort_spine = [
+                    int(v) for v in orig_spine.tolist() if not self._mwall_mask[int(v)]
+                ]
+                if not cort_spine:
+                    continue
+                _, nn_mw = self._mwall_border_tree.query(self.pts_inf[cort_spine[0]])
+                anchor_mw = int(self.mwall_border_fine[int(nn_mw)])
+                if anchor_mw != cort_spine[0]:
+                    bridge = self._shortest_straight_path_inf(
+                        anchor_mw,
+                        cort_spine[0],
+                        coarse=False,
+                        avoid_mwall=self.exclude_mwall,
+                    )
+                    if bridge and len(bridge) >= 2:
+                        spine_set = set(cort_spine)
+                        prefix = [v for v in bridge[:-1] if v not in spine_set]
+                        cort_spine = prefix + cort_spine
+                new_spine = np.asarray(
+                    _make_chordless_simple_path(cort_spine, self.fine_inf_csr),
+                    dtype=np.int64,
+                )
+                if len(new_spine) < 2:
+                    continue
+                cut["fine_indices"] = new_spine
+                cut["fine_path"] = new_spine
+                coarse_proj = self._project_ordered_path_to_coarse(new_spine)
+                coarse_spine = np.asarray(
+                    _make_chordless_simple_path(
+                        coarse_proj.tolist(), self.coarse_inf_csr
+                    ),
+                    dtype=np.int64,
+                )
+                cut["coarse_indices"] = coarse_spine
+                k_wp = max(2, min(5, len(new_spine)))
+                sample_pos = np.linspace(0, len(new_spine) - 1, k_wp, dtype=int)
+                f_wps: list[int] = []
+                for pos in sample_pos.tolist():
+                    fv = int(new_spine[pos])
+                    if not f_wps or f_wps[-1] != fv:
+                        f_wps.append(fv)
+                if len(f_wps) == 1:
+                    f_wps.append(int(new_spine[-1]))
+                cut["waypoints_fine"] = f_wps
+                cut["waypoints_coarse"] = [
+                    int(self.fine_to_coarse_idx[fv]) for fv in f_wps
+                ]
+
+    def _apply_mwall_mask(
+        self,
+        new_mask: np.ndarray,
+        waypoints_fine: list[int] | None = None,
+        loop_fine: np.ndarray | None = None,
+        edited: bool = True,
+    ) -> None:
+        """Apply a new native medial wall mask and refresh coarse/fine topology."""
+        self._mwall_mask = np.asarray(new_mask, dtype=bool).copy()
+        self.mwall = np.flatnonzero(self._mwall_mask).astype(np.int64)
+        self._mwall_edited = bool(edited)
+
+        keep_cort_f = ~np.any(self._mwall_mask[self.polys], axis=1)
+        self.cortex_polys = np.ascontiguousarray(
+            self.polys[keep_cort_f], dtype=np.int32
+        )
+        self.cortex_fine_csr = None
+
+        if len(self.mwall) > 0:
+            face_touches_mwall = np.any(self._mwall_mask[self.polys], axis=1)
+            cand_border = self.polys[face_touches_mwall].ravel()
+            self.mwall_border_fine = np.unique(
+                cand_border[~self._mwall_mask[cand_border]]
+            ).astype(np.int64)
+        else:
+            self.mwall_border_fine = np.array([], dtype=np.int64)
+        self._mwall_border_tree = (
+            cKDTree(self.pts_inf[self.mwall_border_fine])
+            if len(self.mwall_border_fine) > 0
+            else None
+        )
+
+        self._mwall_coarse_mask = self._mwall_mask[self.coarse_to_full_idx].copy()
+        if np.any(self._mwall_mask) and not np.any(self._mwall_coarse_mask):
+            _, nearest_c = self.coarse_inf_tree.query(
+                self.pts_inf[self.mwall].mean(axis=0) - self.inf_center
+            )
+            self._mwall_coarse_mask[int(nearest_c)] = True
+
+        if np.any(self._mwall_coarse_mask):
+            touches_mw = np.any(self._mwall_coarse_mask[self.f_base], axis=1) & np.any(
+                ~self._mwall_coarse_mask[self.f_base], axis=1
+            )
+            cand_c = self.f_base[touches_mw].ravel()
+            self.mwall_border_coarse = np.unique(
+                cand_c[~self._mwall_coarse_mask[cand_c]]
+            ).astype(np.int64)
+        else:
+            self.mwall_border_coarse = np.array([], dtype=np.int64)
+
+        self._cortex_coarse_indices = np.flatnonzero(~self._mwall_coarse_mask).astype(
+            np.int64
+        )
+        self._cortex_coarse_inf_tree = (
+            cKDTree(self.v_base_inf[self._cortex_coarse_indices])
+            if len(self._cortex_coarse_indices) > 0
+            else self.coarse_inf_tree
+        )
+        self.fine_to_coarse_idx = self._query_active_coarse_inf(self.pts_inf).astype(
+            np.int32
+        )
+
+        for tf_key in list(self._resolution_cache.keys()):
+            if tf_key != self.target_coarse_faces:
+                del self._resolution_cache[tf_key]
+        if self.target_coarse_faces in self._resolution_cache:
+            cur_entry = self._resolution_cache[self.target_coarse_faces]
+            cur_entry["_mwall_coarse_mask"] = self._mwall_coarse_mask
+            cur_entry["mwall_border_coarse"] = self.mwall_border_coarse
+            cur_entry["_cortex_coarse_indices"] = self._cortex_coarse_indices
+            cur_entry["_cortex_coarse_inf_tree"] = self._cortex_coarse_inf_tree
+            cur_entry["fine_to_coarse_idx"] = self.fine_to_coarse_idx
+
+        self._refresh_mwall_loop_and_waypoints(
+            waypoints_fine=waypoints_fine, loop_fine=loop_fine
+        )
+        self._reanchor_cuts_to_mwall()
+
+        if self.patch_fine_mask is not None:
+            try:
+                fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
+                    self.patch_fine_mask,
+                    seed_fine=self.patch_seed_fine,
+                    seed_coarse=self.patch_seed_coarse,
+                )
+                self.patch_fine_mask = fine_m
+                self.patch_coarse_mask = coarse_m
+                self.patch_border_coarse = border_c
+                self.patch_border_fine = border_f
+            except ValueError:
+                pass
+
+    def update_medial_wall(
+        self,
+        waypoints_coarse: list[int] | None = None,
+        waypoints_fine: list[int] | None = None,
+    ) -> tuple[dict[str, Any], float]:
+        """Route a closed geodesic medial wall loop from control handles and update its mask."""
+        t0 = time.perf_counter()
+        n_fine_total = len(self.pts_inf)
+        if waypoints_fine is not None and len(waypoints_fine) >= 3:
+            raw_fine = [int(f) for f in waypoints_fine]
+            for fv in raw_fine:
+                if fv < 0 or fv >= n_fine_total:
+                    raise ValueError(
+                        f"Medial wall fine waypoint {fv} out of bounds [0, {n_fine_total})."
+                    )
+        elif waypoints_coarse is not None and len(waypoints_coarse) >= 3:
+            raw_fine = []
+            for w in waypoints_coarse:
+                cw = int(w)
+                if cw < 0 or cw >= self.v_max:
+                    raise ValueError(
+                        f"Medial wall coarse waypoint {cw} out of bounds [0, {self.v_max})."
+                    )
+                raw_fine.append(int(self.coarse_to_full_idx[cw]))
+        else:
+            raise ValueError(
+                "Medial wall loop requires at least 3 waypoints."
+            )
+
+        fine_wps: list[int] = []
+        for fv in raw_fine:
+            if not fine_wps or fine_wps[-1] != fv:
+                fine_wps.append(fv)
+        if len(fine_wps) > 3 and fine_wps[-1] == fine_wps[0]:
+            fine_wps.pop()
+        if len(fine_wps) < 3:
+            raise ValueError(
+                "Medial wall loop requires at least 3 distinct waypoints."
+            )
+
+        prev_mw_segments = (
+            self._split_path_at_waypoints(
+                np.append(self.mwall_loop_fine, int(self.mwall_loop_fine[0])),
+                self.mwall_waypoints_fine,
+                closed=True,
+            )
+            if len(self.mwall_loop_fine) >= 3 and len(self.mwall_waypoints_fine) >= 3
+            else []
+        )
+
+        loop_pts: list[int] = []
+        n_wp = len(fine_wps)
+        for idx_s in range(n_wp):
+            src_v = fine_wps[idx_s]
+            dst_v = fine_wps[(idx_s + 1) % n_wp]
+            seg = (
+                self._find_preserved_subsegment(prev_mw_segments, src_v, dst_v)
+                if prev_mw_segments
+                else None
+            )
+            if seg is None:
+                seg = self._shortest_straight_path_inf(
+                    src_v, dst_v, coarse=False, avoid_mwall=False
+                )
+            if not seg:
+                raise ValueError(
+                    f"No medial wall boundary path found between vertices {src_v} and {dst_v}."
+                )
+            if len(seg) > 1:
+                loop_pts.extend(seg[:-1])
+            elif not loop_pts or loop_pts[-1] != src_v:
+                loop_pts.append(src_v)
+
+        loop_arr = np.asarray(loop_pts, dtype=np.int64)
+        if len(loop_arr) < 3:
+            raise ValueError("Medial wall boundary loop is too short.")
+
+        fence_mask = np.zeros(n_fine_total, dtype=bool)
+        fence_mask[loop_arr] = True
+        rem_verts = np.flatnonzero(~fence_mask)
+        if len(rem_verts) < 2:
+            raise ValueError("Medial wall boundary loop leaves no cortical vertices.")
+        rem_csr = self.fine_csr[rem_verts][:, rem_verts]
+        n_comp, labels = csgraph.connected_components(rem_csr, directed=False)
+        if n_comp < 2:
+            raise ValueError(
+                "Medial wall boundary loop did not enclose an interior region."
+            )
+
+        cortex_cid = int(np.argmax(np.bincount(labels)))
+        cortex_mask = np.zeros(n_fine_total, dtype=bool)
+        cortex_mask[rem_verts[labels == cortex_cid]] = True
+        cortex_mask[loop_arr] = True
+        new_mwall_mask = ~cortex_mask
+
+        cort_f = self.polys[~np.any(new_mwall_mask[self.polys], axis=1)]
+        if len(cort_f) == 0:
+            raise ValueError("Medial wall boundary loop leaves no cortical faces.")
+        main_cort_v = _largest_face_component_verts(cort_f, n_fine_total)
+        new_mwall_mask |= ~main_cort_v
+        if not np.any(new_mwall_mask):
+            raise ValueError("Medial wall boundary loop enclosed zero vertices.")
+
+        self.exclude_mwall = True
+        self._apply_mwall_mask(
+            new_mwall_mask,
+            waypoints_fine=fine_wps,
+            loop_fine=loop_arr,
+            edited=True,
+        )
+        self._last_flatten_cache = None
+        route_ms = (time.perf_counter() - t0) * 1000.0
+        return {"id": "mwall", "mwall": self.get_mwall_payload()}, route_ms
+
     def get_mwall_payload(self) -> dict[str, Any]:
-        """Serialize medial wall status and vertex counts."""
+        """Serialize medial wall status, editable boundary loop, and vertex counts."""
+        closed_fine = (
+            [*self.mwall_loop_fine.astype(int).tolist(), int(self.mwall_loop_fine[0])]
+            if len(self.mwall_loop_fine) >= 3
+            else self.mwall_border_fine.astype(int).tolist()
+        )
+        closed_coarse = (
+            self.mwall_loop_coarse.astype(int).tolist()
+            if len(self.mwall_loop_coarse) >= 3
+            else self.mwall_border_coarse.astype(int).tolist()
+        )
+        fine_mask_b64 = base64.b64encode(
+            np.packbits(self._mwall_mask.astype(np.uint8)).tobytes()
+        ).decode("ascii")
         return {
-            "available": bool(len(self.mwall) > 0),
+            "available": bool(
+                len(self.mwall) > 0 or len(self._default_mwall) > 0
+            ),
             "excluded": bool(self.exclude_mwall),
+            "edited": bool(self._mwall_edited),
+            "closed": True,
             "n_fine": int(len(self.mwall)),
+            "n_fine_total": int(len(self.pts_inf)),
             "n_coarse": int(np.sum(self._mwall_coarse_mask)),
             "coarse_indices": np.flatnonzero(self._mwall_coarse_mask).astype(int).tolist(),
             "border_coarse": self.mwall_border_coarse.astype(int).tolist(),
             "border_fine": self.mwall_border_fine.astype(int).tolist(),
+            "fine_path": closed_fine,
+            "coarse_path": closed_coarse,
+            "waypoints_fine": [int(x) for x in self.mwall_waypoints_fine],
+            "waypoints_coarse": [int(x) for x in self.mwall_waypoints_coarse],
+            "fine_mask_b64": fine_mask_b64,
         }
 
     def set_medial_wall(self, excluded: bool) -> dict[str, Any]:
@@ -2157,6 +2641,14 @@ class RealtimeFlattenEngine:
                 f"{self.subject} or fsaverage."
             )
 
+        if self._mwall_edited:
+            default_mask = np.zeros(len(self.pts_inf), dtype=bool)
+            if len(self._default_mwall) > 0:
+                default_mask[self._default_mwall] = True
+            self.exclude_mwall = True
+            self._apply_mwall_mask(default_mask, edited=False)
+            self._cut_removed_since_flatten = True
+
         tpl = load_json(self.template_path)
         prefix = f"{self.hemi}_"
         vdict = {
@@ -2210,6 +2702,7 @@ class RealtimeFlattenEngine:
                     "source": "template",
                     "fine_indices": fine_verts,
                     "fine_path": fine_spine,
+                    "_orig_fine_path": fine_spine.copy(),
                     "coarse_indices": coarse_verts,
                     "waypoints_coarse": waypoints,
                     "waypoints_fine": waypoints_fine,
@@ -2324,6 +2817,34 @@ class RealtimeFlattenEngine:
                             }
                         )
                     if restored:
+                        if (
+                            saved.get("mwall_edited")
+                            and isinstance(saved.get("mwall_fine_indices"), list)
+                            and len(saved["mwall_fine_indices"]) > 0
+                        ):
+                            mw_idx = np.asarray(
+                                saved["mwall_fine_indices"], dtype=np.int64
+                            )
+                            valid_mw = mw_idx[(mw_idx >= 0) & (mw_idx < n_fine)]
+                            if len(valid_mw) > 0:
+                                mw_mask = np.zeros(n_fine, dtype=bool)
+                                mw_mask[valid_mw] = True
+                                raw_mw_wps = saved.get("mwall_waypoints_fine")
+                                mw_wps = (
+                                    [
+                                        int(x)
+                                        for x in raw_mw_wps
+                                        if 0 <= int(x) < n_fine
+                                    ]
+                                    if isinstance(raw_mw_wps, list)
+                                    and len(raw_mw_wps) >= 3
+                                    else None
+                                )
+                                self._apply_mwall_mask(
+                                    mw_mask, waypoints_fine=mw_wps, edited=True
+                                )
+                        if "mwall_excluded" in saved:
+                            self.exclude_mwall = bool(saved["mwall_excluded"])
                         self.cuts = restored
                         self._last_flatten_cache = None
                         self._cut_removed_since_flatten = True
@@ -2386,6 +2907,7 @@ class RealtimeFlattenEngine:
                             "source": "patch",
                             "fine_indices": f_verts,
                             "fine_path": f_spine,
+                            "_orig_fine_path": f_spine.copy(),
                             "coarse_indices": coarse_verts,
                             "waypoints_coarse": wps,
                             "waypoints_fine": f_wps,
@@ -2461,13 +2983,23 @@ class RealtimeFlattenEngine:
         name: str | None = None,
         waypoints_fine: list[int] | None = None,
     ) -> tuple[dict[str, Any], float]:
-        """Update waypoints of an existing cut and re-route its fine geodesic path."""
+        """Update waypoints of an existing cut (or ``'mwall'``) and re-route its geodesic path."""
+        if cut_id == "mwall":
+            return self.update_medial_wall(
+                waypoints_coarse=waypoints_coarse,
+                waypoints_fine=waypoints_fine,
+            )
         for cut in self.cuts:
             if cut["id"] == cut_id:
                 snap = (
                     bool(cut.get("snap_to_mwall", False))
                     if snap_to_mwall is None
                     else bool(snap_to_mwall)
+                )
+                prev_cut_segs = self._split_path_at_waypoints(
+                    cut.get("fine_path", cut["fine_indices"]),
+                    cut.get("waypoints_fine", []),
+                    closed=False,
                 )
                 (
                     wp_clean,
@@ -2479,6 +3011,7 @@ class RealtimeFlattenEngine:
                     waypoints_coarse=waypoints_coarse,
                     snap_to_mwall=snap,
                     waypoints_fine=waypoints_fine,
+                    prev_segments=prev_cut_segs,
                 )
                 cut["fine_indices"] = fine_indices
                 cut["fine_path"] = fine_indices
@@ -2497,6 +3030,9 @@ class RealtimeFlattenEngine:
         raise KeyError(f"Cut not found: {cut_id!r}")
 
     def toggle_cut(self, cut_id: str, enabled: bool) -> None:
+        if cut_id == "mwall":
+            self.set_medial_wall(bool(enabled))
+            return
         for cut in self.cuts:
             if cut["id"] == cut_id:
                 new_enabled = bool(enabled)
@@ -2705,7 +3241,14 @@ class RealtimeFlattenEngine:
             seed_f = int(self.mwall_border_fine[int(nn_mw)])
             seed_c = int(self.fine_to_coarse_idx[seed_f])
 
-        csr_graph = self.cortex_fine_csr if self.exclude_mwall else self.fine_csr
+        if self.exclude_mwall:
+            if self.cortex_fine_csr is None:
+                self.cortex_fine_csr = _build_surface_csr(
+                    self.pts_fid, self.cortex_polys
+                )
+            csr_graph = self.cortex_fine_csr
+        else:
+            csr_graph = self.fine_csr
         dists = csgraph.dijkstra(
             csr_graph, directed=False, indices=seed_f, limit=rad
         )
@@ -3423,6 +3966,17 @@ class RealtimeFlattenEngine:
             "n_coarse_verts": int(self.v_max),
             "n_coarse_faces": int(self.f_max),
             "mwall_excluded": bool(self.exclude_mwall),
+            "mwall_edited": bool(self._mwall_edited),
+            **(
+                {
+                    "mwall_fine_indices": self.mwall.astype(int).tolist(),
+                    "mwall_waypoints_fine": [
+                        int(x) for x in self.mwall_waypoints_fine
+                    ],
+                }
+                if self._mwall_edited
+                else {}
+            ),
             "patch": {
                 k: v
                 for k, v in self.get_patch_payload().items()

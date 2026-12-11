@@ -286,6 +286,8 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                         "type": "cuts_updated",
                                         "hemi": h,
                                         "cuts": res["cuts"],
+                                        "mwall": eng.get_mwall_payload(),
+                                        "patch": eng.get_patch_payload(),
                                         "cuts_source": res["cuts_source"],
                                     }
                                 )
@@ -296,6 +298,8 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                         "type": "cuts_updated",
                                         "hemi": h,
                                         "cuts": cuts,
+                                        "mwall": eng.get_mwall_payload(),
+                                        "patch": eng.get_patch_payload(),
                                         "cuts_source": "template",
                                     }
                                 )
@@ -367,6 +371,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                 "type": "cuts_updated",
                                 "hemi": h,
                                 "cuts": eng.get_cuts_payload(),
+                                "mwall": eng.get_mwall_payload(),
                                 "patch": eng.get_patch_payload(),
                                 "route_ms": float(round(route_ms, 2)),
                                 "added_cut_id": cut_entry["id"],
@@ -435,6 +440,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                 "type": "cuts_updated",
                                 "hemi": h,
                                 "cuts": eng.get_cuts_payload(),
+                                "mwall": eng.get_mwall_payload(),
                                 "patch": eng.get_patch_payload(),
                                 "route_ms": float(round(route_ms, 2)),
                                 "updated_cut_id": cut_entry["id"],
@@ -590,6 +596,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                     "type": "mwall_updated",
                                     "hemi": h,
                                     "mwall": res["mwall"],
+                                    "cuts": eng.get_cuts_payload(),
                                     "patch": res["patch"],
                                 }
                             )
@@ -649,6 +656,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                 "type": "cuts_updated",
                                 "hemi": h,
                                 "cuts": eng.get_cuts_payload(),
+                                "mwall": eng.get_mwall_payload(),
                                 "patch": eng.get_patch_payload(),
                             }
                         )
@@ -693,6 +701,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                 "type": "cuts_updated",
                                 "hemi": h,
                                 "cuts": eng.get_cuts_payload(),
+                                "mwall": eng.get_mwall_payload(),
                                 "patch": eng.get_patch_payload(),
                             }
                         )
@@ -729,6 +738,7 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                     "type": "cuts_updated",
                                     "hemi": h,
                                     "cuts": eng.get_cuts_payload(),
+                                    "mwall": eng.get_mwall_payload(),
                                     "patch": eng.get_patch_payload(),
                                 }
                             )
