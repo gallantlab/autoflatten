@@ -1606,6 +1606,7 @@
           fineMwallMask: null,    // Uint8Array (Nf)
           fineMwallBorder: null,  // Uint32Array (Nb)
           spatialGrid3D: null,
+          fineCsr: null,
 
           meshCenter: [0, 0, 0],
           meshRadius: 100,
@@ -1615,7 +1616,8 @@
           // Cuts & Medial wall
           cuts: [],
           mwallBorderCoarse: [],
-          mwall: { available: false, excluded: true, n_fine: 0, n_coarse: 0, coarse_indices: [], border_fine: [] },
+          mwall: { available: false, excluded: true, edited: false, closed: true, n_fine: 0, n_coarse: 0, coarse_indices: [], border_fine: [], fine_path: [], coarse_path: [], waypoints_fine: [], waypoints_coarse: [] },
+          mwallCut: null,
           mwallCoarseMask: null,
           selectedCutId: null,
           selectedWaypointIdx: -1,
@@ -1623,6 +1625,7 @@
           dragPreviewWaypointsCoarse: null,
           dragPreviewWaypointsFine: null,
           dragPreviewPathRender: null,
+          dragBaseSegments: null,
 
           // Sub-patch state
           patch: {
@@ -2582,6 +2585,45 @@
         H.mwallCoarseMask = mask;
       }
 
+      function ingestMwallPayload(H, mwallObj) {
+        if (!H || !mwallObj) return;
+        H.mwall = mwallObj;
+        if (Array.isArray(mwallObj.border_coarse)) {
+          H.mwallBorderCoarse = mwallObj.border_coarse;
+        }
+        if (
+          typeof mwallObj.fine_mask_b64 === "string" &&
+          mwallObj.fine_mask_b64.length > 0 &&
+          (mwallObj.n_fine_total || H.nFineVerts) > 0
+        ) {
+          H.fineMwallMask = unpackBitMask(
+            mwallObj.fine_mask_b64,
+            mwallObj.n_fine_total || H.nFineVerts
+          );
+        }
+        if (Array.isArray(mwallObj.border_fine) && mwallObj.border_fine.length > 0) {
+          H.fineMwallBorder = Uint32Array.from(mwallObj.border_fine);
+        }
+        rebuildMwallCoarseMask(H);
+        H.mwallCut = mwallObj.available
+          ? {
+              id: "mwall",
+              name: "Medial Wall",
+              color: "#fbbf24",
+              enabled: !!mwallObj.excluded,
+              source: mwallObj.edited ? "edited" : "mwall",
+              closed: true,
+              is_mwall: true,
+              n_fine: mwallObj.n_fine || 0,
+              coarse_indices: mwallObj.coarse_path || mwallObj.border_coarse || [],
+              fine_path: mwallObj.fine_path || mwallObj.border_fine || [],
+              waypoints_coarse: (mwallObj.waypoints_coarse || []).slice(),
+              waypoints_fine: (mwallObj.waypoints_fine || []).slice(),
+              snap_to_mwall: false,
+            }
+          : null;
+      }
+
       function buildPointPosArray(verts, indices, nVerts) {
         const tmp = [];
         for (let i = 0; i < indices.length; i++) {
@@ -2653,40 +2695,18 @@
         const B = H && H.glBufs;
         if (!gl || !B || !H.renderFaces) return;
         const faces = H.renderFaces;
-        const numFaces = faces.length / 3;
-        const hideMw = shouldHideMwall(H);
-        const mw = getRenderMwallMask(H);
-
-        let uploadFaces;
-        if (hideMw && mw) {
-          const filtered = new Uint32Array(faces.length);
-          let k = 0;
-          for (let f = 0; f < numFaces; f++) {
-            const b = f * 3;
-            const i0 = faces[b];
-            const i1 = faces[b + 1];
-            const i2 = faces[b + 2];
-            if (mw[i0] || mw[i1] || mw[i2]) continue;
-            filtered[k++] = i0;
-            filtered[k++] = i1;
-            filtered[k++] = i2;
-          }
-          uploadFaces = filtered.subarray(0, k);
-        } else {
-          uploadFaces = faces;
-        }
-
-        B.idxCount = uploadFaces.length;
-        B.idxType = uploadElementBuffer(gl, B.idxBuf, uploadFaces, H.nRenderVerts);
-        if (H.parcellation) {
-          uploadParcellationToGL(H);
-        }
+        B.idxCount = faces.length;
+        B.idxType = uploadElementBuffer(gl, B.idxBuf, faces, H.nRenderVerts);
       }
 
       function uploadMwallToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
         if (!gl || !B || !H.renderVertsInf) return;
+        if (H.mwallCut && ((H.mwallCut.fine_path && H.mwallCut.fine_path.length > 0) || (H.mwallCut.coarse_indices && H.mwallCut.coarse_indices.length > 0))) {
+          B.mwallPtCount = 0;
+          return;
+        }
         const border =
           H.isFine3D && H.fineMwallBorder && H.fineMwallBorder.length > 0
             ? H.fineMwallBorder
@@ -2716,6 +2736,14 @@
           for (let i = 0; i < Nr; i++) mask[i] = cm[i] ? 1.0 : 0.0;
         } else {
           mask.fill(1.0);
+        }
+        if (shouldHideMwall(H)) {
+          const mw = getRenderMwallMask(H);
+          if (mw && mw.length === Nr) {
+            for (let i = 0; i < Nr; i++) {
+              if (mw[i]) mask[i] = 0.0;
+            }
+          }
         }
         H.patchMaskFloat = mask;
         gl.bindBuffer(gl.ARRAY_BUFFER, B.patchMaskBuf);
@@ -2791,10 +2819,11 @@
           const v0 = faces[fb];
           const v1 = faces[fb + 1];
           const v2 = faces[fb + 2];
-          if (hideMw && mw && (mw[v0] || mw[v1] || mw[v2])) continue;
 
           let pId = -1;
-          if (cFaceLabels && f < cFaceLabels.length) {
+          if (hideMw && mw && (mw[v0] || mw[v1] || mw[v2])) {
+            pId = -1;
+          } else if (cFaceLabels && f < cFaceLabels.length) {
             pId = cFaceLabels[f];
           } else if (vLabels) {
             const l0 = vLabels[v0];
@@ -2934,7 +2963,7 @@
               if (edgeV[cur] === v) {
                 matched = true;
                 const prevF = edgeFace[cur];
-                if (prevF >= 0 && facePid[prevF] !== pf) {
+                if (prevF >= 0 && pf >= 0 && facePid[prevF] >= 0 && facePid[prevF] !== pf) {
                   const u3 = u * 3;
                   const v3 = v * 3;
                   lineCoords.push(
@@ -3017,7 +3046,8 @@
         B.cutRenderItems = [];
         if (!H.renderVertsInf) return;
 
-        for (const cut of H.cuts) {
+        const renderCuts = H.mwallCut ? [H.mwallCut, ...H.cuts] : H.cuts;
+        for (const cut of renderCuts) {
           if (!cut.enabled) continue;
           const displayIdx = getCut3DPathIndices(H, cut);
           if (!displayIdx || displayIdx.length === 0) continue;
@@ -3424,7 +3454,7 @@
 
           // Editable numbered waypoint handles for selected cut on active hemisphere
           if (H.hemi === ui.activeHemi && H.selectedCutId) {
-            const selCut = H.cuts.find((c) => c.id === H.selectedCutId);
+            const selCut = findCutById(H, H.selectedCutId);
             if (selCut) {
               const wps = getCut3DHandleIndices(H, selCut);
               for (let i = 0; i < wps.length; i++) {
@@ -3684,12 +3714,8 @@
         const verts = H.renderVertsInf;
         const faces = H.renderFaces;
         const sign = H.windingSign;
-        const hideMw = shouldHideMwall(H);
-        const mw = getRenderMwallMask(H);
         const usePatchFilter = !!(
           restrictToSubpatch &&
-          H.patch &&
-          H.patch.is_subpatch &&
           H.patchMaskFloat &&
           H.patchMaskFloat.length === H.nRenderVerts
         );
@@ -3704,7 +3730,6 @@
           const a0 = faces[base];
           const a1 = faces[base + 1];
           const a2 = faces[base + 2];
-          if (hideMw && mw && (mw[a0] || mw[a1] || mw[a2])) return;
           if (usePatchFilter && pMask[a0] <= 0 && pMask[a1] <= 0 && pMask[a2] <= 0) return;
 
           const i0 = a0 * 3;
@@ -3925,7 +3950,7 @@
         return out;
       }
 
-      function shortestPathCoarseJS(H, src, dst, restrictToSubpatch = true) {
+      function shortestPathCoarseJS(H, src, dst, restrictToSubpatch = true, avoidMwall = null) {
         const adj = H.adjList;
         if (!adj || src < 0 || dst < 0 || src >= adj.length || dst >= adj.length) {
           return src >= 0 ? [src] : [];
@@ -3934,7 +3959,8 @@
         const N = adj.length;
         const verts = H.coarseVertsInf;
         const norms = H.coarseNormalsInf;
-        const hideMw = !!(H.mwall && H.mwall.excluded && H.mwallCoarseMask);
+        const useAvoidMw = avoidMwall === null ? true : !!avoidMwall;
+        const hideMw = !!(useAvoidMw && H.mwall && H.mwall.excluded && H.mwallCoarseMask);
         const mw = H.mwallCoarseMask;
         const pMask =
           restrictToSubpatch &&
@@ -4037,7 +4063,7 @@
           }
         }
         if (!found) {
-          if (pMask) return shortestPathCoarseJS(H, src, dst, false);
+          if (pMask) return shortestPathCoarseJS(H, src, dst, false, avoidMwall);
           return [src, dst];
         }
         const path = [];
@@ -4051,19 +4077,432 @@
         return simplifyChordlessPathJS(H, path);
       }
 
-      function buildDragPreviewRenderPath(H, wpsCoarse, wpsFine) {
-        if (!wpsCoarse || wpsCoarse.length === 0) return [];
-        const out = [];
-        for (let i = 0; i + 1 < wpsCoarse.length; i++) {
-          const seg = shortestPathCoarseJS(H, wpsCoarse[i], wpsCoarse[i + 1]);
-          if (H.isFine3D && H.coarseToFine && wpsFine) {
-            for (let j = i === 0 ? 0 : 1; j < seg.length; j++) {
-              if (j === 0) out.push(wpsFine[i]);
-              else if (j === seg.length - 1) out.push(wpsFine[i + 1]);
-              else out.push(H.coarseToFine[seg[j]]);
+      function buildFineCsr(H) {
+        const N = H.nFineVerts;
+        const faces = H.renderFaces;
+        const verts = H.renderVertsInf;
+        if (!N || !faces || !verts) {
+          H.fineCsr = null;
+          return;
+        }
+        const F = faces.length / 3;
+        const deg = new Int32Array(N);
+        for (let i = 0; i < faces.length; i++) {
+          deg[faces[i]] += 2;
+        }
+        const rawOffsets = new Int32Array(N + 1);
+        for (let i = 0; i < N; i++) {
+          rawOffsets[i + 1] = rawOffsets[i] + deg[i];
+        }
+        const rawNbrs = new Int32Array(rawOffsets[N]);
+        const cursor = new Int32Array(rawOffsets.subarray(0, N));
+        for (let f = 0; f < F; f++) {
+          const b = f * 3;
+          const v0 = faces[b], v1 = faces[b + 1], v2 = faces[b + 2];
+          rawNbrs[cursor[v0]++] = v1; rawNbrs[cursor[v0]++] = v2;
+          rawNbrs[cursor[v1]++] = v0; rawNbrs[cursor[v1]++] = v2;
+          rawNbrs[cursor[v2]++] = v0; rawNbrs[cursor[v2]++] = v1;
+        }
+
+        const offsets = new Int32Array(N + 1);
+        const seenStamp = new Int32Array(N);
+        let writeIdx = 0;
+        for (let u = 0; u < N; u++) {
+          offsets[u] = writeIdx;
+          const stamp = u + 1;
+          seenStamp[u] = stamp;
+          const s = rawOffsets[u], e = rawOffsets[u + 1];
+          for (let k = s; k < e; k++) {
+            const v = rawNbrs[k];
+            if (seenStamp[v] !== stamp) {
+              seenStamp[v] = stamp;
+              rawNbrs[writeIdx++] = v;
+            }
+          }
+        }
+        offsets[N] = writeIdx;
+        const indices = rawNbrs.slice(0, writeIdx);
+        const dists = new Float32Array(writeIdx);
+        for (let u = 0; u < N; u++) {
+          const ux = verts[u * 3], uy = verts[u * 3 + 1], uz = verts[u * 3 + 2];
+          const s = offsets[u], e = offsets[u + 1];
+          for (let k = s; k < e; k++) {
+            const v3 = indices[k] * 3;
+            dists[k] = Math.hypot(
+              verts[v3] - ux,
+              verts[v3 + 1] - uy,
+              verts[v3 + 2] - uz
+            );
+          }
+        }
+        H.fineCsr = {
+          n: N,
+          offsets,
+          indices,
+          dists,
+          gScore: new Float32Array(N),
+          prev: new Int32Array(N),
+          visitStamp: new Int32Array(N),
+          closedStamp: new Int32Array(N),
+          stampCounter: 1,
+          heapV: new Int32Array(N),
+          heapF: new Float32Array(N),
+        };
+      }
+
+      function areFineCsrNeighbors(csr, a, b) {
+        const s = csr.offsets[a];
+        const e = csr.offsets[a + 1];
+        const idx = csr.indices;
+        for (let k = s; k < e; k++) {
+          if (idx[k] === b) return true;
+        }
+        return false;
+      }
+
+      function simplifyChordlessFinePathJS(csr, rawPath) {
+        if (!rawPath || rawPath.length <= 2) return rawPath || [];
+        const stack = [];
+        const pos = new Map();
+        for (let idx = 0; idx < rawPath.length; idx++) {
+          const v = rawPath[idx];
+          if (pos.has(v)) {
+            const keep = pos.get(v);
+            for (let k = keep + 1; k < stack.length; k++) pos.delete(stack[k]);
+            stack.length = keep + 1;
+          } else {
+            pos.set(v, stack.length);
+            stack.push(v);
+          }
+        }
+        if (stack.length <= 2) return stack;
+        const out = [stack[0]];
+        let i = 0;
+        const n = stack.length;
+        while (i < n - 1) {
+          let nxt = i + 1;
+          const maxLook = Math.min(n - 1, i + 24);
+          for (let j = maxLook; j > i + 1; j--) {
+            if (areFineCsrNeighbors(csr, stack[i], stack[j])) {
+              nxt = j;
+              break;
+            }
+          }
+          out.push(stack[nxt]);
+          i = nxt;
+        }
+        return out;
+      }
+
+      function shortestPathFineJS(H, src, dst, restrictToSubpatch = true, avoidMwall = true) {
+        const csr = H.fineCsr;
+        const verts = H.renderVertsInf;
+        const norms = H.renderNormalsInf;
+        if (!csr || !verts || src < 0 || dst < 0 || src >= csr.n || dst >= csr.n) {
+          return src >= 0 ? [src] : [];
+        }
+        if (src === dst) return [src];
+
+        let stamp = (csr.stampCounter + 1) | 0;
+        if (stamp <= 0 || stamp >= 0x7ffffff0) {
+          csr.visitStamp.fill(0);
+          csr.closedStamp.fill(0);
+          stamp = 1;
+        }
+        csr.stampCounter = stamp;
+
+        const hideMw = !!(avoidMwall && H.mwall && H.mwall.excluded && H.fineMwallMask);
+        const mw = H.fineMwallMask;
+        const pMask =
+          restrictToSubpatch &&
+          H.patch &&
+          H.patch.is_subpatch &&
+          H.patchFineMask &&
+          H.patchFineMask.length === csr.n
+            ? H.patchFineMask
+            : null;
+
+        const pax = verts[src * 3], pay = verts[src * 3 + 1], paz = verts[src * 3 + 2];
+        const pbx = verts[dst * 3], pby = verts[dst * 3 + 1], pbz = verts[dst * 3 + 2];
+        let mhx = 0, mhy = 0, mhz = 0;
+        if (norms) {
+          const cx = pbx - pax, cy = pby - pay, cz = pbz - paz;
+          const nx = norms[src * 3] + norms[dst * 3];
+          const ny = norms[src * 3 + 1] + norms[dst * 3 + 1];
+          const nz = norms[src * 3 + 2] + norms[dst * 3 + 2];
+          let mx = cy * nz - cz * ny;
+          let my = cz * nx - cx * nz;
+          let mz = cx * ny - cy * nx;
+          let mLen = Math.hypot(mx, my, mz);
+          if (mLen < 1e-6) {
+            const sx = pax + pbx, sy = pay + pby, sz = paz + pbz;
+            mx = cy * sz - cz * sy;
+            my = cz * sx - cx * sz;
+            mz = cx * sy - cy * sx;
+            mLen = Math.hypot(mx, my, mz);
+          }
+          if (mLen >= 1e-6) {
+            mhx = mx / mLen;
+            mhy = my / mLen;
+            mhz = mz / mLen;
+          }
+        }
+        const usePlane = mhx !== 0 || mhy !== 0 || mhz !== 0;
+
+        const offsets = csr.offsets;
+        const indices = csr.indices;
+        const dists = csr.dists;
+        const gScore = csr.gScore;
+        const prev = csr.prev;
+        const visitStamp = csr.visitStamp;
+        const closedStamp = csr.closedStamp;
+        const heapV = csr.heapV;
+        const heapF = csr.heapF;
+        let heapLen = 0;
+
+        const heapPush = (v, fVal) => {
+          let i = heapLen++;
+          heapV[i] = v;
+          heapF[i] = fVal;
+          while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (heapF[p] <= fVal) break;
+            heapV[i] = heapV[p];
+            heapF[i] = heapF[p];
+            i = p;
+          }
+          heapV[i] = v;
+          heapF[i] = fVal;
+        };
+
+        const heapPop = () => {
+          const topV = heapV[0];
+          const lastIdx = --heapLen;
+          if (lastIdx > 0) {
+            const lv = heapV[lastIdx];
+            const lf = heapF[lastIdx];
+            let i = 0;
+            while (true) {
+              const l = (i << 1) + 1;
+              if (l >= lastIdx) break;
+              const r = l + 1;
+              const s = r < lastIdx && heapF[r] < heapF[l] ? r : l;
+              if (lf <= heapF[s]) break;
+              heapV[i] = heapV[s];
+              heapF[i] = heapF[s];
+              i = s;
+            }
+            heapV[i] = lv;
+            heapF[i] = lf;
+          }
+          return topV;
+        };
+
+        visitStamp[src] = stamp;
+        gScore[src] = 0.0;
+        prev[src] = -1;
+        heapPush(src, Math.hypot(pbx - pax, pby - pay, pbz - paz));
+
+        let found = false;
+        while (heapLen > 0) {
+          const u = heapPop();
+          if (closedStamp[u] === stamp) continue;
+          closedStamp[u] = stamp;
+          if (u === dst) {
+            found = true;
+            break;
+          }
+          const gu = gScore[u];
+          const u3 = u * 3;
+          const ux = verts[u3], uy = verts[u3 + 1], uz = verts[u3 + 2];
+          const s = offsets[u], e = offsets[u + 1];
+          for (let k = s; k < e; k++) {
+            const to = indices[k];
+            if (closedStamp[to] === stamp) continue;
+            if (hideMw && to !== src && to !== dst && mw[to]) continue;
+            if (pMask && to !== src && to !== dst && !pMask[to]) continue;
+
+            const to3 = to * 3;
+            const tx = verts[to3], ty = verts[to3 + 1], tz = verts[to3 + 2];
+            let stepCost = dists[k];
+            if (usePlane) {
+              const mx = 0.5 * (ux + tx) - pax;
+              const my = 0.5 * (uy + ty) - pay;
+              const mz = 0.5 * (uz + tz) - paz;
+              const dPlane = Math.min(20.0, Math.abs(mx * mhx + my * mhy + mz * mhz));
+              stepCost *= 1.0 + 0.18 * dPlane;
+            }
+            const nd = gu + stepCost;
+            if (visitStamp[to] !== stamp || nd < gScore[to]) {
+              visitStamp[to] = stamp;
+              gScore[to] = nd;
+              prev[to] = u;
+              const h = Math.hypot(tx - pbx, ty - pby, tz - pbz);
+              heapPush(to, nd + h);
+            }
+          }
+        }
+
+        if (!found) {
+          if (pMask || hideMw) return shortestPathFineJS(H, src, dst, false, false);
+          return [src, dst];
+        }
+        const path = [];
+        let cur = dst;
+        let guard = 0;
+        while (cur !== -1 && guard <= csr.n) {
+          path.push(cur);
+          if (cur === src) break;
+          cur = prev[cur];
+          guard++;
+        }
+        path.reverse();
+        return simplifyChordlessFinePathJS(csr, path);
+      }
+
+      function snapFineVertexToMwallBorderJS(H, fineIdx) {
+        if (!H.fineMwallBorder || H.fineMwallBorder.length === 0 || !H.renderVertsInf) {
+          return fineIdx;
+        }
+        const verts = H.renderVertsInf;
+        const p3 = fineIdx * 3;
+        const px = verts[p3], py = verts[p3 + 1], pz = verts[p3 + 2];
+        let bestV = fineIdx;
+        let bestD2 = Infinity;
+        for (let i = 0; i < H.fineMwallBorder.length; i++) {
+          const cand = H.fineMwallBorder[i];
+          const c3 = cand * 3;
+          const d2 =
+            (verts[c3] - px) ** 2 +
+            (verts[c3 + 1] - py) ** 2 +
+            (verts[c3 + 2] - pz) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestV = cand;
+          }
+        }
+        return bestV;
+      }
+
+      function splitCutRenderSegments(H, cut) {
+        if (!H || !cut) return null;
+        const isClosed = !!cut.closed;
+        const useFine = !!(H.isFine3D && Array.isArray(cut.fine_path) && cut.fine_path.length >= 2);
+        const rawPath = useFine ? cut.fine_path : (cut.coarse_indices || []);
+        const wps = useFine ? (cut.waypoints_fine || []) : (cut.waypoints_coarse || []);
+        const minWps = isClosed ? 3 : 2;
+        if (!rawPath || rawPath.length < 2 || !wps || wps.length < minWps) return null;
+
+        const ringLen =
+          isClosed && rawPath.length > 1 && rawPath[rawPath.length - 1] === rawPath[0]
+            ? rawPath.length - 1
+            : rawPath.length;
+        const pos = new Array(wps.length).fill(-1);
+        let cur = 0;
+        for (let i = 0; i < wps.length; i++) {
+          const target = wps[i];
+          let found = -1;
+          for (let j = cur; j < ringLen; j++) {
+            if (rawPath[j] === target) {
+              found = j;
+              break;
+            }
+          }
+          if (found < 0 && i === 0) {
+            for (let j = 0; j < ringLen; j++) {
+              if (rawPath[j] === target) {
+                found = j;
+                break;
+              }
+            }
+          }
+          pos[i] = found;
+          if (found >= 0) cur = found;
+        }
+
+        const nSegs = isClosed ? wps.length : wps.length - 1;
+        const segs = new Array(nSegs).fill(null);
+        for (let i = 0; i < nSegs; i++) {
+          if (!isClosed || i < wps.length - 1) {
+            const p0 = pos[i], p1 = pos[i + 1];
+            if (p0 >= 0 && p1 > p0) {
+              segs[i] = rawPath.slice(p0, p1 + 1);
             }
           } else {
-            for (let j = i === 0 ? 0 : 1; j < seg.length; j++) out.push(seg[j]);
+            const p0 = pos[i], p1 = pos[0];
+            if (p0 >= 0 && p1 >= 0 && p0 > p1) {
+              segs[i] = [...rawPath.slice(p0, ringLen), ...rawPath.slice(0, p1 + 1)];
+            }
+          }
+        }
+        return segs;
+      }
+
+      function buildDragPreviewRenderPath(
+        H,
+        wpsCoarse,
+        wpsFine,
+        isClosed = false,
+        activeWpIdx = -1,
+        baseSegments = null,
+        snapRootToMwall = false
+      ) {
+        const useFine = !!(H.isFine3D && H.fineCsr && Array.isArray(wpsFine) && wpsFine.length >= 2);
+        const nWps = useFine ? wpsFine.length : (wpsCoarse ? wpsCoarse.length : 0);
+        if (nWps < (isClosed ? 3 : 2)) return [];
+
+        const nSegs = isClosed ? nWps : nWps - 1;
+        const out = [];
+
+        let effFine = wpsFine;
+        if (useFine && snapRootToMwall && !isClosed && activeWpIdx === 0) {
+          effFine = wpsFine.slice();
+          effFine[0] = snapFineVertexToMwallBorderJS(H, effFine[0]);
+        }
+
+        for (let i = 0; i < nSegs; i++) {
+          const nextI = (i + 1) % nWps;
+          const touchesActive =
+            activeWpIdx < 0 || i === activeWpIdx || nextI === activeWpIdx;
+          const preserved =
+            !touchesActive &&
+            Array.isArray(baseSegments) &&
+            baseSegments.length === nSegs &&
+            Array.isArray(baseSegments[i]) &&
+            baseSegments[i].length >= 2
+              ? baseSegments[i]
+              : null;
+
+          let seg;
+          if (preserved) {
+            seg = preserved;
+          } else if (useFine) {
+            seg = shortestPathFineJS(
+              H,
+              effFine[i],
+              effFine[nextI],
+              !isClosed,
+              !isClosed
+            );
+          } else {
+            const segC = shortestPathCoarseJS(
+              H,
+              wpsCoarse[i],
+              wpsCoarse[nextI],
+              !isClosed,
+              !isClosed
+            );
+            if (H.isFine3D && H.coarseToFine && wpsFine) {
+              seg = segC.map((v, j) =>
+                j === 0 ? wpsFine[i] : (j === segC.length - 1 ? wpsFine[nextI] : H.coarseToFine[v])
+              );
+            } else {
+              seg = segC;
+            }
+          }
+
+          for (let j = i === 0 ? 0 : 1; j < seg.length; j++) {
+            out.push(seg[j]);
           }
         }
         return out;
@@ -4156,6 +4595,14 @@
         request2DRender();
       }
 
+      function get2DVerticalBounds(vp) {
+        const rowH = el.pane2dTopbarRow ? el.pane2dTopbarRow.offsetHeight : 26;
+        const topPad = 10 + rowH + (visibleHemis().length > 1 ? 52 : 18);
+        const botPad = 28;
+        const availH = Math.max(80, vp.h - topPad - botPad);
+        return { availH, centerY: vp.y + topPad + availH * 0.5 };
+      }
+
       function update2DFitForFrame(forceHard = false) {
         const vps = getSubViewports(view2d.width, view2d.height);
         let minFitScale = Infinity;
@@ -4167,7 +4614,8 @@
           if (!b) continue;
           anyBounds = true;
           nextCenters[vp.hemi] = [b.cx, b.cy];
-          const fit = 0.86 * Math.min(vp.w / b.spanU, vp.h / b.spanV);
+          const { availH } = get2DVerticalBounds(vp);
+          const fit = 0.88 * Math.min(vp.w / b.spanU, availH / b.spanV);
           if (fit < minFitScale) minFitScale = fit;
         }
         if (!anyBounds || !Number.isFinite(minFitScale)) return;
@@ -4220,16 +4668,18 @@
       function screen2DToHemiUV(vp, sx, sy) {
         const effScale = view2d.scale * view2d.userZoom;
         const [cx, cy] = view2d.centers[vp.hemi] || [0, 0];
+        const { centerY } = get2DVerticalBounds(vp);
         const ox = vp.x + vp.w * 0.5 + view2d.userPanX;
-        const oy = vp.y + vp.h * 0.5 + view2d.userPanY;
+        const oy = centerY + view2d.userPanY;
         return [cx + (sx - ox) / effScale, cy - (sy - oy) / effScale];
       }
 
       function hemiUVToScreen2D(vp, u, v) {
         const effScale = view2d.scale * view2d.userZoom;
         const [cx, cy] = view2d.centers[vp.hemi] || [0, 0];
+        const { centerY } = get2DVerticalBounds(vp);
         const ox = vp.x + vp.w * 0.5 + view2d.userPanX;
-        const oy = vp.y + vp.h * 0.5 + view2d.userPanY;
+        const oy = centerY + view2d.userPanY;
         return [ox + (u - cx) * effScale, oy - (v - cy) * effScale];
       }
 
@@ -4254,8 +4704,9 @@
 
         const effScale = view2d.scale * view2d.userZoom;
         const [cx, cy] = view2d.centers[vp.hemi] || [0, 0];
+        const { centerY } = get2DVerticalBounds(vp);
         const ox = vp.x + vp.w * 0.5 + view2d.userPanX;
-        const oy = vp.y + vp.h * 0.5 + view2d.userPanY;
+        const oy = centerY + view2d.userPanY;
 
         const bucketTris = new Array(BUCKETS);
         for (let b = 0; b < BUCKETS; b++) bucketTris[b] = [];
@@ -4447,13 +4898,44 @@
         }
 
         if ((!H.mwall || H.mwall.excluded) && H.mwallBorderCoarse && H.mwallBorderCoarse.length > 0 && H.activeVertMask) {
+          const isMwSel = H.hemi === ui.activeHemi && H.selectedCutId === "mwall";
           ctx.fillStyle = "#fbbf24";
+          const half = isMwSel ? 1.9 : 1.5;
           for (let i = 0; i < H.mwallBorderCoarse.length; i++) {
             const vi = H.mwallBorderCoarse[i];
             if (!H.activeVertMask[vi]) continue;
             const sx = ox + (uv[vi * 2] - cx) * effScale;
             const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
-            ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
+            ctx.fillRect(sx - half, sy - half, half * 2, half * 2);
+          }
+          if (isMwSel && H.mwallCut && H.mwallCut.waypoints_coarse) {
+            const mwWps = H.mwallCut.waypoints_coarse;
+            for (let i = 0; i < mwWps.length; i++) {
+              let vi = mwWps[i];
+              if (vi < 0 || vi >= H.nCoarseVerts) continue;
+              if (!H.activeVertMask[vi] && H.adjList && H.adjList[vi]) {
+                const nbMatch = H.adjList[vi].find((e) => H.activeVertMask[e.to]);
+                if (nbMatch) vi = nbMatch.to;
+              }
+              if (!H.activeVertMask[vi]) continue;
+              const sx = ox + (uv[vi * 2] - cx) * effScale;
+              const sy = oy - (uv[vi * 2 + 1] - cy) * effScale;
+              const activePt = i === H.selectedWaypointIdx;
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(sx, sy, activePt ? 7.5 : 5.5, 0, Math.PI * 2);
+              ctx.fillStyle = activePt ? "#38bdf8" : "rgba(15, 23, 42, 0.85)";
+              ctx.fill();
+              ctx.lineWidth = activePt ? 2.2 : 1.5;
+              ctx.strokeStyle = activePt ? "#ffffff" : "#fbbf24";
+              ctx.stroke();
+              ctx.font = "bold 9px ui-monospace, monospace";
+              ctx.fillStyle = "#f8fafc";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(String(i + 1), sx, sy);
+              ctx.restore();
+            }
           }
         }
 
@@ -5115,17 +5597,26 @@
       /* ================================================================
        * CUT MANAGEMENT, SUB-PATCHES & HANDLE EDITING
        * ================================================================ */
+      function findCutById(H, cutId) {
+        if (!H || !cutId) return null;
+        if (cutId === "mwall") return H.mwallCut || null;
+        return H.cuts.find((c) => c.id === cutId) || null;
+      }
+
       function getSelectedCut(H = activeH()) {
         if (!H || !H.selectedCutId) return null;
-        return H.cuts.find((c) => c.id === H.selectedCutId) || null;
+        return findCutById(H, H.selectedCutId);
       }
 
       let cutUpdateDebounceTimer = null;
       let patchRadiusDebounceTimer = null;
 
       function sendCutUpdate(H, cutId, wpsCoarse, wpsFine, snapToMwall = null, immediate = true) {
-        const cut = H.cuts.find((c) => c.id === cutId);
-        const snap = snapToMwall === null ? (cut ? !!cut.snap_to_mwall : false) : !!snapToMwall;
+        const cut = findCutById(H, cutId);
+        const snap = cut && cut.is_mwall
+          ? false
+          : (snapToMwall === null ? (cut ? !!cut.snap_to_mwall : false) : !!snapToMwall);
+        const minPts = cut && cut.closed ? 3 : 2;
         const sendNow = () => {
           const payload = {
             action: "update_cut",
@@ -5135,10 +5626,10 @@
             auto_flatten: el.chkAutoFlatten.checked,
             warm_start: el.chkWarmStart.checked,
           };
-          if (Array.isArray(wpsFine) && wpsFine.length >= 2) {
+          if (Array.isArray(wpsFine) && wpsFine.length >= minPts) {
             payload.waypoints_fine = wpsFine.slice();
           }
-          if (Array.isArray(wpsCoarse) && wpsCoarse.length >= 2) {
+          if (Array.isArray(wpsCoarse) && wpsCoarse.length >= minPts) {
             payload.waypoints_coarse = wpsCoarse.slice();
           }
           sendAction(payload);
@@ -5161,9 +5652,10 @@
           H.selectedWaypointIdx = -1;
           ui.extendCutMode = false;
         } else {
-          const cut = H.cuts.find((c) => c.id === cutId);
+          const cut = findCutById(H, cutId);
           if (!cut) return;
           H.selectedCutId = cut.id;
+          if (cut.closed) ui.extendCutMode = false;
           const handles = getCut3DHandleIndices(H, cut);
           H.selectedWaypointIdx = handles.length > 0 ? Math.max(0, Math.min(handles.length - 1, wpIdx)) : -1;
         }
@@ -5195,11 +5687,16 @@
         el.lblEditCutName.textContent = `${prefix}${cut.name || cut.id}`;
         el.lblEditCutHandle.textContent =
           wpCount > 0 ? `Pt ${H.selectedWaypointIdx + 1} / ${wpCount}` : "No pts";
+        if (el.chkEditSnapMwall && el.chkEditSnapMwall.parentElement) {
+          el.chkEditSnapMwall.parentElement.style.display = cut.is_mwall ? "none" : "";
+        }
         el.chkEditSnapMwall.checked = !!cut.snap_to_mwall;
+        el.btnCutExtend.style.display = cut.closed ? "none" : "";
         el.btnCutExtend.className = ui.extendCutMode ? "btn btn-sm btn-active" : "btn btn-sm";
         el.btnCutExtend.textContent = ui.extendCutMode ? "Click Tip..." : "+ Extend";
-        el.btnCutDeletePt.disabled = wpCount <= 2 || H.selectedWaypointIdx < 0;
-        el.btnCutSubdivide.disabled = wpCount < 2 || wpCount >= 25;
+        const minWps = cut.closed ? 3 : 2;
+        el.btnCutDeletePt.disabled = wpCount <= minWps || H.selectedWaypointIdx < 0;
+        el.btnCutSubdivide.disabled = wpCount < minWps || wpCount >= 25;
         el.pane3d.classList.toggle(
           "pick-cursor",
           ui.drawMode || ui.extendCutMode || ui.patchPickMode !== null
@@ -5395,13 +5892,15 @@
       }
 
       function findCutNearPick(H, pick, onlySelected = false) {
-        if (!H || !pick || !H.cuts || H.cuts.length === 0) return null;
+        if (!H || !pick) return null;
+        const allCuts = H.mwallCut ? [...H.cuts, H.mwallCut] : H.cuts;
+        if (!allCuts || allCuts.length === 0) return null;
         const cIdx = pick.coarseIdx;
         const nbs = H.adjList && H.adjList[cIdx] ? H.adjList[cIdx].map((e) => e.to) : [];
         const candCoarse = [cIdx, ...nbs];
         const cutsToCheck = onlySelected
-          ? H.cuts.filter((c) => c.id === H.selectedCutId && c.enabled)
-          : H.cuts.filter((c) => c.enabled);
+          ? allCuts.filter((c) => c.id === H.selectedCutId && c.enabled)
+          : allCuts.filter((c) => c.enabled);
         for (const cut of cutsToCheck) {
           if (H.isFine3D && Array.isArray(cut.fine_path)) {
             const px = H.renderVertsInf[pick.renderIdx * 3];
@@ -5446,9 +5945,11 @@
 
         let bestSeg = 0;
         let bestScore = Infinity;
-        for (let k = 0; k + 1 < handles.length; k++) {
+        const nSegs = cut.closed && handles.length >= 3 ? handles.length : handles.length - 1;
+        for (let k = 0; k < nSegs; k++) {
+          const nextK = (k + 1) % handles.length;
           const a = handles[k] * 3;
-          const b = handles[k + 1] * 3;
+          const b = handles[nextK] * 3;
           const ax = pts[a], ay = pts[a + 1], az = pts[a + 2];
           const abx = pts[b] - ax, aby = pts[b + 1] - ay, abz = pts[b + 2] - az;
           const ab2 = Math.max(abx * abx + aby * aby + abz * abz, 1e-6);
@@ -5468,16 +5969,104 @@
       function stepActiveWaypointByScreenDir(dxScreen, dyScreen) {
         const H = activeH();
         const cut = getSelectedCut(H);
-        if (!cut || !H.adjList) return false;
+        if (!cut) return false;
         const { wpsC, wpsF } = ensureCutWaypointArrays(H, cut);
         const wpIdx = H.selectedWaypointIdx;
         if (wpIdx < 0 || wpIdx >= wpsC.length) return false;
+
+        const w = H.cam.width;
+        const h = H.cam.height;
+
+        if (H.isFine3D && H.fineCsr && H.renderVertsInf && H.fineToCoarse) {
+          const vCurF = wpsF[wpIdx];
+          if (vCurF < 0 || vCurF >= H.fineCsr.n) return false;
+          const p0 = projectHemiWorldToLocalCss(
+            H,
+            H.renderVertsInf[vCurF * 3],
+            H.renderVertsInf[vCurF * 3 + 1],
+            H.renderVertsInf[vCurF * 3 + 2],
+            w,
+            h
+          );
+          if (!p0) return false;
+
+          const pMaskF =
+            !cut.is_mwall && H.patch && H.patch.is_subpatch && H.patchFineMask
+              ? H.patchFineMask
+              : null;
+          const hideMw = !!(!cut.is_mwall && H.mwall && H.mwall.excluded && H.fineMwallMask);
+          const mwF = H.fineMwallMask;
+
+          let bestFine = -1;
+          let bestDot = 0.15;
+          const s = H.fineCsr.offsets[vCurF];
+          const e = H.fineCsr.offsets[vCurF + 1];
+          for (let k = s; k < e; k++) {
+            const nbF = H.fineCsr.indices[k];
+            if (pMaskF && !pMaskF[nbF]) continue;
+            if (hideMw && mwF && mwF[nbF]) continue;
+            const p1 = projectHemiWorldToLocalCss(
+              H,
+              H.renderVertsInf[nbF * 3],
+              H.renderVertsInf[nbF * 3 + 1],
+              H.renderVertsInf[nbF * 3 + 2],
+              w,
+              h
+            );
+            if (!p1) continue;
+            const vx = p1[0] - p0[0];
+            const vy = p1[1] - p0[1];
+            const len = Math.hypot(vx, vy);
+            if (len < 1e-4) continue;
+            const dot = (vx / len) * dxScreen + (vy / len) * dyScreen;
+            if (dot > bestDot) {
+              bestDot = dot;
+              bestFine = nbF;
+            }
+          }
+          if (bestFine < 0) return false;
+
+          if (!H.dragBaseSegments || H.dragPreviewCutId !== cut.id) {
+            H.dragBaseSegments = splitCutRenderSegments(H, cut);
+          }
+          const bestCoarse = H.fineToCoarse[bestFine];
+          wpsF[wpIdx] = bestFine;
+          wpsC[wpIdx] = bestCoarse;
+          cut.waypoints_fine = wpsF.slice();
+          cut.waypoints_coarse = wpsC.slice();
+          H.dragPreviewCutId = cut.id;
+          H.dragPreviewWaypointsCoarse = wpsC.slice();
+          H.dragPreviewWaypointsFine = wpsF.slice();
+          H.dragPreviewPathRender = buildDragPreviewRenderPath(
+            H,
+            wpsC,
+            wpsF,
+            !!cut.closed,
+            wpIdx,
+            H.dragBaseSegments,
+            !!(cut.snap_to_mwall && !cut.is_mwall)
+          );
+          setHoveredPick(
+            {
+              hemi: H.hemi,
+              renderIdx: bestFine,
+              fineIdx: bestFine,
+              coarseIdx: bestCoarse,
+            },
+            "3d"
+          );
+          updateSelectedCutEditorUI();
+          uploadCutsToGL(H);
+          request3DRender();
+          sendCutUpdate(H, cut.id, wpsC, wpsF, cut.snap_to_mwall, false);
+          return true;
+        }
+
+        if (!H.adjList) return false;
         const vCurC = wpsC[wpIdx];
         const nbs = H.adjList[vCurC];
         if (!nbs || nbs.length === 0) return false;
 
-        const w = H.cam.width;
-        const h = H.cam.height;
         const p0 = projectHemiWorldToLocalCss(
           H,
           H.coarseVertsInf[vCurC * 3],
@@ -5491,7 +6080,7 @@
         let bestNb = -1;
         let bestDot = 0.15;
         const pMask =
-          H.patch && H.patch.is_subpatch && Array.isArray(H.patch.coarse_mask)
+          !cut.is_mwall && H.patch && H.patch.is_subpatch && Array.isArray(H.patch.coarse_mask)
             ? H.patch.coarse_mask
             : null;
         for (let i = 0; i < nbs.length; i++) {
@@ -5516,12 +6105,23 @@
         if (bestNb < 0) return false;
 
         const bestFine = H.coarseToFine ? H.coarseToFine[bestNb] : bestNb;
+        if (!H.dragBaseSegments || H.dragPreviewCutId !== cut.id) {
+          H.dragBaseSegments = splitCutRenderSegments(H, cut);
+        }
         wpsC[wpIdx] = bestNb;
         wpsF[wpIdx] = bestFine;
         H.dragPreviewCutId = cut.id;
         H.dragPreviewWaypointsCoarse = wpsC.slice();
         H.dragPreviewWaypointsFine = wpsF.slice();
-        H.dragPreviewPathRender = buildDragPreviewRenderPath(H, wpsC, wpsF);
+        H.dragPreviewPathRender = buildDragPreviewRenderPath(
+          H,
+          wpsC,
+          wpsF,
+          !!cut.closed,
+          wpIdx,
+          H.dragBaseSegments,
+          !!(cut.snap_to_mwall && !cut.is_mwall)
+        );
         setHoveredPick(
           {
             hemi: H.hemi,
@@ -5612,13 +6212,19 @@
       function renderCutsList() {
         const H = activeH();
         const cuts = H.cuts || [];
-        el.cutsCountBadge.textContent = String(cuts.length);
+        const hasMw = !!(H.mwall && H.mwall.available);
+        el.cutsCountBadge.textContent = String(cuts.length + (hasMw ? 1 : 0));
         el.cutsList.innerHTML = "";
 
-        if (H.mwall && H.mwall.available) {
+        if (hasMw) {
+          const isMwSel = H.selectedCutId === "mwall";
           const mwRow = document.createElement("div");
-          mwRow.className = "cut-item adv-only" + (H.mwall.excluded ? "" : " disabled");
-          mwRow.title = "Toggle Medial Wall exclusion from flattening";
+          mwRow.className =
+            "cut-item" +
+            (H.mwall.excluded ? "" : " disabled") +
+            (isMwSel ? " selected" : "");
+          mwRow.title = "Click to edit Medial Wall boundary handles on the 3D surface";
+          mwRow.onclick = () => selectCut(H, isMwSel ? null : "mwall", 0);
 
           const mwDot = document.createElement("span");
           mwDot.className = "cut-dot";
@@ -5628,12 +6234,12 @@
           mwMeta.className = "cut-meta";
           const mwName = document.createElement("div");
           mwName.className = "cut-name";
-          mwName.textContent = "Medial Wall (Exclude)";
+          mwName.textContent = "Medial Wall";
           const mwSub = document.createElement("div");
           mwSub.className = "cut-sub";
           const mwTag = document.createElement("span");
-          mwTag.className = "source-tag";
-          mwTag.textContent = H.mwall.excluded ? "excluded" : "included";
+          mwTag.className = "source-tag " + (H.mwall.edited ? "custom" : "");
+          mwTag.textContent = H.mwall.edited ? "edited" : "mwall";
           const mwCnt = document.createElement("span");
           mwCnt.textContent = `${H.mwall.n_fine.toLocaleString()}v`;
           mwSub.appendChild(mwTag);
@@ -5645,6 +6251,9 @@
           mwChk.type = "checkbox";
           mwChk.className = "cut-toggle";
           mwChk.checked = !!H.mwall.excluded;
+          mwChk.title = H.mwall.excluded
+            ? "Include Medial Wall"
+            : "Exclude Medial Wall";
           mwChk.onclick = (ev) => ev.stopPropagation();
           mwChk.onchange = () => {
             sendAction({
@@ -5653,10 +6262,6 @@
               excluded: mwChk.checked,
               auto_flatten: el.chkAutoFlatten.checked,
             });
-          };
-          mwRow.onclick = () => {
-            mwChk.checked = !mwChk.checked;
-            mwChk.onchange();
           };
           mwRow.appendChild(mwDot);
           mwRow.appendChild(mwMeta);
@@ -5820,8 +6425,12 @@
           H.coarseToFine = coarseToFine;
           H.fineMwallBorder = fineMwBorder;
           H.fineMwallMask = fineMwMask;
+          if (H.mwall) {
+            ingestMwallPayload(H, H.mwall);
+          }
 
           buildSpatialGrid3D(H);
+          buildFineCsr(H);
           uploadMeshToGL(H);
           updateHeaderAndTelemetry();
           request3DRender();
@@ -6000,14 +6609,14 @@
             }
 
             H.mwallBorderCoarse = msg.mwall_border_coarse || [];
-            H.mwall = msg.mwall || H.mwall;
-            rebuildMwallCoarseMask(H);
+            ingestMwallPayload(H, msg.mwall || H.mwall);
             H.cuts = msg.cuts || [];
             ingestPatchPayload(H, msg.patch || H.patch);
             H.dragPreviewCutId = null;
             H.dragPreviewWaypointsCoarse = null;
             H.dragPreviewWaypointsFine = null;
             H.dragPreviewPathRender = null;
+            H.dragBaseSegments = null;
 
             if (isReload) {
               H.activeFaces = null;
@@ -6019,7 +6628,7 @@
               H.distortionPct = null;
               H.flippedMask = null;
               const keptCut = prevSelectedCutId
-                ? H.cuts.find((c) => c.id === prevSelectedCutId)
+                ? findCutById(H, prevSelectedCutId)
                 : null;
               if (keptCut) {
                 H.selectedCutId = keptCut.id;
@@ -6170,17 +6779,25 @@
           case "cuts_updated": {
             const H = resolveMsgHemi(msg);
             H.cuts = msg.cuts || [];
+            if (msg.mwall) {
+              ingestMwallPayload(H, msg.mwall);
+            }
             if (msg.patch) {
               ingestPatchPayload(H, msg.patch);
+            }
+            if (msg.mwall || msg.patch) {
+              uploadMwallToGL(H);
               uploadPatchToGL(H);
+              if (H.parcellation) uploadParcellationToGL(H);
             }
             H.dragPreviewCutId = null;
             H.dragPreviewWaypointsCoarse = null;
             H.dragPreviewWaypointsFine = null;
             H.dragPreviewPathRender = null;
+            H.dragBaseSegments = null;
             if (msg.added_cut_id) {
               H.selectedCutId = msg.added_cut_id;
-              const added = H.cuts.find((c) => c.id === msg.added_cut_id);
+              const added = findCutById(H, msg.added_cut_id);
               const handles = added ? getCut3DHandleIndices(H, added) : [];
               H.selectedWaypointIdx = handles.length > 0 ? handles.length - 1 : 0;
             }
@@ -6210,14 +6827,18 @@
 
           case "mwall_updated": {
             const H = resolveMsgHemi(msg);
-            H.mwall = msg.mwall || H.mwall;
+            ingestMwallPayload(H, msg.mwall || H.mwall);
+            if (Array.isArray(msg.cuts)) H.cuts = msg.cuts;
             if (msg.patch) ingestPatchPayload(H, msg.patch);
-            rebuildMwallCoarseMask(H);
             update3DIndexBuffer(H);
+            uploadMwallToGL(H);
             uploadPatchToGL(H);
+            if (H.parcellation) uploadParcellationToGL(H);
+            uploadCutsToGL(H);
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
               renderCutsList();
+              updateSelectedCutEditorUI();
             }
             request3DRender();
             request2DRender();
@@ -6606,30 +7227,41 @@
           const cut = getSelectedCut(H);
           if (!cut) return;
           const { wpsC, wpsF } = ensureCutWaypointArrays(H, cut);
-          if (wpsC.length < 2) return;
+          const isClosed = !!cut.closed;
+          if (wpsC.length < (isClosed ? 3 : 2)) return;
 
           if (H.isFine3D && Array.isArray(cut.fine_path) && cut.fine_path.length >= 3 && H.fineToCoarse) {
             const fp = cut.fine_path;
+            const ringLen = isClosed && fp.length > 1 && fp[fp.length - 1] === fp[0] ? fp.length - 1 : fp.length;
             const posInPath = wpsF.map((wf) => fp.indexOf(wf));
-            const newF = [wpsF[0]];
-            const newC = [wpsC[0]];
-            for (let i = 0; i + 1 < wpsF.length; i++) {
+            const newF = [];
+            const newC = [];
+            const nSegs = isClosed ? wpsF.length : wpsF.length - 1;
+            for (let i = 0; i < nSegs; i++) {
+              const nextI = (i + 1) % wpsF.length;
+              newF.push(wpsF[i]);
+              newC.push(wpsC[i]);
               const p0 = posInPath[i];
-              const p1 = posInPath[i + 1];
+              let p1 = posInPath[nextI];
+              if (isClosed && p0 >= 0 && p1 >= 0 && p1 <= p0) {
+                p1 += ringLen;
+              }
               if (p0 >= 0 && p1 > p0 + 1) {
-                const midF = fp[Math.floor((p0 + p1) / 2)];
+                const midF = fp[Math.floor((p0 + p1) / 2) % ringLen];
                 newF.push(midF);
                 newC.push(H.fineToCoarse[midF]);
               } else {
-                const seg = shortestPathCoarseJS(H, wpsC[i], wpsC[i + 1]);
+                const seg = shortestPathCoarseJS(H, wpsC[i], wpsC[nextI], !isClosed, !isClosed);
                 if (seg.length >= 3) {
                   const midC = seg[Math.floor(seg.length / 2)];
                   newC.push(midC);
                   newF.push(H.coarseToFine ? H.coarseToFine[midC] : midC);
                 }
               }
-              newF.push(wpsF[i + 1]);
-              newC.push(wpsC[i + 1]);
+            }
+            if (!isClosed) {
+              newF.push(wpsF[wpsF.length - 1]);
+              newC.push(wpsC[wpsC.length - 1]);
             }
             if (newF.length > wpsF.length) {
               cut.waypoints_fine = newF;
@@ -6642,19 +7274,25 @@
             }
           }
 
-          const newC = [wpsC[0]];
-          const newF = [wpsF[0]];
-          for (let i = 0; i + 1 < wpsC.length; i++) {
-            const seg = shortestPathCoarseJS(H, wpsC[i], wpsC[i + 1]);
+          const newC = [];
+          const newF = [];
+          const nSegsC = isClosed ? wpsC.length : wpsC.length - 1;
+          for (let i = 0; i < nSegsC; i++) {
+            const nextI = (i + 1) % wpsC.length;
+            newC.push(wpsC[i]);
+            newF.push(wpsF[i]);
+            const seg = shortestPathCoarseJS(H, wpsC[i], wpsC[nextI], !isClosed, !isClosed);
             if (seg.length >= 3) {
               const midC = seg[Math.floor(seg.length / 2)];
-              if (midC !== newC[newC.length - 1] && midC !== wpsC[i + 1]) {
+              if (midC !== newC[newC.length - 1] && midC !== wpsC[nextI]) {
                 newC.push(midC);
                 newF.push(H.coarseToFine ? H.coarseToFine[midC] : midC);
               }
             }
-            newC.push(wpsC[i + 1]);
-            newF.push(wpsF[i + 1]);
+          }
+          if (!isClosed) {
+            newC.push(wpsC[wpsC.length - 1]);
+            newF.push(wpsF[wpsF.length - 1]);
           }
           if (newC.length > wpsC.length) {
             cut.waypoints_coarse = newC;
@@ -6681,7 +7319,8 @@
           const cut = getSelectedCut(H);
           if (!cut) return;
           const { wpsC, wpsF } = ensureCutWaypointArrays(H, cut);
-          if (wpsC.length <= 2) return;
+          const minWps = cut.closed ? 3 : 2;
+          if (wpsC.length <= minWps) return;
           const idx = H.selectedWaypointIdx;
           if (idx < 0 || idx >= wpsC.length) return;
           wpsC.splice(idx, 1);
@@ -6910,12 +7549,15 @@
                 return;
               }
               if (ev.button === 0 && cut) {
+                const baseSegs = splitCutRenderSegments(hTarget, cut);
                 const { wpsC, wpsF } = ensureCutWaypointArrays(hTarget, cut);
                 hTarget.selectedWaypointIdx = hit.wpIdx;
                 updateSelectedCutEditorUI();
                 hTarget.dragPreviewCutId = cut.id;
                 hTarget.dragPreviewWaypointsCoarse = wpsC.slice();
                 hTarget.dragPreviewWaypointsFine = wpsF.slice();
+                hTarget.dragPreviewPathRender = null;
+                hTarget.dragBaseSegments = baseSegs;
                 drag3d = {
                   mode: "drag_cut_handle",
                   hemi: hTarget.hemi,
@@ -6952,19 +7594,28 @@
             }
 
             if (ev.button === 0 && !ev.altKey && H.selectedCutId) {
-              const pick = pickVertex3DAtCanvas(mx, my, true);
+              const pick = pickVertex3DAtCanvas(mx, my, H.selectedCutId !== "mwall");
               if (pick && pick.hemi === H.hemi) {
                 const hitSel = findCutNearPick(H, pick, true);
                 if (hitSel) {
+                  const baseSegs = splitCutRenderSegments(H, hitSel);
                   const newIdx = insertWaypointIntoSelectedCut(H, hitSel, pick);
+                  if (Array.isArray(baseSegs) && newIdx - 1 >= 0 && newIdx - 1 < baseSegs.length) {
+                    baseSegs.splice(newIdx - 1, 1, null, null);
+                  }
                   H.selectedWaypointIdx = newIdx;
                   H.dragPreviewCutId = hitSel.id;
                   H.dragPreviewWaypointsCoarse = hitSel.waypoints_coarse.slice();
                   H.dragPreviewWaypointsFine = hitSel.waypoints_fine.slice();
+                  H.dragBaseSegments = baseSegs;
                   H.dragPreviewPathRender = buildDragPreviewRenderPath(
                     H,
                     H.dragPreviewWaypointsCoarse,
-                    H.dragPreviewWaypointsFine
+                    H.dragPreviewWaypointsFine,
+                    !!hitSel.closed,
+                    newIdx,
+                    H.dragBaseSegments,
+                    !!(hitSel.snap_to_mwall && !hitSel.is_mwall)
                   );
                   updateSelectedCutEditorUI();
                   uploadCutsToGL(H);
@@ -7015,16 +7666,25 @@
 
           if (drag3d.mode === "drag_cut_handle") {
             const rect = glCanvas.getBoundingClientRect();
-            const pick = pickVertex3DAtCanvas(ev.clientX - rect.left, ev.clientY - rect.top, true);
+            const isMwDrag = drag3d.cutId === "mwall";
+            const pick = pickVertex3DAtCanvas(
+              ev.clientX - rect.left,
+              ev.clientY - rect.top,
+              !isMwDrag
+            );
             if (pick && pick.hemi === H.hemi && H.dragPreviewWaypointsCoarse && H.dragPreviewWaypointsFine) {
+              const cut = findCutById(H, drag3d.cutId);
               H.dragPreviewWaypointsCoarse[drag3d.wpIdx] = pick.coarseIdx;
               H.dragPreviewWaypointsFine[drag3d.wpIdx] = pick.fineIdx;
               H.dragPreviewPathRender = buildDragPreviewRenderPath(
                 H,
                 H.dragPreviewWaypointsCoarse,
-                H.dragPreviewWaypointsFine
+                H.dragPreviewWaypointsFine,
+                !!(cut && cut.closed),
+                drag3d.wpIdx,
+                H.dragBaseSegments,
+                !!(cut && cut.snap_to_mwall && !cut.is_mwall)
               );
-              const cut = H.cuts.find((c) => c.id === drag3d.cutId);
               if (cut) {
                 cut.waypoints_coarse = H.dragPreviewWaypointsCoarse.slice();
                 cut.waypoints_fine = H.dragPreviewWaypointsFine.slice();
@@ -7084,7 +7744,7 @@
 
           if (info.mode === "drag_cut_handle") {
             if (info.moved && H.dragPreviewWaypointsCoarse) {
-              const cut = H.cuts.find((c) => c.id === info.cutId);
+              const cut = findCutById(H, info.cutId);
               sendCutUpdate(
                 H,
                 info.cutId,
@@ -7098,6 +7758,7 @@
               H.dragPreviewWaypointsCoarse = null;
               H.dragPreviewWaypointsFine = null;
               H.dragPreviewPathRender = null;
+              H.dragBaseSegments = null;
               uploadCutsToGL(H);
               request3DRender();
             }
