@@ -249,6 +249,9 @@ def coarse_to_fine_init(
     boundary: np.ndarray | None = None,
     fallback_method: str = "tutte",
     verbose: bool = False,
+    boundary_degree_balance: bool = False,
+    metric_length_power: float = 0.0,
+    stretch_stiffening: float = 0.0,
 ) -> tuple[np.ndarray, bool]:
     """Compute a coarse-to-fine intrinsic initialization for ``SurfaceFlattener``.
 
@@ -378,6 +381,9 @@ def coarse_to_fine_init(
             ),
             verbose=False,
             align_orientation=False,
+            boundary_degree_balance=boundary_degree_balance,
+            metric_length_power=metric_length_power,
+            stretch_stiffening=stretch_stiffening,
         )
         coarse_cfg.distance_optimal_scale.enabled = False
         coarse_cfg.coarse_to_fine.enabled = False

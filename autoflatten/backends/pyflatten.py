@@ -235,6 +235,12 @@ class PyflattenBackend(FlattenBackend):
                     print(f"  Init method: coarse_to_fine (fallback={fallback})")
                 else:
                     print(f"  Init method: {config.init_method}")
+                print(
+                    f"  Metric weighting: boundary_degree_balance="
+                    f"{config.boundary_degree_balance}, "
+                    f"length_power={config.metric_length_power}, "
+                    f"stretch_stiffening={config.stretch_stiffening}"
+                )
 
             # Create flattener
             flattener = SurfaceFlattener(config)

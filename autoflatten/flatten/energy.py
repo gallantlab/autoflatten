@@ -53,13 +53,23 @@ def prepare_metric_data(k_rings, target_distances):
     return neighbors_padded, targets_padded, mask
 
 
-def prepare_undirected_metric_edges(neighbors, targets, mask):
+def prepare_undirected_metric_edges(
+    neighbors,
+    targets,
+    mask,
+    boundary_degree_balance: bool = False,
+    metric_length_power: float = 0.0,
+):
     """Deduplicate symmetric directed k-ring pairs into weighted undirected edges.
 
     Because mesh shortest-path distances are symmetric (``d_ij == d_ji``),
     collapsing ``(i, j)`` and ``(j, i)`` into a single canonical edge
     ``(min(i, j), max(i, j))`` with multiplicity weight ``1`` or ``2`` preserves
     the exact metric energy ``J_d`` and its gradient while cutting memory traffic.
+
+    Optionally applies static topological boundary-degree balancing (before any
+    length scaling so dense sulcal/gyral triangles are not downweighted) and
+    ``L_e^{-p}`` spring-length scaling while preserving ``mean(edge_weights)``.
 
     Parameters
     ----------
@@ -69,6 +79,12 @@ def prepare_undirected_metric_edges(neighbors, targets, mask):
         Target geodesic distances.
     mask : ndarray of shape (V, max_neighbors)
         Boolean validity mask.
+    boundary_degree_balance : bool, default=False
+        If True, boost under-constrained vertices whose topological incident
+        multiplicity ``D_v`` is below the mesh median by
+        ``min(2.0, sqrt(median(D) / max(D_v, 1)))``.
+    metric_length_power : float, default=0.0
+        Exponent ``p`` in ``max(L_e, 0.25)^{-p}`` static spring weighting.
 
     Returns
     -------
@@ -79,12 +95,14 @@ def prepare_undirected_metric_edges(neighbors, targets, mask):
     edge_targets : ndarray of shape (E,) of float32
         Target geodesic distances.
     edge_weights : ndarray of shape (E,) of float32
-        Multiplicity weight (1.0 or 2.0) for metric energy.
+        Static edge weight for metric energy (raw multiplicity 1.0 or 2.0 when
+        ``boundary_degree_balance=False`` and ``metric_length_power=0.0``).
     err_weights : ndarray of shape (E,) of float32
-        Multiplicity weight counting only entries with ``target > 0``.
+        Raw multiplicity weight counting only entries with ``target > 0``.
     total_err_target : float
         Sum of all valid positive target distances (denominator for ``%err``).
     """
+    n_verts = len(neighbors)
     src_idx, col_idx = np.nonzero(mask)
     if src_idx.size == 0:
         empty_i = np.empty(0, dtype=np.int32)
@@ -112,13 +130,68 @@ def prepare_undirected_metric_edges(neighbors, targets, mask):
     edge_u = u_s[starts].astype(np.int32)
     edge_v = v_s[starts].astype(np.int32)
     edge_targets = t_s[starts].astype(np.float32)
-    edge_weights = np.diff(np.append(starts, len(keys_s))).astype(np.float32)
+    raw_ew = np.diff(np.append(starts, len(keys_s))).astype(np.float64)
+
+    if boundary_degree_balance or metric_length_power != 0.0:
+        w = raw_ew.copy()
+        if boundary_degree_balance and n_verts > 0:
+            n_v = max(n_verts, int(max(edge_u.max(), edge_v.max())) + 1)
+            deg_top = np.bincount(edge_u, weights=w, minlength=n_v) + np.bincount(
+                edge_v, weights=w, minlength=n_v
+            )
+            pos_deg = deg_top[deg_top > 0]
+            if pos_deg.size > 0:
+                med_deg = float(np.median(pos_deg))
+                boost_v = np.where(
+                    deg_top < med_deg,
+                    np.sqrt(med_deg / np.maximum(deg_top, 1.0)),
+                    1.0,
+                )
+                boost_v = np.minimum(boost_v, 2.0)
+                w *= boost_v[edge_u] * boost_v[edge_v]
+        if metric_length_power != 0.0:
+            w *= np.maximum(edge_targets.astype(np.float64), 0.25) ** (
+                -float(metric_length_power)
+            )
+        mean_w = float(np.mean(w))
+        if mean_w > 0.0:
+            w *= float(np.mean(raw_ew)) / mean_w
+        edge_weights = w.astype(np.float32)
+    else:
+        edge_weights = raw_ew.astype(np.float32)
 
     pos_mask = (t_s > 0).astype(np.float32)
     err_weights = np.add.reduceat(pos_mask, starts).astype(np.float32)
     total_err_target = float(t_s[t_s > 0].sum())
 
     return edge_u, edge_v, edge_targets, edge_weights, err_weights, total_err_target
+
+
+@jax.jit
+def compute_undirected_metric_energy(
+    uv,
+    edge_u,
+    edge_v,
+    edge_targets,
+    edge_weights,
+    stretch_stiffening=0.0,
+):
+    """Compute metric energy J_d on deduplicated undirected edges with optional stretch stiffening.
+
+    Evaluates::
+
+        sum_e w_e * (d_e - L_e)^2 * [1 + b * (max(0, d_e - L_e) / max(L_e, 1e-3))^2]
+
+    which is strictly convex and C^2-continuous at ``d_e = L_e``.
+    """
+    diff = uv[edge_v] - uv[edge_u]
+    dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
+    delta = dists - edge_targets
+    err2 = delta * delta
+    pos_delta = jnp.maximum(delta, 0.0)
+    inv_et2 = 1.0 / jnp.maximum(edge_targets * edge_targets, 1e-6)
+    b = jnp.float32(stretch_stiffening)
+    return jnp.sum(edge_weights * err2 * (1.0 + b * (pos_delta * pos_delta) * inv_et2))
 
 
 @jax.jit

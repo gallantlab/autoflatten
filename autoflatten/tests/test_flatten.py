@@ -3273,3 +3273,206 @@ class TestCoarseToFine:
                 assert dp.return_value[1].enabled is False
                 assert dp.return_value[0].enabled is True
                 assert uv.shape == (len(fl.vertices), 2)
+
+
+class TestHotspotSuppressionAdditions:
+    """Tests for topological boundary-degree balance and one-sided stretch stiffening."""
+
+    def test_config_defaults_and_roundtrip(self):
+        cfg = FlattenConfig()
+        assert cfg.boundary_degree_balance is True
+        assert cfg.metric_length_power == 0.0
+        assert cfg.stretch_stiffening == 4.0
+
+        cfg_c2f = FlattenConfig.coarse_to_fine_default()
+        assert cfg_c2f.boundary_degree_balance is True
+        assert cfg_c2f.metric_length_power == 0.0
+        assert cfg_c2f.stretch_stiffening == 4.0
+
+        custom = FlattenConfig(
+            boundary_degree_balance=False,
+            metric_length_power=1.75,
+            stretch_stiffening=1.5,
+        )
+        d = custom.to_dict()
+        assert d["boundary_degree_balance"] is False
+        assert d["metric_length_power"] == 1.75
+        assert d["stretch_stiffening"] == 1.5
+
+        reloaded = FlattenConfig.from_json(custom.to_json())
+        assert reloaded.boundary_degree_balance is False
+        assert reloaded.metric_length_power == pytest.approx(1.75)
+        assert reloaded.stretch_stiffening == pytest.approx(1.5)
+
+        # Legacy dicts without the new keys should load with shipped defaults
+        legacy = FlattenConfig.from_dict({})
+        assert legacy.boundary_degree_balance is True
+        assert legacy.metric_length_power == 0.0
+        assert legacy.stretch_stiffening == 4.0
+
+    def test_prepare_undirected_edges_degree_balance_and_length_power(self):
+        from autoflatten.flatten.distance import compute_kring_geodesic_distances
+        from autoflatten.flatten.energy import (
+            prepare_metric_data,
+            prepare_undirected_metric_edges,
+        )
+
+        # Build a 5x5 grid so corner/border vertices have fewer 2-ring neighbors than center
+        verts, faces = _grid_patch(5)
+        k_rings, target_dists = compute_kring_geodesic_distances(
+            verts, faces, k=2, use_numba=False
+        )
+        neighbors, targets, mask = prepare_metric_data(k_rings, target_dists)
+
+        eu0, ev0, et0, ew0, err_w0, tot0 = prepare_undirected_metric_edges(
+            neighbors, targets, mask, boundary_degree_balance=False
+        )
+        eu1, ev1, et1, ew1, err_w1, tot1 = prepare_undirected_metric_edges(
+            neighbors, targets, mask, boundary_degree_balance=True
+        )
+        np.testing.assert_array_equal(eu0, eu1)
+        np.testing.assert_array_equal(ev0, ev1)
+        # Mean weight and %err denominator/weights are preserved identically
+        assert float(np.mean(ew1)) == pytest.approx(float(np.mean(ew0)), rel=1e-5)
+        np.testing.assert_array_equal(err_w0, err_w1)
+        assert tot1 == pytest.approx(tot0)
+
+        # Corner vertex 0 (under-constrained) receives a relative incident boost vs interior vertex 12
+        inc0_raw = float(ew0[(eu0 == 0) | (ev0 == 0)].sum())
+        inc12_raw = float(ew0[(eu0 == 12) | (ev0 == 12)].sum())
+        inc0_bal = float(ew1[(eu1 == 0) | (ev1 == 0)].sum())
+        inc12_bal = float(ew1[(eu1 == 12) | (ev1 == 12)].sum())
+        assert (inc0_bal / inc12_bal) > (inc0_raw / inc12_raw)
+
+        # Length power > 0 boosts shorter 1-ring edges relative to longer 2-ring edges
+        _, _, et_lp, ew_lp, _, _ = prepare_undirected_metric_edges(
+            neighbors,
+            targets,
+            mask,
+            boundary_degree_balance=False,
+            metric_length_power=1.5,
+        )
+        assert float(np.mean(ew_lp)) == pytest.approx(float(np.mean(ew0)), rel=1e-5)
+        short_mask = et_lp < np.median(et_lp)
+        long_mask = et_lp > np.median(et_lp)
+        assert float(np.mean(ew_lp[short_mask] / ew0[short_mask])) > float(
+            np.mean(ew_lp[long_mask] / ew0[long_mask])
+        )
+
+    def test_one_sided_stretch_stiffening_energy_grad_and_step_parity(self):
+        import jax
+        from autoflatten.flatten.algorithm import run_smoothed_optimization
+        from autoflatten.flatten.distance import compute_kring_geodesic_distances
+        from autoflatten.flatten.energy import (
+            compute_undirected_metric_energy,
+            prepare_metric_data,
+            prepare_undirected_metric_edges,
+        )
+
+        verts, faces = _grid_patch(4)
+        k_rings, target_dists = compute_kring_geodesic_distances(
+            verts, faces, k=1, use_numba=False
+        )
+        neighbors, targets, mask = prepare_metric_data(k_rings, target_dists)
+        eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
+            neighbors, targets, mask, boundary_degree_balance=True
+        )
+        eu_j, ev_j = jnp.asarray(eu), jnp.asarray(ev)
+        et_j, ew_j = jnp.asarray(et), jnp.asarray(ew)
+
+        # Pure compression (uv shrunk to 0.5x target lengths): b=4.0 equals b=0.0
+        uv_comp = jnp.asarray(verts[:, :2] * 0.5, dtype=jnp.float32)
+        e_c0, g_c0 = jax.value_and_grad(compute_undirected_metric_energy)(
+            uv_comp, eu_j, ev_j, et_j, ew_j, 0.0
+        )
+        e_c4, g_c4 = jax.value_and_grad(compute_undirected_metric_energy)(
+            uv_comp, eu_j, ev_j, et_j, ew_j, 4.0
+        )
+        assert float(e_c4) == pytest.approx(float(e_c0), rel=1e-6)
+        np.testing.assert_allclose(g_c4, g_c0, rtol=1e-6, atol=1e-6)
+
+        # Positive stretch (uv expanded to 1.8x): b=4.0 strictly increases energy and gradient norm
+        uv_str = jnp.asarray(verts[:, :2] * 1.8, dtype=jnp.float32)
+        e_s0, g_s0 = jax.value_and_grad(compute_undirected_metric_energy)(
+            uv_str, eu_j, ev_j, et_j, ew_j, 0.0
+        )
+        e_s4, g_s4 = jax.value_and_grad(compute_undirected_metric_energy)(
+            uv_str, eu_j, ev_j, et_j, ew_j, 4.0
+        )
+        assert float(e_s4) > float(e_s0) * 1.5
+        assert float(jnp.linalg.norm(g_s4)) > float(jnp.linalg.norm(g_s0)) * 1.5
+
+        # Single-step vs multi-step parity inside _FusedOptimizerBundle with b=4.0 + TopDeg
+        from autoflatten.flatten.algorithm import _FusedOptimizerBundle
+        from autoflatten.flatten.energy import (
+            prepare_compact_smoothing_data,
+            prepare_smoothing_data,
+        )
+
+        snb, smsk, scnt = prepare_smoothing_data(faces, len(verts))
+        csmooth = tuple(
+            jnp.asarray(x)
+            for x in prepare_compact_smoothing_data(faces, len(verts), cap_degree=8)
+        )
+        undir = (eu_j, ev_j, et_j, ew_j, jnp.asarray(err_w), float(tot_err))
+        avg_nbrs = float(mask.sum()) / len(verts)
+
+        b1 = _FusedOptimizerBundle(
+            jnp.asarray(neighbors),
+            jnp.asarray(targets, dtype=jnp.float32),
+            jnp.asarray(mask),
+            jnp.asarray(faces),
+            avg_nbrs=avg_nbrs,
+            undirected_edges=undir,
+            compact_smooth=csmooth,
+            stretch_stiffening=4.0,
+        )
+        b2 = _FusedOptimizerBundle(
+            jnp.asarray(neighbors),
+            jnp.asarray(targets, dtype=jnp.float32),
+            jnp.asarray(mask),
+            jnp.asarray(faces),
+            avg_nbrs=avg_nbrs,
+            undirected_edges=undir,
+            compact_smooth=csmooth,
+            stretch_stiffening=4.0,
+        )
+        uv_step = run_smoothed_optimization(
+            np.asarray(uv_str),
+            lambda_d=1.0,
+            lambda_a=0.1,
+            smoothing_schedule=[2, 0],
+            neighbors_jax=jnp.asarray(neighbors),
+            targets_jax=jnp.asarray(targets, dtype=jnp.float32),
+            mask_jax=jnp.asarray(mask),
+            faces_jax=jnp.asarray(faces),
+            smooth_neighbors_jax=jnp.asarray(snb),
+            smooth_mask_jax=jnp.asarray(smsk),
+            smooth_counts_jax=jnp.asarray(scnt, dtype=jnp.float32),
+            avg_nbrs=avg_nbrs,
+            iters_per_level=3,
+            print_every=1,
+            verbose=False,
+            n_coarse_steps=5,
+            _optimizer_bundle=b1,
+        )
+        uv_multi = run_smoothed_optimization(
+            np.asarray(uv_str),
+            lambda_d=1.0,
+            lambda_a=0.1,
+            smoothing_schedule=[2, 0],
+            neighbors_jax=jnp.asarray(neighbors),
+            targets_jax=jnp.asarray(targets, dtype=jnp.float32),
+            mask_jax=jnp.asarray(mask),
+            faces_jax=jnp.asarray(faces),
+            smooth_neighbors_jax=jnp.asarray(snb),
+            smooth_mask_jax=jnp.asarray(smsk),
+            smooth_counts_jax=jnp.asarray(scnt, dtype=jnp.float32),
+            avg_nbrs=avg_nbrs,
+            iters_per_level=3,
+            print_every=10,
+            verbose=False,
+            n_coarse_steps=5,
+            _optimizer_bundle=b2,
+        )
+        np.testing.assert_allclose(uv_multi, uv_step, rtol=1e-5, atol=1e-5)

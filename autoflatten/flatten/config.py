@@ -369,6 +369,21 @@ class FlattenConfig:
         guaranteed flip-free.
         ``"freesurfer"`` — the legacy normal-axis projection. ``initial_scale``
         applies only to this method.
+    boundary_degree_balance : bool
+        Whether to boost under-constrained boundary/corner vertices' incident
+        metric weight toward the interior median topological degree before
+        optimization (default: True). Compensates for missing exterior angular
+        sectors along patch borders under global ``1 / avg_neighbors`` scaling.
+    metric_length_power : float
+        Exponent ``p`` in static spring-length weighting ``L_e^{-p}`` (default:
+        0.0, keeping ``L^0`` 7-ring fold averaging for a smooth, stripe-free
+        interior; ``1.5``–``2.0`` switches to relative-strain weighting).
+    stretch_stiffening : float
+        One-sided quartic over-stretch stiffening coefficient ``b >= 0`` in
+        ``w_e (d_e - L_e)^2 [1 + b * max(0, (d_e - L_e) / L_e)^2]`` (default:
+        4.0; ``0.0`` disables stiffening). Suppresses extreme positive stretching
+        at concave boundary hinges and the insula without penalizing interior
+        compression.
     """
 
     kring: KRingConfig = field(default_factory=KRingConfig)
@@ -398,6 +413,10 @@ class FlattenConfig:
     align_orientation: bool = True
     # Initial 2D projection method; see the class docstring for the three choices.
     init_method: str = "tutte"
+    # Hotspot suppression defaults (smooth interior L^0 + TopDeg + b=4.0).
+    boundary_degree_balance: bool = True
+    metric_length_power: float = 0.0
+    stretch_stiffening: float = 4.0
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for serialization."""
@@ -478,6 +497,9 @@ class FlattenConfig:
             "initial_scale": self.initial_scale,
             "align_orientation": self.align_orientation,
             "init_method": self.init_method,
+            "boundary_degree_balance": self.boundary_degree_balance,
+            "metric_length_power": self.metric_length_power,
+            "stretch_stiffening": self.stretch_stiffening,
         }
 
     def to_json(self, indent: int = 2) -> str:
@@ -524,6 +546,9 @@ class FlattenConfig:
             initial_scale=data.get("initial_scale", 3.0),
             align_orientation=data.get("align_orientation", True),
             init_method=data.get("init_method", "tutte"),
+            boundary_degree_balance=data.get("boundary_degree_balance", True),
+            metric_length_power=data.get("metric_length_power", 0.0),
+            stretch_stiffening=data.get("stretch_stiffening", 4.0),
         )
 
     @classmethod

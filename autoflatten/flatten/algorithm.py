@@ -31,6 +31,7 @@ from .energy import (
     compute_area_energy_fs_v6,
     compute_metric_energy,
     compute_spring_displacement,
+    compute_undirected_metric_energy,
     get_vertices_with_negative_area,
     prepare_compact_smoothing_data,
     prepare_metric_data,
@@ -156,6 +157,8 @@ def make_energy_functions(
     targets_jax: jnp.ndarray,
     mask_jax: jnp.ndarray,
     faces_jax: jnp.ndarray,
+    undirected_edges: Optional[tuple] = None,
+    stretch_stiffening: float = 0.0,
 ):
     """Create JIT-compiled energy and gradient functions.
 
@@ -164,23 +167,34 @@ def make_energy_functions(
         targets_jax: (V, max_neighbors) target distances
         mask_jax: (V, max_neighbors) validity mask
         faces_jax: (F, 3) face indices
+        undirected_edges: Optional deduplicated edge tuple from
+            ``prepare_undirected_metric_edges``
+        stretch_stiffening: One-sided quartic stretch stiffening ``b >= 0``
 
     Returns:
         Tuple of (compute_energies, grad_J_d, grad_J_a)
     """
+    if undirected_edges is not None:
+        eu_j, ev_j, et_j, ew_j, _, _ = undirected_edges
+        b_f32 = float(stretch_stiffening)
+
+        def _metric_fn(u):
+            return compute_undirected_metric_energy(u, eu_j, ev_j, et_j, ew_j, b_f32)
+    else:
+
+        def _metric_fn(u):
+            return compute_metric_energy(u, neighbors_jax, targets_jax, mask_jax)
 
     @jax.jit
     def compute_energies(uv):
         """Compute both energy components."""
-        J_d = compute_metric_energy(uv, neighbors_jax, targets_jax, mask_jax)
+        J_d = _metric_fn(uv)
         J_a = compute_area_energy_fs_v6(uv, faces_jax)
         return J_d, J_a
 
     @jax.jit
     def grad_J_d(uv):
-        return jax.grad(
-            lambda u: compute_metric_energy(u, neighbors_jax, targets_jax, mask_jax)
-        )(uv)
+        return jax.grad(_metric_fn)(uv)
 
     @jax.jit
     def grad_J_a(uv):
@@ -402,12 +416,14 @@ class _FusedOptimizerBundle:
         smooth_neighbors_jax: Optional[jnp.ndarray] = None,
         smooth_mask_jax: Optional[jnp.ndarray] = None,
         smooth_counts_jax: Optional[jnp.ndarray] = None,
+        stretch_stiffening: float = 0.0,
     ):
         self.neighbors_jax = neighbors_jax
         self.targets_jax = targets_jax
         self.mask_jax = mask_jax
         self.faces_jax = faces_jax
         self.avg_nbrs = float(avg_nbrs)
+        self.stretch_stiffening = float(stretch_stiffening)
 
         if undirected_edges is None:
             eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
@@ -442,6 +458,13 @@ class _FusedOptimizerBundle:
             self.od_jax = empty_i
             self.on_jax = empty_i
             self.sc_jax = jnp.asarray(smooth_counts_jax, dtype=jnp.float32)
+
+        if self.stretch_stiffening > 0.0:
+            self.b_inv_et2_jax: Optional[jnp.ndarray] = jnp.float32(
+                self.stretch_stiffening
+            ) / jnp.maximum(self.edge_targets_jax * self.edge_targets_jax, 1e-6)
+        else:
+            self.b_inv_et2_jax = None
 
         self._step_cache: dict[int, Callable] = {}
         self._multi_step_cache: dict[int, Callable] = {}
@@ -483,14 +506,13 @@ class _FusedOptimizerBundle:
 
     def _make_eval_one_step(self, n_coarse_steps: int) -> Callable:
         """Build un-jitted single-step computation shared by step & multi_step."""
-        nbr_j = self.neighbors_jax
-        tgt_j = self.targets_jax
-        msk_j = self.mask_jax
         faces_j = self.faces_jax
         eu_j = self.edge_u_jax
         ev_j = self.edge_v_jax
         et_j = self.edge_targets_jax
         ew_j = self.edge_weights_jax
+        b_inv_et2_j = self.b_inv_et2_jax
+        has_stretch = b_inv_et2_j is not None
         bn_j, bm_j, od_j, on_j, sc_j = (
             self.bn_jax,
             self.bm_jax,
@@ -500,8 +522,18 @@ class _FusedOptimizerBundle:
         )
         avg_nbrs_f32 = jnp.float32(self.avg_nbrs)
 
+        def _edge_jd(dists):
+            delta = dists - et_j
+            err2 = delta * delta
+            if not has_stretch:
+                return jnp.sum(ew_j * err2)
+            pos_delta = jnp.maximum(delta, 0.0)
+            return jnp.sum(ew_j * err2 * (1.0 + b_inv_et2_j * (pos_delta * pos_delta)))
+
         def _val_grad_jd(u):
-            return compute_metric_energy(u, nbr_j, tgt_j, msk_j)
+            diff = u[ev_j] - u[eu_j]
+            dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
+            return _edge_jd(dists)
 
         def _val_grad_ja(u):
             return compute_area_energy_fs_v6(u, faces_j)
@@ -540,7 +572,7 @@ class _FusedOptimizerBundle:
             def _eval_ray(alpha):
                 diff = du - alpha * dd
                 dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
-                jd = jnp.sum(ew_j * (dists - et_j) ** 2)
+                jd = _edge_jd(dists)
                 a1 = e1 - alpha * dd1
                 a2 = e2 - alpha * dd2
                 areas = 0.5 * (a1[:, 0] * a2[:, 1] - a2[:, 0] * a1[:, 1])
@@ -1853,8 +1885,16 @@ class SurfaceFlattener:
             jnp.asarray(on),
             jnp.asarray(sc),
         )
+        bnd_balance = bool(getattr(self.config, "boundary_degree_balance", True))
+        length_power = float(getattr(self.config, "metric_length_power", 0.0))
+        stretch_b = float(getattr(self.config, "stretch_stiffening", 4.0))
+
         eu, ev, et, ew, err_w, tot_err = prepare_undirected_metric_edges(
-            neighbors, targets, mask
+            neighbors,
+            targets,
+            mask,
+            boundary_degree_balance=bnd_balance,
+            metric_length_power=length_power,
         )
         self._undirected_edges = (
             jnp.asarray(eu),
@@ -1886,6 +1926,8 @@ class SurfaceFlattener:
             self.targets_jax,
             self.mask_jax,
             self.faces_jax,
+            undirected_edges=self._undirected_edges,
+            stretch_stiffening=stretch_b,
         )
         self._optimizer_bundle = _FusedOptimizerBundle(
             neighbors_jax=self.neighbors_jax,
@@ -1895,6 +1937,7 @@ class SurfaceFlattener:
             avg_nbrs=self.avg_neighbors,
             undirected_edges=self._undirected_edges,
             compact_smooth=self._compact_smooth,
+            stretch_stiffening=stretch_b,
         )
 
     def initial_projection(self) -> np.ndarray:
@@ -1928,6 +1971,10 @@ class SurfaceFlattener:
                 else self.vertices
             )
             t0_c2f = time.perf_counter()
+            # Keep the decimated coarse proxy solve quadratic (b=0, raw multiplicity):
+            # coarse Tutte disk initialization starts with 3x-8x rim stretch that
+            # unfolds fastest and most isotropically under quadratic springs; fine-mesh
+            # hotspot suppression (TopDeg + stretch_stiffening) then refines borders.
             uv, used_coarse = coarse_to_fine_init(
                 fiducial_vertices=ref_v,
                 patch_vertices=self.vertices,
@@ -2199,6 +2246,51 @@ class SurfaceFlattener:
                 snapshot_callback=_wrap_callback(snapshot_callback, "final_nar"),
                 _optimizer_bundle=self._optimizer_bundle,
             )
+
+            # Safety unflip polish: when stretch_stiffening > 0 and Final NAR's last
+            # l_dist=0.1 pass leaves >5 flipped boundary triangles on large meshes,
+            # a brief l_dist=0.015 pass unfolds them without relaxing the border.
+            if (
+                float(getattr(config, "stretch_stiffening", 0.0)) > 0.0
+                and final_nar.l_dist_ratios
+                and final_nar.l_dist_ratios[-1] >= 0.05
+                and int(count_flipped_triangles(jnp.asarray(uv), self.faces_jax)) > 5
+            ):
+                polish_nar_config = NegativeAreaRemovalConfig(
+                    base_averages=min(16, final_nar.base_averages),
+                    min_area_pct=0.0,
+                    l_nlarea=final_nar.l_nlarea,
+                    l_dist_ratios=[1e-5, 1e-3, 1e-2],
+                    iters_per_level=min(12, final_nar.iters_per_level),
+                    base_tol=final_nar.base_tol,
+                    enabled=True,
+                    scale_area=False,
+                )
+                uv = remove_negative_area(
+                    uv,
+                    neighbors_jax=self.neighbors_jax,
+                    targets_jax=self.targets_jax,
+                    mask_jax=self.mask_jax,
+                    faces_jax=self.faces_jax,
+                    smooth_neighbors_jax=self.smooth_neighbors_jax,
+                    smooth_mask_jax=self.smooth_mask_jax,
+                    smooth_counts_jax=self.smooth_counts_jax,
+                    compute_energies_fn=self._compute_energies,
+                    grad_J_d_fn=self._grad_J_d,
+                    grad_J_a_fn=self._grad_J_a,
+                    avg_nbrs=self.avg_neighbors,
+                    config=polish_nar_config,
+                    convergence_max_small=config.convergence.max_small,
+                    convergence_total_small=config.convergence.total_small,
+                    n_coarse_steps=config.line_search.n_coarse_steps,
+                    print_every=config.print_every,
+                    verbose=verbose,
+                    orig_area=None,
+                    snapshot_callback=_wrap_callback(
+                        snapshot_callback, "final_nar_polish"
+                    ),
+                    _optimizer_bundle=self._optimizer_bundle,
+                )
 
         # Final spring smoothing
         if config.spring_smoothing.enabled:
