@@ -1,9 +1,9 @@
 """RIGA backend (Rapid Injective Geodesic-ARAP flattening).
 
 This module provides the RIGA backend for cortical surface flattening,
-combining exact Schur-complement coupled geodesic-ARAP unfolding,
-Garanzha subpatch untangling, and flip-free Sobolev Symmetric Dirichlet
-polishing on CPU.
+combining multiscale exact-fine-geodesic SMACOF unfolding, guarded equiareal
+Sobolev polishing, Garanzha subpatch untangling, and fine multi-hop Sobolev
+L-BFGS optimization on CPU.
 """
 
 from dataclasses import fields
@@ -125,8 +125,9 @@ class RigaBackend(FlattenBackend):
                 print(f"  Output: {output_path}")
                 print(
                     f"  Preset: {'fast' if fast and config_path is None else 'default'} "
-                    f"(landmarks={config.n_boundary_landmarks}+"
-                    f"{config.n_interior_landmarks})"
+                    f"(coarse_faces={config.coarse_target_faces}, "
+                    f"fine_k_ring={config.fine_k_ring}, "
+                    f"stage3_iters={config.stage3_iters})"
                 )
 
             flattener = RigaFlattener(config)

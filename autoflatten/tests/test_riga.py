@@ -209,6 +209,42 @@ class TestRigaSolver:
         assert uv.shape == (3, 2)
         assert count_flipped_triangles_np(uv, faces) == 0
 
+    def test_multiscale_coarse_to_fine_path_and_uniform_area(self):
+        """Coarse-to-fine RIGA v2 path produces 0 flips and uniform triangle areas."""
+        v_cut, f_cut = _make_vnotch_obtuse_patch(n_rings=12)
+        cfg = RigaConfig(
+            coarse_target_faces=250,
+            coarse_smacof_iters=35,
+            coarse_polish_iters=12,
+            stage3_iters=15,
+            verbose=False,
+        )
+        assert len(f_cut) > int(cfg.coarse_target_faces * 1.5)
+
+        fl = RigaFlattener(cfg)
+        fl.vertices = v_cut.copy()
+        fl.fiducial_vertices = v_cut
+        fl.faces = f_cut
+        uv = fl.run()
+
+        assert count_flipped_triangles_np(uv, f_cut) == 0
+        assert np.all(np.isfinite(uv))
+
+        from autoflatten.flatten.energy import compute_3d_surface_area
+
+        _, _, _, tri_areas_3d = precompute_arap_frames(v_cut, f_cut)
+        p0, p1, p2 = uv[f_cut[:, 0]], uv[f_cut[:, 1]], uv[f_cut[:, 2]]
+        a2d = np.abs(
+            0.5
+            * (
+                (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
+                - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1])
+            )
+        )
+        scale_a = compute_3d_surface_area(v_cut, f_cut) / max(float(np.sum(a2d)), 1e-12)
+        area_log = np.abs(np.log2(np.maximum(a2d * scale_a, 1e-12) / tri_areas_3d))
+        assert float(np.percentile(area_log, 90)) < 0.35
+
 
 class TestRigaEndToEnd:
     """End-to-end backend, I/O, log parser, and snapshot collector integration."""

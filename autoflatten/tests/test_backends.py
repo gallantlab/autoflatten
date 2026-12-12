@@ -415,20 +415,23 @@ class TestRigaBackend:
                 )
             cfg_def = cls_def.call_args[0][0]
             assert isinstance(cfg_def, RigaConfig)
-            assert cfg_def.n_boundary_landmarks == 16
-            assert cfg_def.n_interior_landmarks == 24
+            assert cfg_def.coarse_target_faces == 6500
+            assert cfg_def.fine_k_ring == 5
+            assert cfg_def.stage3_iters == 30
 
             with mock.patch("autoflatten.flatten.RigaFlattener") as cls_fast:
                 RigaBackend().flatten(
                     patch_path, surface_path, output_path, verbose=False, fast=True
                 )
             cfg_fast = cls_fast.call_args[0][0]
-            assert cfg_fast.n_boundary_landmarks == 12
-            assert cfg_fast.n_interior_landmarks == 16
-            assert cfg_fast.stage1_iters == 10
+            assert cfg_fast.coarse_target_faces == 4500
+            assert cfg_fast.fine_k_ring == 4
+            assert cfg_fast.stage3_iters == 18
 
             cfg_path = os.path.join(tmpdir, "riga.json")
-            RigaConfig(stage1_iters=22, rim_boost_amplitude=1.5).to_json_file(cfg_path)
+            RigaConfig(coarse_smacof_iters=100, stage3_area_weight=0.25).to_json_file(
+                cfg_path
+            )
             with mock.patch("autoflatten.flatten.RigaFlattener") as cls_json:
                 RigaBackend().flatten(
                     patch_path,
@@ -436,9 +439,14 @@ class TestRigaBackend:
                     output_path,
                     verbose=False,
                     config_path=cfg_path,
-                    stage2_iters=6,
+                    stage3_iters=12,
                 )
             cfg_json = cls_json.call_args[0][0]
-            assert cfg_json.stage1_iters == 22
-            assert cfg_json.rim_boost_amplitude == 1.5
-            assert cfg_json.stage2_iters == 6
+            assert cfg_json.coarse_smacof_iters == 100
+            assert cfg_json.stage3_area_weight == 0.25
+            assert cfg_json.stage3_iters == 12
+
+            cfg_compat = RigaConfig.from_dict(
+                {"legacy_unknown_key": 99, "stage3_iters": 15}
+            )
+            assert cfg_compat.stage3_iters == 15

@@ -1,22 +1,26 @@
 """Rapid Injective Geodesic-ARAP (RIGA) cortical surface flattening.
 
-Implements a three-stage second-order solver that flattens cortical patches
-in a few seconds with zero flipped triangles:
+Implements a multiscale second-order solver that flattens cortical patches
+in a few seconds with zero flipped triangles, crisp anatomical boundaries,
+and spatially uniform local distortion:
 
-1. **Tutte initialization**: Positive-clamped cotangent harmonic map onto a
-   convex circle (strictly injective even with obtuse triangles).
-2. **Stage 1 (Global unfolding)**: Exact Schur-complement block elimination of
-   the sparse triangle-Jacobian ARAP operator coupled to multi-scale Sammon
-   geodesic stress against cut-safe stratified geodesic landmarks, accelerated
-   with safeguarded Anderson extrapolation.
-3. **Stage 2 (Local relaxation & untangling)**: Rim-boosted, area-normalized
-   local ARAP with mass-weighted macro tether, followed by Garanzha et al.
-   (SIGGRAPH 2021) regularized subpatch untangling to guarantee ``0`` flips.
-4. **Stage 3 (Flip-free Sobolev polish)**: Preconditioned L-BFGS reusing the
-   Stage-2 sparse Cholesky factor with Rayleigh-quotient Barzilai-Borwein
-   scaling, scale-symmetric Power-2 Symmetric Dirichlet energy, and exact
-   closed-form per-triangle flip-free step bounds, followed by proper-rotation
-   FreeSurfer orientation alignment and optimal geodesic scaling.
+1. **Coarse Exact-Fine-Geodesic SMACOF (Stage 1a)**: Decimates large patches
+   to a coarse scaffold, evaluates exact fine-mesh truncated Dijkstra geodesics
+   between coarse ``k``-ring pairs, and unfolds globally from a positive-cotangent
+   Tutte map using Anderson-accelerated sparse-Cholesky SMACOF + ARAP.
+2. **Guarded Coarse Equiareal Sobolev L-BFGS (Stage 1b)**: Subpatch-untangles
+   the coarse scaffold (local-only, guarded by displacement check) and refines
+   coarse coordinates with multi-hop geodesic + equiareal ``(log det J)^2`` +
+   ARAP + Symmetric Dirichlet Sobolev-preconditioned L-BFGS.
+3. **Harmonic Prolongation & Untangling (Stage 2)**: Lifts coarse coordinates
+   via positive-cotangent harmonic prolongation, smooths anchor pins with
+   soft-tethered local ARAP solves, and applies Garanzha et al. (SIGGRAPH 2021)
+   regularized subpatch untangling to guarantee ``0`` flipped triangles.
+4. **Untethered Fine Multi-Hop & Equiareal Sobolev Polish (Stage 3)**: Optimizes
+   fine ``k``-ring geodesic springs with quartic stretch stiffening, equiareal
+   area preservation, ARAP, and Symmetric Dirichlet using flip-free Sobolev L-BFGS,
+   followed by ``SO(2)`` FreeSurfer orientation alignment and optimal geodesic
+   scaling. Small meshes bypass decimation via an equivalent direct-mesh path.
 """
 
 from __future__ import annotations
@@ -44,7 +48,7 @@ from .algorithm import (
     remove_small_components,
     validate_topology,
 )
-from .distance import _build_adj_csr, _optimal_scale_grid
+from .distance import _optimal_scale_grid
 from .energy import compute_3d_surface_area
 from .init import scale_to_area
 from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_patch
@@ -59,20 +63,29 @@ from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_pa
 class RigaConfig:
     """Configuration for the RIGA (Rapid Injective Geodesic-ARAP) flattener."""
 
-    n_boundary_landmarks: int = 16
-    n_interior_landmarks: int = 24
+    coarse_target_faces: int = 6500
+    coarse_k_ring: int = 7
+    coarse_graph_distance_correction: float = 1.05
     graph_distance_correction: float = 1.078
     tutte_min_cot_weight: float = 0.05
-    stage1_geo_ratio: float = 0.030
-    stage1_iters: int = 14
-    stage2_tether_weight: float = 150.0
-    stage2_iters: int = 10
-    rim_boost_amplitude: float = 2.5
-    rim_boost_decay_hops: float = 4.5
-    stage3_symdir_weight: float = 0.18
-    stage3_symdir_quad_weight: float = 0.35
-    stage3_iters: int = 12
-    anderson_memory: int = 5
+    coarse_smacof_iters: int = 130
+    coarse_arap_weight: float = 0.14
+    coarse_polish_iters: int = 45
+    coarse_polish_ring_weight: float = 14.0
+    coarse_polish_stiff_beta: float = 2.0
+    coarse_polish_arap_weight: float = 0.10
+    coarse_polish_area_weight: float = 0.30
+    coarse_polish_symdir_weight: float = 0.05
+    prolong_tether_weight: float = 10.0
+    prolong_arap_iters: int = 3
+    fine_k_ring: int = 5
+    stage3_ring_weight: float = 15.0
+    stage3_stiff_beta: float = 2.5
+    stage3_arap_weight: float = 0.08
+    stage3_area_weight: float = 0.22
+    stage3_symdir_weight: float = 0.04
+    stage3_iters: int = 30
+    anderson_memory: int = 8
     lbfgs_memory: int = 8
     untangle_max_passes: int = 6
     strict_topology: bool = True
@@ -83,13 +96,14 @@ class RigaConfig:
 
     @classmethod
     def fast(cls) -> "RigaConfig":
-        """Return a faster preset with slightly fewer landmarks and iterations."""
+        """Return a faster preset with fewer coarse faces, hops, and iterations."""
         return cls(
-            n_boundary_landmarks=12,
-            n_interior_landmarks=16,
-            stage1_iters=10,
-            stage2_iters=7,
-            stage3_iters=8,
+            coarse_target_faces=4500,
+            coarse_k_ring=6,
+            coarse_smacof_iters=85,
+            coarse_polish_iters=25,
+            fine_k_ring=4,
+            stage3_iters=18,
         )
 
     def to_dict(self) -> dict:
@@ -121,73 +135,267 @@ class RigaConfig:
 
 
 @njit(parallel=True, cache=True)
-def parallel_dijkstra_landmarks(
+def build_kring_fast(
     indptr: np.ndarray,
     indices: np.ndarray,
-    weights: np.ndarray,
-    landmarks: np.ndarray,
-) -> np.ndarray:
-    """Run binary min-heap Dijkstra in parallel from each landmark vertex."""
-    n_l = len(landmarks)
+    ew: np.ndarray,
+    k_hops: int,
+    corr: float,
+    n_threads: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute undirected upper-triangular k-ring geodesic distances in parallel."""
     n_v = len(indptr) - 1
-    cap = max(len(indices) + n_v + 16, n_v * 4)
-    out = np.empty((n_l, n_v), dtype=np.float32)
+    nt = max(1, min(n_threads, n_v))
+    q_cap = min(max(2048, 32 * k_hops * k_hops), n_v + 1)
+    h_cap = 2 * q_cap
+    counts = np.zeros(n_v, dtype=np.int64)
+    stamps = np.zeros((nt, n_v), dtype=np.int32)
+    chunk = (n_v + nt - 1) // nt
 
-    for li in prange(n_l):
-        src = landmarks[li]
-        dist = np.full(n_v, 1e30, dtype=np.float64)
-        dist[src] = 0.0
-        h_d = np.empty(cap, dtype=np.float64)
-        h_v = np.empty(cap, dtype=np.int32)
-        h_d[0] = 0.0
-        h_v[0] = src
-        h_sz = 1
+    for tid in prange(nt):
+        s0 = tid * chunk
+        s1 = min(n_v, s0 + chunk)
+        st = stamps[tid]
+        q_v = np.empty(q_cap, dtype=np.int32)
+        q_h = np.empty(q_cap, dtype=np.int32)
+        tok = 0
+        for s in range(s0, s1):
+            tok += 1
+            st[s] = tok
+            q_v[0] = s
+            q_h[0] = 0
+            head = 0
+            tail = 1
+            cnt = 0
+            while head < tail:
+                u = q_v[head]
+                h = q_h[head]
+                head += 1
+                if h >= k_hops:
+                    continue
+                for idx in range(indptr[u], indptr[u + 1]):
+                    nb = indices[idx]
+                    if st[nb] != tok and tail < q_cap:
+                        st[nb] = tok
+                        q_v[tail] = nb
+                        q_h[tail] = h + 1
+                        tail += 1
+                        if nb > s:
+                            cnt += 1
+            counts[s] = cnt
 
-        while h_sz > 0:
-            d = h_d[0]
-            u = h_v[0]
-            h_sz -= 1
-            if h_sz > 0:
-                ld = h_d[h_sz]
-                lv = h_v[h_sz]
-                pos = 0
-                while True:
-                    left = 2 * pos + 1
-                    if left >= h_sz:
-                        break
-                    right = left + 1
-                    best = right if (right < h_sz and h_d[right] < h_d[left]) else left
-                    if h_d[best] < ld:
-                        h_d[pos] = h_d[best]
-                        h_v[pos] = h_v[best]
-                        pos = best
-                    else:
-                        break
-                h_d[pos] = ld
-                h_v[pos] = lv
-            if d > dist[u]:
-                continue
-            for j in range(indptr[u], indptr[u + 1]):
-                nb = indices[j]
-                nd = d + weights[j]
-                if nd < dist[nb]:
-                    dist[nb] = nd
-                    pos = h_sz
-                    h_sz += 1
-                    while pos > 0:
-                        par = (pos - 1) >> 1
-                        if nd < h_d[par]:
-                            h_d[pos] = h_d[par]
-                            h_v[pos] = h_v[par]
-                            pos = par
+    offsets = np.empty(n_v + 1, dtype=np.int64)
+    offsets[0] = 0
+    for i in range(n_v):
+        offsets[i + 1] = offsets[i] + counts[i]
+    tot = offsets[n_v]
+    eu = np.empty(tot, dtype=np.int32)
+    ev = np.empty(tot, dtype=np.int32)
+    ed = np.empty(tot, dtype=np.float64)
+
+    stamps[:, :] = 0
+    lidx_arr = np.zeros((nt, n_v), dtype=np.int32)
+    for tid in prange(nt):
+        s0 = tid * chunk
+        s1 = min(n_v, s0 + chunk)
+        st = stamps[tid]
+        lmap = lidx_arr[tid]
+        q_v = np.empty(q_cap, dtype=np.int32)
+        q_h = np.empty(q_cap, dtype=np.int32)
+        dist = np.empty(q_cap, dtype=np.float64)
+        h_d = np.empty(h_cap, dtype=np.float64)
+        h_p = np.empty(h_cap, dtype=np.int32)
+        tok = 0
+        for s in range(s0, s1):
+            tok += 1
+            st[s] = tok
+            lmap[s] = 0
+            q_v[0] = s
+            q_h[0] = 0
+            head = 0
+            tail = 1
+            while head < tail:
+                u = q_v[head]
+                h = q_h[head]
+                head += 1
+                if h >= k_hops:
+                    continue
+                for idx in range(indptr[u], indptr[u + 1]):
+                    nb = indices[idx]
+                    if st[nb] != tok and tail < q_cap:
+                        st[nb] = tok
+                        lmap[nb] = tail
+                        q_v[tail] = nb
+                        q_h[tail] = h + 1
+                        tail += 1
+            for p in range(tail):
+                dist[p] = 1e30
+            dist[0] = 0.0
+            h_d[0] = 0.0
+            h_p[0] = 0
+            h_sz = 1
+            while h_sz > 0:
+                d = h_d[0]
+                p_u = h_p[0]
+                h_sz -= 1
+                if h_sz > 0:
+                    ld = h_d[h_sz]
+                    lp = h_p[h_sz]
+                    pos = 0
+                    while True:
+                        left = 2 * pos + 1
+                        if left >= h_sz:
+                            break
+                        right = left + 1
+                        best = (
+                            right if (right < h_sz and h_d[right] < h_d[left]) else left
+                        )
+                        if h_d[best] < ld:
+                            h_d[pos] = h_d[best]
+                            h_p[pos] = h_p[best]
+                            pos = best
                         else:
                             break
-                    h_d[pos] = nd
-                    h_v[pos] = nb
+                    h_d[pos] = ld
+                    h_p[pos] = lp
+                if d > dist[p_u]:
+                    continue
+                u = q_v[p_u]
+                for idx in range(indptr[u], indptr[u + 1]):
+                    nb = indices[idx]
+                    if st[nb] == tok:
+                        p_nb = lmap[nb]
+                        nd = d + ew[idx]
+                        if nd < dist[p_nb] and h_sz < h_cap - 1:
+                            dist[p_nb] = nd
+                            pos = h_sz
+                            h_sz += 1
+                            while pos > 0:
+                                par = (pos - 1) >> 1
+                                if nd < h_d[par]:
+                                    h_d[pos] = h_d[par]
+                                    h_p[pos] = h_p[par]
+                                    pos = par
+                                else:
+                                    break
+                            h_d[pos] = nd
+                            h_p[pos] = p_nb
+            op = offsets[s]
+            for p in range(1, tail):
+                nb = q_v[p]
+                if nb > s:
+                    eu[op] = s
+                    ev[op] = nb
+                    ed[op] = dist[p] / corr
+                    op += 1
+    return eu, ev, ed
 
-        for v in range(n_v):
-            out[li, v] = np.float32(dist[v])
-    return out
+
+@njit(parallel=True, cache=True)
+def exact_fine_dijkstra_for_coarse_pairs(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    ew: np.ndarray,
+    anchor_fine_idx: np.ndarray,
+    c_nbr_ptr: np.ndarray,
+    c_nbr_idx: np.ndarray,
+    max_dist: float,
+    corr: float,
+    n_threads: int,
+) -> np.ndarray:
+    """Compute exact fine-mesh truncated Dijkstra distances for coarse pairs."""
+    n_c = len(anchor_fine_idx)
+    n_v = len(indptr) - 1
+    nt = max(1, min(n_threads, n_c))
+    h_cap = min(262144, max(512, 4 * n_v))
+    fine_to_c = np.full(n_v, -1, dtype=np.int32)
+    for c in range(n_c):
+        fine_to_c[anchor_fine_idx[c]] = c
+
+    out_d = np.zeros(len(c_nbr_idx), dtype=np.float64)
+    stamps = np.zeros((nt, n_v), dtype=np.int32)
+    dists = np.zeros((nt, n_v), dtype=np.float64)
+    chunk = (n_c + nt - 1) // nt
+
+    for tid in prange(nt):
+        c0 = tid * chunk
+        c1 = min(n_c, c0 + chunk)
+        st = stamps[tid]
+        dist = dists[tid]
+        h_d = np.empty(h_cap, dtype=np.float64)
+        h_v = np.empty(h_cap, dtype=np.int32)
+        tok = 0
+        for c in range(c0, c1):
+            p0 = c_nbr_ptr[c]
+            p1 = c_nbr_ptr[c + 1]
+            need = p1 - p0
+            if need == 0:
+                continue
+            tok += 1
+            src = anchor_fine_idx[c]
+            st[src] = tok
+            dist[src] = 0.0
+            h_d[0] = 0.0
+            h_v[0] = src
+            h_sz = 1
+            found = 0
+            while h_sz > 0:
+                d = h_d[0]
+                u = h_v[0]
+                h_sz -= 1
+                if h_sz > 0:
+                    ld = h_d[h_sz]
+                    lv = h_v[h_sz]
+                    pos = 0
+                    while True:
+                        left = 2 * pos + 1
+                        if left >= h_sz:
+                            break
+                        right = left + 1
+                        best = (
+                            right if (right < h_sz and h_d[right] < h_d[left]) else left
+                        )
+                        if h_d[best] < ld:
+                            h_d[pos] = h_d[best]
+                            h_v[pos] = h_v[best]
+                            pos = best
+                        else:
+                            break
+                    h_d[pos] = ld
+                    h_v[pos] = lv
+                if d > dist[u]:
+                    continue
+                if d > max_dist:
+                    break
+                fc = fine_to_c[u]
+                if fc > c:
+                    for k in range(p0, p1):
+                        if c_nbr_idx[k] == fc:
+                            out_d[k] = d / corr
+                            found += 1
+                            break
+                    if found == need:
+                        break
+                for j in range(indptr[u], indptr[u + 1]):
+                    nb = indices[j]
+                    nd = d + ew[j]
+                    if nd <= max_dist and (st[nb] != tok or nd < dist[nb]):
+                        st[nb] = tok
+                        dist[nb] = nd
+                        if h_sz < h_cap - 1:
+                            pos = h_sz
+                            h_sz += 1
+                            while pos > 0:
+                                par = (pos - 1) >> 1
+                                if nd < h_d[par]:
+                                    h_d[pos] = h_d[par]
+                                    h_v[pos] = h_v[par]
+                                    pos = par
+                                else:
+                                    break
+                            h_d[pos] = nd
+                            h_v[pos] = nb
+    return out_d
 
 
 @njit(parallel=True, cache=True)
@@ -264,137 +472,84 @@ def build_exact_jacobian_laplacian_coo(
     return rows, cols, vals
 
 
-@njit(parallel=True, cache=True)
-def compute_mm_rhs_parallel(
+@njit(cache=True)
+def smacof_coarse_rhs(
     uv: np.ndarray,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ed: np.ndarray,
+    ew: np.ndarray,
     faces: np.ndarray,
     m00: np.ndarray,
     m01: np.ndarray,
     m11: np.ndarray,
     w_areas: np.ndarray,
-    landmarks: np.ndarray,
-    is_lm_idx: np.ndarray,
-    geo_dists: np.ndarray,
-    w_mat: np.ndarray,
-    lam_geo: float,
-    buf_chunks: np.ndarray,
+    lam_arap: float,
 ) -> tuple[float, np.ndarray]:
-    """Compute Stage-1 coupled ARAP + landmark Sammon majorizer energy and RHS."""
+    """Compute Stage-1 coupled multi-hop geodesic SMACOF + ARAP energy and RHS."""
     n_v = len(uv)
-    n_f = len(faces)
-    n_l = len(landmarks)
-    n_c = buf_chunks.shape[0]
-    buf_chunks[:, :, :] = 0.0
-    e_arap_c = np.zeros(n_c, dtype=np.float64)
-    chunk_sz = (n_f + n_c - 1) // n_c
+    rhs = np.zeros((n_v, 2), dtype=np.float64)
+    e_geo = 0.0
+    for e in range(len(eu)):
+        i = eu[e]
+        j = ev[e]
+        w = ew[e]
+        tgt = ed[e]
+        dx = uv[i, 0] - uv[j, 0]
+        dy = uv[i, 1] - uv[j, 1]
+        d = np.sqrt(dx * dx + dy * dy)
+        diff = d - tgt
+        e_geo += 0.5 * w * diff * diff
+        if d > 1e-15:
+            fac = w * (tgt / d)
+            fx = fac * dx
+            fy = fac * dy
+            rhs[i, 0] += fx
+            rhs[i, 1] += fy
+            rhs[j, 0] -= fx
+            rhs[j, 1] -= fy
 
-    for c_id in prange(n_c):
-        t_start = c_id * chunk_sz
-        t_end = min(n_f, t_start + chunk_sz)
-        ea = 0.0
-        loc = buf_chunks[c_id]
-        for t in range(t_start, t_end):
-            a = w_areas[t]
-            i0, i1, i2 = faces[t, 0], faces[t, 1], faces[t, 2]
-            dx1 = uv[i1, 0] - uv[i0, 0]
-            dy1 = uv[i1, 1] - uv[i0, 1]
-            dx2 = uv[i2, 0] - uv[i0, 0]
-            dy2 = uv[i2, 1] - uv[i0, 1]
-            j00 = dx1 * m00[t]
-            j01 = dx1 * m01[t] + dx2 * m11[t]
-            j10 = dy1 * m00[t]
-            j11 = dy1 * m01[t] + dy2 * m11[t]
+    e_arap = 0.0
+    for t in range(len(faces)):
+        a = lam_arap * w_areas[t]
+        i0, i1, i2 = faces[t, 0], faces[t, 1], faces[t, 2]
+        dx1 = uv[i1, 0] - uv[i0, 0]
+        dy1 = uv[i1, 1] - uv[i0, 1]
+        dx2 = uv[i2, 0] - uv[i0, 0]
+        dy2 = uv[i2, 1] - uv[i0, 1]
+        j00 = dx1 * m00[t]
+        j01 = dx1 * m01[t] + dx2 * m11[t]
+        j10 = dy1 * m00[t]
+        j11 = dy1 * m01[t] + dy2 * m11[t]
 
-            # Closest SO(2) rotation R = [[c, -s], [s, c]] via 2D polar projection.
-            uc = j00 + j11
-            us = j10 - j01
-            rn = np.sqrt(uc * uc + us * us)
-            if rn > 1e-15:
-                c = uc / rn
-                s = us / rn
-            else:
-                c = 1.0
-                s = 0.0
+        # Closest SO(2) rotation R = [[c, -s], [s, c]] via 2D polar projection.
+        uc = j00 + j11
+        us = j10 - j01
+        rn = np.sqrt(uc * uc + us * us)
+        c = uc / rn if rn > 1e-15 else 1.0
+        s = us / rn if rn > 1e-15 else 0.0
 
-            d00 = j00 - c
-            d01 = j01 + s
-            d10 = j10 - s
-            d11 = j11 - c
-            ea += 0.5 * a * (d00 * d00 + d01 * d01 + d10 * d10 + d11 * d11)
+        d00 = j00 - c
+        d01 = j01 + s
+        d10 = j10 - s
+        d11 = j11 - c
+        e_arap += 0.5 * a * (d00 * d00 + d01 * d01 + d10 * d10 + d11 * d11)
 
-            g1x = m00[t]
-            g1y = m01[t]
-            g2y = m11[t]
-            r1x = a * (c * g1x - s * g1y)
-            r1y = a * (s * g1x + c * g1y)
-            r2x = a * (-s * g2y)
-            r2y = a * (c * g2y)
-            loc[i1, 0] += r1x
-            loc[i1, 1] += r1y
-            loc[i2, 0] += r2x
-            loc[i2, 1] += r2y
-            loc[i0, 0] -= r1x + r2x
-            loc[i0, 1] -= r1y + r2y
-        e_arap_c[c_id] = ea
+        g1x = m00[t]
+        g1y = m01[t]
+        g2y = m11[t]
+        r1x = a * (c * g1x - s * g1y)
+        r1y = a * (s * g1x + c * g1y)
+        r2x = a * (-s * g2y)
+        r2y = a * (c * g2y)
+        rhs[i1, 0] += r1x
+        rhs[i1, 1] += r1y
+        rhs[i2, 0] += r2x
+        rhs[i2, 1] += r2y
+        rhs[i0, 0] -= r1x + r2x
+        rhs[i0, 1] -= r1y + r2y
 
-    rhs = np.empty((n_v, 2), dtype=np.float64)
-    for v in prange(n_v):
-        sx0 = 0.0
-        sy0 = 0.0
-        for c_id in range(n_c):
-            sx0 += buf_chunks[c_id, v, 0]
-            sy0 += buf_chunks[c_id, v, 1]
-        if is_lm_idx[v] < 0:
-            vx = uv[v, 0]
-            vy = uv[v, 1]
-            for li in range(n_l):
-                w = lam_geo * w_mat[li, v]
-                s = landmarks[li]
-                dx = vx - uv[s, 0]
-                dy = vy - uv[s, 1]
-                d = np.sqrt(dx * dx + dy * dy)
-                if d > 1e-12:
-                    fac = w * (float(geo_dists[li, v]) / d)
-                    sx0 += fac * dx
-                    sy0 += fac * dy
-        rhs[v, 0] = sx0
-        rhs[v, 1] = sy0
-
-    rhs_lm_part = np.zeros((n_l, 2), dtype=np.float64)
-    e_per_lm = np.zeros(n_l, dtype=np.float64)
-    for li in prange(n_l):
-        s = landmarks[li]
-        sx = uv[s, 0]
-        sy = uv[s, 1]
-        rsx = 0.0
-        rsy = 0.0
-        eg = 0.0
-        for v in range(n_v):
-            lm_j = is_lm_idx[v]
-            if lm_j == li:
-                continue
-            w = lam_geo * w_mat[li, v]
-            tgt = float(geo_dists[li, v])
-            dx = uv[v, 0] - sx
-            dy = uv[v, 1] - sy
-            d = np.sqrt(dx * dx + dy * dy)
-            diff = d - tgt
-            if lm_j < 0 or lm_j > li:
-                eg += 0.5 * w * diff * diff
-            if d > 1e-12:
-                fac = w * (tgt / d)
-                rsx -= fac * dx
-                rsy -= fac * dy
-        rhs_lm_part[li, 0] = rsx
-        rhs_lm_part[li, 1] = rsy
-        e_per_lm[li] = eg
-
-    for li in range(n_l):
-        s = landmarks[li]
-        rhs[s, 0] += rhs_lm_part[li, 0]
-        rhs[s, 1] += rhs_lm_part[li, 1]
-
-    return np.sum(e_arap_c) + np.sum(e_per_lm), rhs
+    return e_geo + e_arap, rhs
 
 
 @njit(parallel=True, cache=True)
@@ -611,37 +766,42 @@ def max_flipfree_step(uv: np.ndarray, step: np.ndarray, faces: np.ndarray) -> fl
 
 
 @njit(parallel=True, cache=True)
-def polish_symdir_fg_parallel(
+def fine_coupled_fg(
     uv: np.ndarray,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ed: np.ndarray,
+    ew: np.ndarray,
+    beta_stiff: float,
     faces: np.ndarray,
     m00: np.ndarray,
     m01: np.ndarray,
     m11: np.ndarray,
-    w_areas: np.ndarray,
+    areas: np.ndarray,
+    c_arap: float,
+    c_area: float,
     c_sd: float,
-    c_sd2: float,
-    mu_m: np.ndarray,
-    uv_macro: np.ndarray,
     buf_chunks: np.ndarray,
     want_grad: bool,
 ) -> tuple[float, np.ndarray]:
-    """Evaluate Stage-3 Power-2 Symmetric Dirichlet + ARAP + tether energy & gradient."""
+    """Evaluate coupled multi-hop geodesic + equiareal + ARAP + SymDir energy & grad."""
     n_v = len(uv)
+    n_e = len(eu)
     n_f = len(faces)
     n_c = buf_chunks.shape[0]
     if want_grad:
         buf_chunks[:, :, :] = 0.0
     e_tri_c = np.zeros(n_c, dtype=np.float64)
     bad_flag = np.zeros(n_c, dtype=np.int32)
-    chunk_sz = (n_f + n_c - 1) // n_c
+    f_chunk = (n_f + n_c - 1) // n_c
 
     for c_id in prange(n_c):
-        t_start = c_id * chunk_sz
-        t_end = min(n_f, t_start + chunk_sz)
+        ts = c_id * f_chunk
+        te = min(n_f, ts + f_chunk)
         et = 0.0
         loc = buf_chunks[c_id]
-        for t in range(t_start, t_end):
-            a = w_areas[t]
+        for t in range(ts, te):
+            a = areas[t]
             i0, i1, i2 = faces[t, 0], faces[t, 1], faces[t, 2]
             dx1 = uv[i1, 0] - uv[i0, 0]
             dy1 = uv[i1, 1] - uv[i0, 1]
@@ -659,21 +819,26 @@ def polish_symdir_fg_parallel(
 
             frob_sq = j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11
             tr_r = np.sqrt(max(frob_sq + 2.0 * det_j, 1e-24))
-            e_arap = 0.5 * (frob_sq + 2.0 - 2.0 * tr_r)
+            e_ar = 0.5 * (frob_sq + 2.0 - 2.0 * tr_r)
+            log_d = np.log(det_j)
+            e_la = 0.5 * log_d * log_d
             inv_d2 = 1.0 / (det_j * det_j)
             e_sd = 0.25 * (frob_sq * (1.0 + inv_d2) - 4.0)
-            et += a * (e_arap + c_sd * e_sd + 0.5 * c_sd2 * e_sd * e_sd)
+            et += a * (c_arap * e_ar + c_area * e_la + c_sd * e_sd)
 
             if want_grad:
-                mult_sd = c_sd + c_sd2 * e_sd
-                psi_s = 0.5 * (1.0 - 1.0 / tr_r) + mult_sd * 0.25 * (1.0 + inv_d2)
-                psi_d = -1.0 / tr_r - mult_sd * 0.5 * frob_sq * inv_d2 / det_j
-                c_s = 2.0 * a * psi_s
-                c_d = a * psi_d
-                p00 = c_s * j00 + c_d * j11
-                p01 = c_s * j01 - c_d * j10
-                p10 = c_s * j10 - c_d * j01
-                p11 = c_s * j11 + c_d * j00
+                psi_s = c_arap * 0.5 * (1.0 - 1.0 / tr_r) + c_sd * 0.25 * (1.0 + inv_d2)
+                psi_d = (
+                    -c_arap / tr_r
+                    + c_area * (log_d / det_j)
+                    - c_sd * 0.5 * frob_sq * inv_d2 / det_j
+                )
+                cs = 2.0 * a * psi_s
+                cd = a * psi_d
+                p00 = cs * j00 + cd * j11
+                p01 = cs * j01 - cd * j10
+                p10 = cs * j10 - cd * j01
+                p11 = cs * j11 + cd * j00
                 g1x = p00 * m00[t] + p01 * m01[t]
                 g1y = p10 * m00[t] + p11 * m01[t]
                 g2x = p01 * m11[t]
@@ -689,37 +854,69 @@ def polish_symdir_fg_parallel(
     if np.sum(bad_flag) > 0:
         return 1e30, np.zeros((1, 2), dtype=np.float64)
 
+    e_edge_c = np.zeros(n_c, dtype=np.float64)
+    e_chunk = (n_e + n_c - 1) // n_c
+    for c_id in prange(n_c):
+        es = c_id * e_chunk
+        ee = min(n_e, es + e_chunk)
+        eg = 0.0
+        loc = buf_chunks[c_id]
+        for e in range(es, ee):
+            i = eu[e]
+            j = ev[e]
+            w = ew[e]
+            tgt = ed[e]
+            dx = uv[i, 0] - uv[j, 0]
+            dy = uv[i, 1] - uv[j, 1]
+            d = np.sqrt(dx * dx + dy * dy)
+            diff = d - tgt
+            if diff > 0.0 and beta_stiff > 0.0:
+                rel = diff / max(tgt, 1e-30)
+                eg += 0.5 * w * diff * diff * (1.0 + beta_stiff * rel * rel)
+                if want_grad and d > 1e-30:
+                    gf = w * diff * (1.0 + 2.0 * beta_stiff * rel * rel) / d
+                    gx = gf * dx
+                    gy = gf * dy
+                    loc[i, 0] += gx
+                    loc[i, 1] += gy
+                    loc[j, 0] -= gx
+                    loc[j, 1] -= gy
+            else:
+                eg += 0.5 * w * diff * diff
+                if want_grad and d > 1e-30:
+                    gf = w * diff / d
+                    gx = gf * dx
+                    gy = gf * dy
+                    loc[i, 0] += gx
+                    loc[i, 1] += gy
+                    loc[j, 0] -= gx
+                    loc[j, 1] -= gy
+        e_edge_c[c_id] = eg
+
     grad = (
         np.empty((n_v, 2), dtype=np.float64)
         if want_grad
         else np.zeros((1, 2), dtype=np.float64)
     )
-    e_teth_c = np.zeros(n_c, dtype=np.float64)
-    v_chunk = (n_v + n_c - 1) // n_c
-    for c_id in prange(n_c):
-        vs = c_id * v_chunk
-        ve = min(n_v, vs + v_chunk)
-        eth = 0.0
-        for v in range(vs, ve):
-            mv = mu_m[v]
-            dx = uv[v, 0] - uv_macro[v, 0]
-            dy = uv[v, 1] - uv_macro[v, 1]
-            eth += 0.5 * mv * (dx * dx + dy * dy)
-            if want_grad:
-                gx = mv * dx
-                gy = mv * dy
+    if want_grad:
+        v_chunk = (n_v + n_c - 1) // n_c
+        for c_id in prange(n_c):
+            vs = c_id * v_chunk
+            ve = min(n_v, vs + v_chunk)
+            for v in range(vs, ve):
+                gx = 0.0
+                gy = 0.0
                 for k_id in range(n_c):
                     gx += buf_chunks[k_id, v, 0]
                     gy += buf_chunks[k_id, v, 1]
                 grad[v, 0] = gx
                 grad[v, 1] = gy
-        e_teth_c[c_id] = eth
 
-    return np.sum(e_tri_c) + np.sum(e_teth_c), grad
+    return np.sum(e_tri_c) + np.sum(e_edge_c), grad
 
 
 # =============================================================================
-# Pure-NumPy Geometry & Untangling Helpers
+# Pure-NumPy Geometry, Graph & Solver Helpers
 # =============================================================================
 
 
@@ -768,11 +965,12 @@ def untangle_garanzha_all(
     tri_areas: np.ndarray,
     max_passes: int = 6,
     uv_fallback: Optional[np.ndarray] = None,
+    local_only: bool = False,
 ) -> np.ndarray:
     """Eliminate inverted triangles via expanding-ring Garanzha subpatch untangling.
 
-    Falls back to a full-mesh interior pass (or ``uv_fallback`` if provided) if
-    adversarial synthetic geometry resists local subpatch untangling.
+    Falls back to a full-mesh interior pass (or ``uv_fallback`` if provided) unless
+    ``local_only=True``, in which case global re-flattening is skipped.
     """
     uv = uv.copy()
     n_v = len(uv)
@@ -810,6 +1008,8 @@ def untangle_garanzha_all(
             m11[in_f_idx],
             tri_areas[in_f_idx],
         )
+        # Normalize subpatch areas so L-BFGS-B convergence is strictly scale-invariant.
+        sareas_norm = sareas / max(float(np.mean(sareas)), 1e-30)
         x = uv_sub[free_idx].ravel().copy()
         for round_k in range(6):
             uv_sub[free_idx, 0] = x[0::2]
@@ -821,7 +1021,7 @@ def untangle_garanzha_all(
                     (sv1[:, 0] - sv0[:, 0]) * (sv2[:, 1] - sv0[:, 1])
                     - (sv2[:, 0] - sv0[:, 0]) * (sv1[:, 1] - sv0[:, 1])
                 )
-            ) / np.maximum(sareas, 1e-12)
+            ) / np.maximum(sareas, 1e-30)
             d_min = float(np.min(s_det))
             if d_min > 1e-4 and round_k >= 1:
                 break
@@ -833,7 +1033,7 @@ def untangle_garanzha_all(
             res = opt.minimize(
                 garanzha_subpatch_fg,
                 x,
-                args=(free_idx, uv_sub, sf, sm00, sm01, sm11, sareas, eps),
+                args=(free_idx, uv_sub, sf, sm00, sm01, sm11, sareas_norm, eps),
                 method="L-BFGS-B",
                 jac=True,
                 options={"maxiter": 60, "ftol": 1e-12, "gtol": 1e-8},
@@ -850,7 +1050,7 @@ def untangle_garanzha_all(
             (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
             - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
         )
-        bad_f = np.flatnonzero(areas / np.maximum(tri_areas, 1e-12) <= 1e-6)
+        bad_f = np.flatnonzero(areas / np.maximum(tri_areas, 1e-30) <= 1e-6)
         if len(bad_f) == 0:
             break
         ring_r = 5 + 4 * p_idx
@@ -861,8 +1061,7 @@ def untangle_garanzha_all(
         in_f = mask_v[faces[:, 0]] & mask_v[faces[:, 1]] & mask_v[faces[:, 2]]
         uv = _solve_subpatch(uv, in_f)
 
-    # Full-mesh fallback if subpatches left any tiny inverted element, then Tutte fallback.
-    if count_flipped_triangles_np(uv, faces) > 0:
+    if not local_only and count_flipped_triangles_np(uv, faces) > 0:
         uv_full = _solve_subpatch(uv.copy(), np.ones(len(faces), dtype=bool))
         if count_flipped_triangles_np(uv_full, faces) == 0:
             return uv_full
@@ -886,9 +1085,9 @@ def _anderson_extrapolate(
     d_g = np.column_stack([g_hist[j + 1] - g_hist[j] for j in range(ka)])
     gram = d_f.T @ d_f
     tr = float(np.trace(gram))
-    if not np.isfinite(tr) or tr <= 1e-24:
+    if not np.isfinite(tr) or tr <= 1e-30:
         return None
-    reg = 1e-10 * tr / ka + 1e-18
+    reg = max(1e-10 * tr / ka, 1e-30)
     try:
         gam = la.solve(gram + reg * np.eye(ka), d_f.T @ f_hist[-1], assume_a="pos")
     except la.LinAlgError:
@@ -901,116 +1100,16 @@ def _anderson_extrapolate(
     return ua
 
 
-def _compute_boundary_hops(
-    faces: np.ndarray, bnd: np.ndarray, n_v: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute topological hop distance from the patch boundary."""
-    adj_flat, adj_offsets = _build_adj_csr(faces.astype(np.int32), n_v)
-    is_bnd = np.zeros(n_v, dtype=bool)
-    is_bnd[bnd] = True
-    hops = np.full(n_v, -1, dtype=np.int32)
-    q = np.flatnonzero(is_bnd).astype(np.int32)
-    hops[q] = 0
-    front = q
-    hd = 0
-    while front.size > 0:
-        hd += 1
-        nxt = []
-        for x in front:
-            for nb in adj_flat[adj_offsets[x] : adj_offsets[x + 1]]:
-                if hops[nb] == -1:
-                    hops[nb] = hd
-                    nxt.append(nb)
-        front = np.array(nxt, dtype=np.int32)
-    # Fallback for any isolated/unreachable vertices on synthetic meshes
-    if np.any(hops < 0):
-        hops = np.where(hops < 0, hd + 1, hops)
-    face_hops = np.minimum(
-        np.minimum(hops[faces[:, 0]], hops[faces[:, 1]]), hops[faces[:, 2]]
-    )
-    return hops, face_hops
-
-
-def _select_geodesic_landmarks(
-    v3d: np.ndarray,
-    faces: np.ndarray,
-    bnd: np.ndarray,
-    cfg: RigaConfig,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Sample cut-safe boundary + Fréchet-chord intrinsic geodesic landmarks."""
-    n_v = len(v3d)
-    edges = igl.edges(faces)
-    elen = np.linalg.norm(v3d[edges[:, 0]] - v3d[edges[:, 1]], axis=1)
-    mean_elen = max(float(np.mean(elen)), 1e-12)
-    g_csr = sp.csr_matrix(
-        (
-            np.concatenate([elen, elen]),
-            (
-                np.concatenate([edges[:, 0], edges[:, 1]]),
-                np.concatenate([edges[:, 1], edges[:, 0]]),
-            ),
-        ),
-        shape=(n_v, n_v),
-    )
-    indptr32 = g_csr.indptr.astype(np.int32)
-    indices32 = g_csr.indices.astype(np.int32)
-    w_cal = g_csr.data / float(cfg.graph_distance_correction)
-
-    k_bnd = min(cfg.n_boundary_landmarks, len(bnd), max(1, n_v - 1))
-    bnd_idx = np.linspace(0, len(bnd), k_bnd, endpoint=False, dtype=int)
-    bnd_lms = np.unique(bnd[bnd_idx]).astype(np.int32)
-    geo_bnd = parallel_dijkstra_landmarks(indptr32, indices32, w_cal, bnd_lms)
-
-    k_int_target = min(cfg.n_interior_landmarks, max(0, n_v - 1 - len(bnd_lms)))
-    int_lms_list: list[int] = []
-    if k_int_target > 0:
-        min_geo = np.min(geo_bnd, axis=0).astype(np.float64)
-        min_geo[bnd_lms] = 0.0
-        for _ in range(k_int_target):
-            nxt_v = int(np.argmax(min_geo))
-            if min_geo[nxt_v] <= 0.0:
-                break
-            int_lms_list.append(nxt_v)
-            min_geo[nxt_v] = 0.0
-            chord_lb = np.linalg.norm(v3d - v3d[nxt_v], axis=1)
-            frechet_lb = np.max(
-                np.abs(geo_bnd - geo_bnd[:, nxt_v : nxt_v + 1]), axis=0
-            ).astype(np.float64)
-            min_geo = np.minimum(min_geo, np.maximum(chord_lb, frechet_lb))
-
-    if int_lms_list:
-        int_lms = np.unique(np.array(int_lms_list, dtype=np.int32))
-        int_lms = int_lms[~np.isin(int_lms, bnd_lms)]
-    else:
-        int_lms = np.empty(0, dtype=np.int32)
-
-    if len(int_lms) > 0:
-        geo_int = parallel_dijkstra_landmarks(indptr32, indices32, w_cal, int_lms)
-        landmarks = np.concatenate([bnd_lms, int_lms]).astype(np.int32)
-        geo_dists = np.vstack([geo_bnd, geo_int])
-    else:
-        landmarks = bnd_lms
-        geo_dists = geo_bnd
-
-    return landmarks, geo_dists, mean_elen
-
-
-def _tutte_init_positive_cot(
-    v3d: np.ndarray,
-    faces: np.ndarray,
-    bnd: np.ndarray,
-    l_arap_raw: sp.csc_matrix,
-    orig_area: float,
-    min_weight: float,
-) -> np.ndarray:
-    """Compute strictly flip-free Tutte initialization via positive-clamped cotangents."""
-    n_v = len(v3d)
-    l_coo = l_arap_raw.tocoo()
+def _build_positive_cot_laplacian(
+    l_arap: sp.csc_matrix, n_v: int, min_weight: float
+) -> sp.csc_matrix:
+    """Build SPD-clamped positive cotangent Laplacian from an ARAP stiffness matrix."""
+    l_coo = l_arap.tocoo()
     off = l_coo.row != l_coo.col
     r_o = l_coo.row[off]
     c_o = l_coo.col[off]
     w_o = np.maximum(-l_coo.data[off], float(min_weight))
-    l_pos = sp.csc_matrix(
+    return sp.csc_matrix(
         (
             np.concatenate([-w_o, np.bincount(r_o, weights=w_o, minlength=n_v)]),
             (
@@ -1020,6 +1119,50 @@ def _tutte_init_positive_cot(
         ),
         shape=(n_v, n_v),
     )
+
+
+def _build_edge_graph_csr(v3d: np.ndarray, faces: np.ndarray) -> sp.csr_matrix:
+    """Build symmetric CSR adjacency graph weighted by Euclidean 3D edge lengths."""
+    n_v = len(v3d)
+    edges = igl.edges(faces)
+    elen = np.linalg.norm(v3d[edges[:, 0]] - v3d[edges[:, 1]], axis=1)
+    return sp.csr_matrix(
+        (
+            np.concatenate([elen, elen]),
+            (
+                np.concatenate([edges[:, 0], edges[:, 1]]),
+                np.concatenate([edges[:, 1], edges[:, 0]]),
+            ),
+        ),
+        shape=(n_v, n_v),
+    )
+
+
+def _degree_balanced_weights(
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ed: np.ndarray,
+    n_v: int,
+    orig_area: float,
+    scale_mult: float = 1.0,
+) -> np.ndarray:
+    """Compute dimensionless degree-balanced geodesic spring weights."""
+    deg = np.bincount(eu, minlength=n_v) + np.bincount(ev, minlength=n_v)
+    mdeg = float(np.mean(deg))
+    ew = 0.5 * (mdeg / np.maximum(deg[eu], 1) + mdeg / np.maximum(deg[ev], 1))
+    denom = max(float(np.sum(ew * ed * ed)), 1e-30)
+    return float(scale_mult) * ew * (orig_area / denom)
+
+
+def _tutte_init_positive_cot(
+    v3d: np.ndarray,
+    faces: np.ndarray,
+    bnd: np.ndarray,
+    l_pos: sp.csc_matrix,
+    orig_area: float,
+) -> np.ndarray:
+    """Compute strictly flip-free Tutte initialization from a positive cot Laplacian."""
+    n_v = len(v3d)
     bc = igl.map_vertices_to_circle(v3d, bnd.astype(np.int32))
     mq_t = igl.min_quad_with_fixed_data()
     igl.min_quad_with_fixed_precompute(
@@ -1039,6 +1182,165 @@ def _tutte_init_positive_cot(
     if float(np.median(signed)) < 0.0:
         uv[:, 0] = -uv[:, 0]
     return scale_to_area(uv, faces, orig_area)
+
+
+def _run_smacof_loop(
+    uv: np.ndarray,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ed: np.ndarray,
+    ew: np.ndarray,
+    faces: np.ndarray,
+    m00: np.ndarray,
+    m01: np.ndarray,
+    m11: np.ndarray,
+    w_areas: np.ndarray,
+    l_arap: sp.csc_matrix,
+    lam_arap: float,
+    n_iters: int,
+    anderson_mem: int,
+    cb: Optional[Callable] = None,
+) -> tuple[np.ndarray, float]:
+    """Run Anderson-accelerated coupled k-ring SMACOF + ARAP fixed-point loop."""
+    n_v = len(uv)
+    lw_r = np.concatenate([eu, ev, np.arange(n_v, dtype=np.int32)])
+    lw_col = np.concatenate([ev, eu, np.arange(n_v, dtype=np.int32)])
+    diag_w = np.bincount(eu, weights=ew, minlength=n_v) + np.bincount(
+        ev, weights=ew, minlength=n_v
+    )
+    lw = sp.csc_matrix((np.concatenate([-ew, -ew, diag_w]), (lw_r, lw_col)), (n_v, n_v))
+    hc = (lw + lam_arap * l_arap).tocsc()
+
+    mq = igl.min_quad_with_fixed_data()
+    igl.min_quad_with_fixed_precompute(
+        hc, np.array([0], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq
+    )
+    z1 = np.zeros((1, 2), dtype=np.float64)
+    z0 = np.zeros((0, 2), dtype=np.float64)
+
+    g_hist: list[np.ndarray] = []
+    f_hist: list[np.ndarray] = []
+    max_hist = max(2, int(anderson_mem))
+    e_curr, rhs = smacof_coarse_rhs(
+        uv, eu, ev, ed, ew, faces, m00, m01, m11, w_areas, lam_arap
+    )
+
+    for it in range(n_iters):
+        uv_next = igl.min_quad_with_fixed_solve(mq, -rhs, z1, z0)
+        uv_next -= uv_next.mean(axis=0, keepdims=True)
+        fr = (uv_next - uv).ravel()
+        g_hist.append(uv_next.ravel().copy())
+        f_hist.append(fr.copy())
+        if len(g_hist) > max_hist:
+            g_hist.pop(0)
+            f_hist.pop(0)
+
+        e_next, r_next = smacof_coarse_rhs(
+            uv_next, eu, ev, ed, ew, faces, m00, m01, m11, w_areas, lam_arap
+        )
+        ua = _anderson_extrapolate(g_hist, f_hist, n_v, center=True)
+        if ua is not None:
+            ea, ra = smacof_coarse_rhs(
+                ua, eu, ev, ed, ew, faces, m00, m01, m11, w_areas, lam_arap
+            )
+            if ea < e_next:
+                uv_next, e_next, r_next = ua, ea, ra
+
+        uv, e_curr, rhs = uv_next, e_next, r_next
+        if cb is not None:
+            cb = _emit_snapshot(cb, uv, iteration=it + 1, energy=float(e_curr))
+
+    return uv, float(e_curr)
+
+
+def _run_sobolev_lbfgs(
+    uv: np.ndarray,
+    mq_s: igl.min_quad_with_fixed_data,
+    q_prec: sp.csc_matrix,
+    fg_fn: Callable[[np.ndarray, bool], tuple[float, np.ndarray]],
+    faces: np.ndarray,
+    orig_area: float,
+    n_iters: int,
+    lbfgs_mem: int,
+    cb: Optional[Callable] = None,
+) -> tuple[np.ndarray, float]:
+    """Run flip-free Sobolev-preconditioned L-BFGS with Armijo backtracking."""
+    z0 = np.zeros((0, 2), dtype=np.float64)
+    eps_area = 1e-16 * max(orig_area, 1e-30)
+    f_val, grad = fg_fn(uv, True)
+    s_list: list[np.ndarray] = []
+    y_list: list[np.ndarray] = []
+    rho_list: list[float] = []
+    gamma_bb = 1.0
+
+    for it in range(n_iters):
+        q = grad.copy()
+        alphas: list[float] = []
+        for s_i, y_i, rho_i in zip(
+            reversed(s_list), reversed(y_list), reversed(rho_list)
+        ):
+            a_i = rho_i * float(np.sum(s_i * q))
+            alphas.append(a_i)
+            q -= a_i * y_i
+        alphas.reverse()
+
+        z = gamma_bb * igl.min_quad_with_fixed_solve(mq_s, -q, z0, z0)
+        for s_i, y_i, rho_i, a_i in zip(s_list, y_list, rho_list, alphas):
+            b_i = rho_i * float(np.sum(y_i * z))
+            z += (a_i - b_i) * s_i
+
+        p = -z
+        gtp = float(np.sum(grad * p))
+        if gtp >= 0.0:
+            s_list.clear()
+            y_list.clear()
+            rho_list.clear()
+            gamma_bb = 1.0
+            p = -igl.min_quad_with_fixed_solve(mq_s, -grad, z0, z0)
+            gtp = float(np.sum(grad * p))
+            if gtp >= 0.0:
+                break
+
+        a_flip = max_flipfree_step(uv, p, faces)
+        alpha = min(1.0, 0.92 * a_flip)
+        accepted = False
+        uv_try = uv
+        f_try = f_val
+        for _ in range(12):
+            cand = uv + alpha * p
+            cf_val, _ = fg_fn(cand, False)
+            if cf_val <= f_val + 1e-4 * alpha * gtp:
+                uv_try = cand
+                f_try = cf_val
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+
+        _, grad_new = fg_fn(uv_try, True)
+        s_vec = uv_try - uv
+        y_vec = grad_new - grad
+        sy = float(np.sum(s_vec * y_vec))
+        if sy > eps_area:
+            s_q_s = float(np.sum(s_vec * q_prec.dot(s_vec)))
+            if s_q_s > eps_area:
+                gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 25.0))
+            if len(s_list) >= lbfgs_mem:
+                s_list.pop(0)
+                y_list.pop(0)
+                rho_list.pop(0)
+            s_list.append(s_vec)
+            y_list.append(y_vec)
+            rho_list.append(1.0 / sy)
+
+        uv = uv_try
+        f_val = f_try
+        grad = grad_new
+        if cb is not None:
+            cb = _emit_snapshot(cb, uv, iteration=it + 1, energy=float(f_val))
+
+    return uv, float(f_val)
 
 
 def _trivial_single_triangle_uv(v3d: np.ndarray, faces: np.ndarray) -> np.ndarray:
@@ -1062,7 +1364,7 @@ def _trivial_single_triangle_uv(v3d: np.ndarray, faces: np.ndarray) -> np.ndarra
 
 
 class RigaFlattener:
-    """Three-stage Rapid Injective Geodesic-ARAP surface flattener.
+    """Multiscale second-order Rapid Injective Geodesic-ARAP surface flattener.
 
     Mirrors :class:`autoflatten.flatten.SurfaceFlattener` lifecycle methods
     (``load_data``, ``run``, ``save_result``) for seamless backend integration.
@@ -1147,7 +1449,7 @@ class RigaFlattener:
             print(f"Original 3D patch surface area: {self.orig_area:.2f}")
 
     def run(self, snapshot_callback: Optional[Callable] = None) -> np.ndarray:
-        """Run the three-stage RIGA flattening optimization."""
+        """Run the multiscale RIGA flattening optimization."""
         if self.faces is None or (
             self.fiducial_vertices is None and self.vertices is None
         ):
@@ -1188,118 +1490,213 @@ class RigaFlattener:
         if bnd is None or len(bnd) < 3:
             raise ValueError("Patch has no valid boundary loop (not disk topology).")
 
-        # Setup & landmarks
-        _, face_hops = _compute_boundary_hops(faces, bnd, n_v)
-        landmarks, geo_dists, mean_elen = _select_geodesic_landmarks(
-            v3d, faces, bnd, cfg
-        )
-        n_lm = len(landmarks)
-        is_lm_idx = np.full(n_v, -1, dtype=np.int32)
-        is_lm_idx[landmarks] = np.arange(n_lm, dtype=np.int32)
-        non_lm = np.flatnonzero(is_lm_idx < 0)
+        n_threads = max(1, min(16, int(numba.get_num_threads())))
+        buf_chunks = np.zeros((n_threads, n_v, 2), dtype=np.float64)
 
         m00, m01, m11, tri_areas = precompute_arap_frames(v3d, faces)
-        rows, cols, vals = build_exact_jacobian_laplacian_coo(
-            faces, m00, m01, m11, tri_areas
+        m_v = np.bincount(
+            faces.ravel(), weights=np.repeat(tri_areas / 3.0, 3), minlength=n_v
         )
-        l_arap_raw = sp.csc_matrix((vals, (rows, cols)), shape=(n_v, n_v))
+        rf, cf, vf = build_exact_jacobian_laplacian_coo(faces, m00, m01, m11, tri_areas)
+        l_arap_f = sp.csc_matrix((vf, (rf, cf)), shape=(n_v, n_v))
+        l_pos_f = _build_positive_cot_laplacian(l_arap_f, n_v, cfg.tutte_min_cot_weight)
 
-        # Tutte initialization
-        uv = _tutte_init_positive_cot(
-            v3d, faces, bnd, l_arap_raw, orig_area, cfg.tutte_min_cot_weight
-        )
-        uv_tutte = uv.copy()
-        n_flipped_init = count_flipped_triangles_np(uv, faces)
-        n_chunks = max(1, min(16, int(numba.get_num_threads())))
-        buf_chunks = np.zeros((n_chunks, n_v, 2), dtype=np.float64)
-
-        cb_init = _wrap_callback(snapshot_callback, "init")
-        cb_init = _emit_snapshot(cb_init, uv, iteration=0, energy=0.0)
+        g_csr_f = _build_edge_graph_csr(v3d, faces)
+        indptr_f = g_csr_f.indptr.astype(np.int32)
+        indices_f = g_csr_f.indices.astype(np.int32)
 
         if cfg.verbose:
             print(
                 f"RIGA init: {n_v:,} verts, {len(faces):,} faces, "
-                f"{n_lm} landmarks, flipped={n_flipped_init} "
-                f"({time.perf_counter() - t_start:.2f}s)"
+                f"threads={n_threads} ({time.perf_counter() - t_start:.2f}s)"
             )
 
-        # Stage 1: Exact Schur-complement coupled Geodesic-ARAP + Anderson
-        uv, w_mat1, lg1 = self._run_stage1(
-            uv,
-            faces,
-            l_arap_raw,
-            m00,
-            m01,
-            m11,
-            tri_areas,
-            landmarks,
-            is_lm_idx,
-            non_lm,
-            geo_dists,
-            mean_elen,
-            buf_chunks,
-            cfg,
-            _wrap_callback(snapshot_callback, "stage1_global"),
-        )
-        uv_macro = scale_to_area(uv, faces, orig_area)
-        uv = uv_macro.copy()
+        # Check multiscale coarse-to-fine eligibility and topological disk validity.
+        coarse_data = None
+        if len(faces) > int(cfg.coarse_target_faces * 1.5):
+            coarse_data = self._decimate_coarse_disk(v3d, faces, cfg)
 
-        # Stage 2: Rim-boosted dimensionless-tethered local ARAP + Garanzha untangler
-        uv, mq2, q2_mat, w_areas, mu_m = self._run_stage2(
+        eu_f = ev_f = ed_f = None
+        n_flipped_init = 0
+
+        if coarse_data is not None:
+            u_c, g_c, idx_i = coarse_data
+            uv_c, _, _, _, _ = self._run_coarse_stages(
+                u_c,
+                g_c,
+                idx_i,
+                indptr_f,
+                indices_f,
+                g_csr_f.data,
+                orig_area,
+                n_threads,
+                cfg,
+            )
+
+            # Stage 2: Harmonic positive-cotangent prolongation + soft ARAP + untangle
+            mq_p = igl.min_quad_with_fixed_data()
+            igl.min_quad_with_fixed_precompute(
+                l_pos_f, idx_i.astype(np.int64), sp.csc_matrix((0, n_v)), True, mq_p
+            )
+            uv = igl.min_quad_with_fixed_solve(
+                mq_p,
+                np.zeros((n_v, 2), dtype=np.float64),
+                np.ascontiguousarray(uv_c, dtype=np.float64),
+                np.zeros((0, 2), dtype=np.float64),
+            )
+            n_flipped_init = count_flipped_triangles_np(uv, faces)
+            cb_init = _wrap_callback(snapshot_callback, "init")
+            _emit_snapshot(cb_init, uv, iteration=0, energy=0.0)
+
+            uv = self._run_stage2_relax(
+                uv,
+                faces,
+                l_arap_f,
+                m00,
+                m01,
+                m11,
+                tri_areas,
+                m_v,
+                orig_area,
+                buf_chunks,
+                cfg,
+                _wrap_callback(snapshot_callback, "stage2_local"),
+            )
+            uv = untangle_garanzha_all(
+                uv,
+                faces,
+                m00,
+                m01,
+                m11,
+                tri_areas,
+                max_passes=cfg.untangle_max_passes,
+            )
+            cb_unt = _wrap_callback(snapshot_callback, "untangle")
+            _emit_snapshot(cb_unt, uv, iteration=0, energy=0.0)
+        else:
+            # Direct-mesh path for small synthetic meshes or non-disk coarse fallback
+            uv = _tutte_init_positive_cot(v3d, faces, bnd, l_pos_f, orig_area)
+            uv_tutte = uv.copy()
+            n_flipped_init = count_flipped_triangles_np(uv, faces)
+            cb_init = _wrap_callback(snapshot_callback, "init")
+            _emit_snapshot(cb_init, uv, iteration=0, energy=0.0)
+
+            eu_f, ev_f, ed_f = build_kring_fast(
+                indptr_f,
+                indices_f,
+                g_csr_f.data,
+                int(cfg.fine_k_ring),
+                float(cfg.graph_distance_correction),
+                n_threads,
+            )
+            ew_base = _degree_balanced_weights(eu_f, ev_f, ed_f, n_v, orig_area, 1.0)
+            uv, e_s1 = _run_smacof_loop(
+                uv,
+                eu_f,
+                ev_f,
+                ed_f,
+                ew_base,
+                faces,
+                m00,
+                m01,
+                m11,
+                tri_areas,
+                l_arap_f,
+                float(cfg.coarse_arap_weight),
+                min(int(cfg.coarse_smacof_iters), 80),
+                cfg.anderson_memory,
+                _wrap_callback(snapshot_callback, "stage1_global"),
+            )
+            if cfg.verbose:
+                print(f"  Stage 1 (Direct k-ring SMACOF): E={e_s1:.4f}")
+
+            uv = untangle_garanzha_all(
+                uv,
+                faces,
+                m00,
+                m01,
+                m11,
+                tri_areas,
+                max_passes=cfg.untangle_max_passes,
+                uv_fallback=uv_tutte,
+            )
+            cb_unt = _wrap_callback(snapshot_callback, "untangle")
+            _emit_snapshot(cb_unt, uv, iteration=0, energy=0.0)
+
+        # Stage 3: Untethered fine k-ring geodesic + equiareal flip-free Sobolev L-BFGS
+        if eu_f is None or ev_f is None or ed_f is None:
+            eu_f, ev_f, ed_f = build_kring_fast(
+                indptr_f,
+                indices_f,
+                g_csr_f.data,
+                int(cfg.fine_k_ring),
+                float(cfg.graph_distance_correction),
+                n_threads,
+            )
+        ew_f = _degree_balanced_weights(
+            eu_f, ev_f, ed_f, n_v, orig_area, float(cfg.stage3_ring_weight)
+        )
+        q_prec = (
+            l_pos_f + sp.diags((0.4 / max(orig_area, 1e-30)) * m_v, format="csc")
+        ).tocsc()
+        mq_s = igl.min_quad_with_fixed_data()
+        igl.min_quad_with_fixed_precompute(
+            q_prec, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq_s
+        )
+        uv, e_s3 = _run_sobolev_lbfgs(
             uv,
-            uv_macro,
+            mq_s,
+            q_prec,
+            lambda u_in, wg: fine_coupled_fg(
+                u_in,
+                eu_f,
+                ev_f,
+                ed_f,
+                ew_f,
+                float(cfg.stage3_stiff_beta),
+                faces,
+                m00,
+                m01,
+                m11,
+                tri_areas,
+                float(cfg.stage3_arap_weight),
+                float(cfg.stage3_area_weight),
+                float(cfg.stage3_symdir_weight),
+                buf_chunks,
+                wg,
+            ),
             faces,
-            face_hops,
             orig_area,
-            m00,
-            m01,
-            m11,
-            tri_areas,
-            buf_chunks,
-            cfg,
-            _wrap_callback(snapshot_callback, "stage2_local"),
-        )
-
-        uv = untangle_garanzha_all(
-            uv,
-            faces,
-            m00,
-            m01,
-            m11,
-            tri_areas,
-            max_passes=cfg.untangle_max_passes,
-            uv_fallback=uv_tutte,
-        )
-        cb_unt = _wrap_callback(snapshot_callback, "untangle")
-        _emit_snapshot(cb_unt, uv, iteration=0, energy=0.0)
-
-        # Stage 3: Reused-factor flip-free Sobolev L-BFGS Power-2 Symmetric Dirichlet
-        uv = self._run_stage3(
-            uv,
-            uv_macro,
-            faces,
-            m00,
-            m01,
-            m11,
-            w_areas,
-            mu_m,
-            mq2,
-            q2_mat,
-            buf_chunks,
-            cfg,
+            int(cfg.stage3_iters),
+            int(cfg.lbfgs_memory),
             _wrap_callback(snapshot_callback, "stage3_polish"),
         )
+        if cfg.verbose:
+            print(f"  Stage 3 (Untethered Sobolev Equiareal L-BFGS): E={e_s3:.4f}")
 
         n_flipped_final = count_flipped_triangles_np(uv, faces)
 
-        # Proper SO(2) alignment + exact landmark geodesic optimal scale
+        # Proper SO(2) alignment + fine k-ring geodesic optimal scale
         if cfg.align_orientation:
             uv = align_to_freesurfer_orientation_ccw(uv, ref_verts, faces)
             if cfg.verbose:
                 print("Aligned output to FreeSurfer-projection orientation (CCW)")
 
-        uv, mean_pct_error = self._apply_geodesic_scale_and_score(
-            uv, geo_dists, landmarks, mean_elen, cfg
+        d2_k = np.hypot(uv[eu_f, 0] - uv[ev_f, 0], uv[eu_f, 1] - uv[ev_f, 1])
+        if cfg.distance_optimal_scale and len(ed_f) > 0:
+            s_opt = _optimal_scale_grid(d2_k, ed_f)
+            if np.isfinite(s_opt) and s_opt > 0.0 and s_opt != 1.0:
+                centroid = uv.mean(axis=0, keepdims=True)
+                uv = (uv - centroid) * s_opt + centroid
+                d2_k = d2_k * s_opt
+            if cfg.verbose:
+                print(f"Distance-optimal output scale: x{s_opt:.4f}")
+
+        total_d3 = float(np.sum(ed_f))
+        mean_pct_error = (
+            100.0 * float(np.sum(np.abs(d2_k - ed_f))) / total_d3
+            if total_d3 > 0.0
+            else 0.0
         )
 
         if cfg.verbose:
@@ -1312,399 +1709,235 @@ class RigaFlattener:
 
         return uv
 
-    def _run_stage1(
-        self,
-        uv: np.ndarray,
-        faces: np.ndarray,
-        l_arap_raw: sp.csc_matrix,
-        m00: np.ndarray,
-        m01: np.ndarray,
-        m11: np.ndarray,
-        tri_areas: np.ndarray,
-        landmarks: np.ndarray,
-        is_lm_idx: np.ndarray,
-        non_lm: np.ndarray,
-        geo_dists: np.ndarray,
-        mean_elen: float,
-        buf_chunks: np.ndarray,
-        cfg: RigaConfig,
-        cb: Optional[Callable],
-    ) -> tuple[np.ndarray, np.ndarray, float]:
-        n_v = len(uv)
-        n_lm = len(landmarks)
-        gd_f64 = np.maximum(geo_dists.astype(np.float64), 2.0 * mean_elen)
-        w_mat1 = 1.0 / gd_f64
-        for li in range(n_lm):
-            w_mat1[li, landmarks[li]] = 0.0
-        w_ss = 0.5 * (w_mat1[:, landmarks] + w_mat1[:, landmarks].T)
-        np.fill_diagonal(w_ss, 0.0)
-        w_mat1[:, landmarks] = w_ss
-
-        mean_lm_weight = max(float(np.mean(np.sum(w_mat1[:, non_lm], axis=0))), 1e-12)
-        lg1 = float(cfg.stage1_geo_ratio) / mean_lm_weight
-
-        dg = np.zeros(n_v, dtype=np.float64)
-        dg[non_lm] = np.sum(w_mat1[:, non_lm], axis=0)
-        dg[landmarks] = np.sum(w_mat1[:, non_lm], axis=1) + np.sum(w_ss, axis=1)
-
-        a_tilde = (l_arap_raw + sp.diags(lg1 * dg, format="csc")).tocsc()
-        mq1 = igl.min_quad_with_fixed_data()
-        igl.min_quad_with_fixed_precompute(
-            a_tilde, landmarks.astype(np.int64), sp.csc_matrix((0, n_v)), True, mq1
+    @staticmethod
+    def _decimate_coarse_disk(
+        v3d: np.ndarray, faces: np.ndarray, cfg: RigaConfig
+    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Decimate patch and verify disk topology for coarse multiscale stage."""
+        u_c, g_c, _, idx_i = igl.decimate(
+            np.asfortranarray(v3d),
+            np.asfortranarray(faces.astype(np.int32)),
+            int(cfg.coarse_target_faces),
         )
-
-        l_is = a_tilde[non_lm, :][:, landmarks].toarray() - lg1 * w_mat1[:, non_lm].T
-        l_ss = a_tilde[landmarks, :][:, landmarks].toarray() - lg1 * w_ss
-        # Small gauge anchor breaks global translation nullspace cleanly on Schur block.
-        l_ss[0, 0] += 1.0
-
-        b_prep = np.zeros((n_v, n_lm), dtype=np.float64)
-        b_prep[non_lm, :] = -l_is
-        z_mat = igl.min_quad_with_fixed_solve(
-            mq1,
-            np.ascontiguousarray(b_prep),
-            np.zeros((n_lm, n_lm), dtype=np.float64),
-            np.zeros((0, n_lm), dtype=np.float64),
-        )[non_lm, :]
-        schur = l_ss - l_is.T @ z_mat
-        sc = la.cho_factor(0.5 * (schur + schur.T))
-
-        zero_k2 = np.zeros((n_lm, 2), dtype=np.float64)
-        zero_02 = np.zeros((0, 2), dtype=np.float64)
-
-        def _solve1(rhs: np.ndarray) -> np.ndarray:
-            b_rhs = np.zeros((n_v, 2), dtype=np.float64)
-            b_rhs[non_lm, :] = -rhs[non_lm, :]
-            y_i = igl.min_quad_with_fixed_solve(mq1, b_rhs, zero_k2, zero_02)[non_lm, :]
-            u_s = la.cho_solve(sc, rhs[landmarks, :] - l_is.T @ y_i)
-            uo = np.empty((n_v, 2), dtype=np.float64)
-            uo[landmarks, :] = u_s
-            uo[non_lm, :] = y_i - z_mat @ u_s
-            uo -= uo.mean(axis=0, keepdims=True)
-            return uo
-
-        e_curr, rhs = compute_mm_rhs_parallel(
-            uv,
-            faces,
-            m00,
-            m01,
-            m11,
-            tri_areas,
-            landmarks,
-            is_lm_idx,
-            geo_dists,
-            w_mat1,
-            lg1,
-            buf_chunks,
+        u_c, g_c, c1 = remove_small_components(
+            u_c, g_c, max_small_component_size=50, warn_medium_threshold=500
         )
-        g_hist: list[np.ndarray] = []
-        f_hist: list[np.ndarray] = []
-        max_hist = max(2, int(cfg.anderson_memory) + 1)
+        idx_i = idx_i[c1]
+        u_c, g_c, c2 = remove_isolated_vertices(u_c, g_c)
+        idx_i = idx_i[c2]
+        g_c = np.ascontiguousarray(g_c, dtype=np.int64)
 
-        for it in range(cfg.stage1_iters):
-            uv_mm = _solve1(rhs)
-            fr = uv_mm - uv
-            g_hist.append(uv_mm.ravel().copy())
-            f_hist.append(fr.ravel().copy())
-            if len(g_hist) > max_hist:
-                g_hist.pop(0)
-                f_hist.pop(0)
+        if len(g_c) < 4 or len(u_c) < 4:
+            return None
+        n_loops, _ = count_boundary_loops(g_c)
+        if n_loops != 1:
+            return None
+        bnd_c = igl.boundary_loop(g_c)
+        if bnd_c is None or len(bnd_c) < 3:
+            return None
+        euler = len(u_c) - len(igl.edges(g_c)) + len(g_c)
+        if euler != 1:
+            return None
+        return u_c, g_c, idx_i
 
-            uv_next = uv_mm
-            e_next, r_next = compute_mm_rhs_parallel(
-                uv_mm,
-                faces,
-                m00,
-                m01,
-                m11,
-                tri_areas,
-                landmarks,
-                is_lm_idx,
-                geo_dists,
-                w_mat1,
-                lg1,
-                buf_chunks,
-            )
-            ua = _anderson_extrapolate(g_hist, f_hist, n_v, center=True)
-            if ua is not None:
-                ea2, ra2 = compute_mm_rhs_parallel(
-                    ua,
-                    faces,
-                    m00,
-                    m01,
-                    m11,
-                    tri_areas,
-                    landmarks,
-                    is_lm_idx,
-                    geo_dists,
-                    w_mat1,
-                    lg1,
-                    buf_chunks,
-                )
-                if ea2 < e_next:
-                    uv_next, e_next, r_next = ua, ea2, ra2
-
-            uv, e_curr, rhs = uv_next, e_next, r_next
-            cb = _emit_snapshot(cb, uv, iteration=it + 1, energy=float(e_curr))
-
-        if cfg.verbose:
-            print(f"  Stage 1 (Global Schur Geodesic-ARAP): E={e_curr:.4f}")
-        return uv, w_mat1, lg1
-
-    def _run_stage2(
+    def _run_coarse_stages(
         self,
-        uv: np.ndarray,
-        uv_macro: np.ndarray,
-        faces: np.ndarray,
-        face_hops: np.ndarray,
+        u_c: np.ndarray,
+        g_c: np.ndarray,
+        idx_i: np.ndarray,
+        indptr_f: np.ndarray,
+        indices_f: np.ndarray,
+        elen_f_data: np.ndarray,
         orig_area: float,
+        n_threads: int,
+        cfg: RigaConfig,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run Stage 1a (Coarse SMACOF) and Stage 1b (Guarded Coarse L-BFGS)."""
+        n_vc = len(u_c)
+        m00_c, m01_c, m11_c, areas_c = precompute_arap_frames(u_c, g_c)
+        rc, cc, vc = build_exact_jacobian_laplacian_coo(
+            g_c, m00_c, m01_c, m11_c, areas_c
+        )
+        l_arap_c0 = sp.csc_matrix((vc, (rc, cc)), shape=(n_vc, n_vc))
+        l_pos_c = _build_positive_cot_laplacian(
+            l_arap_c0, n_vc, cfg.tutte_min_cot_weight
+        )
+        bnd_c = igl.boundary_loop(g_c)
+        uv_c = _tutte_init_positive_cot(u_c, g_c, bnd_c, l_pos_c, orig_area)
+
+        g_csr_c = _build_edge_graph_csr(u_c, g_c)
+        eu_c0, ev_c0, ed_c_approx = build_kring_fast(
+            g_csr_c.indptr.astype(np.int32),
+            g_csr_c.indices.astype(np.int32),
+            g_csr_c.data,
+            int(cfg.coarse_k_ring),
+            float(cfg.coarse_graph_distance_correction),
+            n_threads,
+        )
+        c_csr = sp.csr_matrix(
+            (np.arange(len(eu_c0), dtype=np.int32), (eu_c0, ev_c0)),
+            shape=(n_vc, n_vc),
+        )
+        max_d = (
+            float(np.max(ed_c_approx)) * 2.2 * float(cfg.graph_distance_correction)
+            if len(ed_c_approx) > 0
+            else 0.0
+        )
+        ed_exact = exact_fine_dijkstra_for_coarse_pairs(
+            indptr_f,
+            indices_f,
+            elen_f_data,
+            idx_i.astype(np.int32),
+            c_csr.indptr.astype(np.int32),
+            c_csr.indices.astype(np.int32),
+            max_d,
+            float(cfg.graph_distance_correction),
+            n_threads,
+        )
+        eu_c = np.repeat(np.arange(n_vc, dtype=np.int32), np.diff(c_csr.indptr))
+        ev_c = c_csr.indices.astype(np.int32)
+        asc = np.sqrt(orig_area / max(float(np.sum(areas_c)), 1e-30))
+        ed_c = np.where(ed_exact > 0.0, ed_exact, ed_c_approx[c_csr.data] * asc)
+
+        ew_c = _degree_balanced_weights(eu_c, ev_c, ed_c, n_vc, orig_area, 1.0)
+        m00_cs = m00_c / asc
+        m01_cs = m01_c / asc
+        m11_cs = m11_c / asc
+        areas_cs = areas_c * (asc * asc)
+        rcs, ccs, vcs = build_exact_jacobian_laplacian_coo(
+            g_c, m00_cs, m01_cs, m11_cs, areas_cs
+        )
+        l_arap_cs = sp.csc_matrix((vcs, (rcs, ccs)), shape=(n_vc, n_vc))
+
+        uv_c, e_s1a = _run_smacof_loop(
+            uv_c,
+            eu_c,
+            ev_c,
+            ed_c,
+            ew_c,
+            g_c,
+            m00_cs,
+            m01_cs,
+            m11_cs,
+            areas_cs,
+            l_arap_cs,
+            float(cfg.coarse_arap_weight),
+            int(cfg.coarse_smacof_iters),
+            int(cfg.anderson_memory),
+        )
+        if cfg.verbose:
+            print(
+                f"  Stage 1a (Coarse Exact-Geodesic SMACOF, {n_vc:,}v): E={e_s1a:.4f}"
+            )
+
+        # Stage 1b: Guarded Coarse Equiareal Sobolev L-BFGS (local-only untangle)
+        uv_c_unt = untangle_garanzha_all(
+            uv_c,
+            g_c,
+            m00_cs,
+            m01_cs,
+            m11_cs,
+            areas_cs,
+            max_passes=3,
+            local_only=True,
+        )
+        disp_rms = float(np.sqrt(np.mean(np.sum((uv_c_unt - uv_c) ** 2, axis=1))))
+        if count_flipped_triangles_np(uv_c_unt, g_c) == 0 and disp_rms < 0.04 * np.sqrt(
+            orig_area
+        ):
+            uv_c = uv_c_unt
+            l_pos_cs = _build_positive_cot_laplacian(
+                l_arap_cs, n_vc, cfg.tutte_min_cot_weight
+            )
+            mc_v = np.bincount(
+                g_c.ravel(), weights=np.repeat(areas_cs / 3.0, 3), minlength=n_vc
+            )
+            qc_prec = (
+                l_pos_cs + sp.diags((0.25 / max(orig_area, 1e-30)) * mc_v, format="csc")
+            ).tocsc()
+            mq_cs = igl.min_quad_with_fixed_data()
+            igl.min_quad_with_fixed_precompute(
+                qc_prec,
+                np.array([], dtype=np.int64),
+                sp.csc_matrix((0, n_vc)),
+                True,
+                mq_cs,
+            )
+            nt_c = max(1, min(4, n_threads))
+            buf_cc = np.zeros((nt_c, n_vc, 2), dtype=np.float64)
+            ew_c_s1b = float(cfg.coarse_polish_ring_weight) * ew_c
+            uv_c, e_s1b = _run_sobolev_lbfgs(
+                uv_c,
+                mq_cs,
+                qc_prec,
+                lambda u_in, wg: fine_coupled_fg(
+                    u_in,
+                    eu_c,
+                    ev_c,
+                    ed_c,
+                    ew_c_s1b,
+                    float(cfg.coarse_polish_stiff_beta),
+                    g_c,
+                    m00_cs,
+                    m01_cs,
+                    m11_cs,
+                    areas_cs,
+                    float(cfg.coarse_polish_arap_weight),
+                    float(cfg.coarse_polish_area_weight),
+                    float(cfg.coarse_polish_symdir_weight),
+                    buf_cc,
+                    wg,
+                ),
+                g_c,
+                orig_area,
+                int(cfg.coarse_polish_iters),
+                max(int(cfg.lbfgs_memory), 10),
+            )
+            if cfg.verbose:
+                print(f"  Stage 1b (Coarse Equiareal Sobolev L-BFGS): E={e_s1b:.4f}")
+
+        return uv_c, m00_cs, m01_cs, m11_cs, areas_cs
+
+    def _run_stage2_relax(
+        self,
+        uv: np.ndarray,
+        faces: np.ndarray,
+        l_arap_f: sp.csc_matrix,
         m00: np.ndarray,
         m01: np.ndarray,
         m11: np.ndarray,
         tri_areas: np.ndarray,
+        m_v: np.ndarray,
+        orig_area: float,
         buf_chunks: np.ndarray,
         cfg: RigaConfig,
         cb: Optional[Callable],
-    ) -> tuple[
-        np.ndarray, igl.min_quad_with_fixed_data, sp.csc_matrix, np.ndarray, np.ndarray
-    ]:
+    ) -> np.ndarray:
+        """Relax prolonged pin tent-poles with lightly tethered local ARAP solves."""
         n_v = len(uv)
-        rim_boost = 1.0 + float(cfg.rim_boost_amplitude) * np.exp(
-            -face_hops / max(float(cfg.rim_boost_decay_hops), 1e-6)
-        )
-        w_areas = tri_areas * rim_boost
-        rows2, cols2, vals2 = build_exact_jacobian_laplacian_coo(
-            faces, m00, m01, m11, w_areas
-        )
-        l_arap_w = sp.csc_matrix((vals2, (rows2, cols2)), shape=(n_v, n_v))
-        m_v = np.bincount(
-            faces.ravel(), weights=np.repeat(tri_areas / 3.0, 3), minlength=n_v
-        )
-        mu_t = float(cfg.stage2_tether_weight) / max(orig_area, 1e-12)
-        mu_m = mu_t * m_v
-        q2 = (l_arap_w + sp.diags(mu_m, format="csc")).tocsc()
-        mq2 = igl.min_quad_with_fixed_data()
+        mu_soft = (float(cfg.prolong_tether_weight) / max(orig_area, 1e-30)) * m_v
+        q_s2 = (l_arap_f + sp.diags(mu_soft, format="csc")).tocsc()
+        mq_s2 = igl.min_quad_with_fixed_data()
         igl.min_quad_with_fixed_precompute(
-            q2, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq2
+            q_s2, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq_s2
         )
-
-        empty_f = np.zeros((0, 2), dtype=np.float64)
-        g_hist: list[np.ndarray] = []
-        f_hist: list[np.ndarray] = []
-        max_hist = max(2, int(cfg.anderson_memory))
+        z0 = np.zeros((0, 2), dtype=np.float64)
+        uv_anchor = uv.copy()
         e_curr = 0.0
-
-        for it in range(cfg.stage2_iters):
+        for it in range(int(cfg.prolong_arap_iters)):
             e_curr, r2 = compute_arap_rhs_parallel(
-                uv, faces, m00, m01, m11, w_areas, mu_m, uv_macro, buf_chunks
+                uv, faces, m00, m01, m11, tri_areas, mu_soft, uv_anchor, buf_chunks
             )
-            uv_mm = igl.min_quad_with_fixed_solve(mq2, -r2, empty_f, empty_f)
-            fr = uv_mm - uv
-            g_hist.append(uv_mm.ravel().copy())
-            f_hist.append(fr.ravel().copy())
-            if len(g_hist) > max_hist:
-                g_hist.pop(0)
-                f_hist.pop(0)
-
-            uv_next = uv_mm
-            ua = _anderson_extrapolate(g_hist, f_hist, n_v, center=False)
-            if ua is not None:
-                en, _ = compute_arap_rhs_parallel(
-                    uv_mm, faces, m00, m01, m11, w_areas, mu_m, uv_macro, buf_chunks
-                )
-                ea2, _ = compute_arap_rhs_parallel(
-                    ua, faces, m00, m01, m11, w_areas, mu_m, uv_macro, buf_chunks
-                )
-                if ea2 < en:
-                    uv_next = ua
-            uv = uv_next
+            uv = igl.min_quad_with_fixed_solve(mq_s2, -r2, z0, z0)
             cb = _emit_snapshot(cb, uv, iteration=it + 1, energy=float(e_curr))
 
         if cfg.verbose:
             n_flips_pre = count_flipped_triangles_np(uv, faces)
             print(
-                f"  Stage 2 (Rim-Balanced ARAP): E={e_curr:.4f}, "
+                f"  Stage 2 (Prolong + Soft ARAP): E={e_curr:.4f}, "
                 f"flips_before_untangle={n_flips_pre}"
             )
-        return uv, mq2, q2, w_areas, mu_m
-
-    def _run_stage3(
-        self,
-        uv: np.ndarray,
-        uv_macro: np.ndarray,
-        faces: np.ndarray,
-        m00: np.ndarray,
-        m01: np.ndarray,
-        m11: np.ndarray,
-        w_areas: np.ndarray,
-        mu_m: np.ndarray,
-        mq2: igl.min_quad_with_fixed_data,
-        q2_mat: sp.csc_matrix,
-        buf_chunks: np.ndarray,
-        cfg: RigaConfig,
-        cb: Optional[Callable],
-    ) -> np.ndarray:
-        c_sd = float(cfg.stage3_symdir_weight)
-        c_sd2 = float(cfg.stage3_symdir_quad_weight)
-        empty_f = np.zeros((0, 2), dtype=np.float64)
-
-        f_val, grad = polish_symdir_fg_parallel(
-            uv,
-            faces,
-            m00,
-            m01,
-            m11,
-            w_areas,
-            c_sd,
-            c_sd2,
-            mu_m,
-            uv_macro,
-            buf_chunks,
-            True,
-        )
-        s_list: list[np.ndarray] = []
-        y_list: list[np.ndarray] = []
-        rho_list: list[float] = []
-        gamma_bb = 1.0
-
-        for it in range(cfg.stage3_iters):
-            q = grad.copy()
-            alphas: list[float] = []
-            for s_i, y_i, rho_i in zip(
-                reversed(s_list), reversed(y_list), reversed(rho_list)
-            ):
-                a_i = rho_i * float(np.sum(s_i * q))
-                alphas.append(a_i)
-                q -= a_i * y_i
-            alphas.reverse()
-
-            z = gamma_bb * igl.min_quad_with_fixed_solve(mq2, -q, empty_f, empty_f)
-            for s_i, y_i, rho_i, a_i in zip(s_list, y_list, rho_list, alphas):
-                b_i = rho_i * float(np.sum(y_i * z))
-                z += (a_i - b_i) * s_i
-
-            p = -z
-            gtp = float(np.sum(grad * p))
-            if gtp >= 0.0:
-                s_list.clear()
-                y_list.clear()
-                rho_list.clear()
-                gamma_bb = 1.0
-                p = -igl.min_quad_with_fixed_solve(mq2, -grad, empty_f, empty_f)
-                gtp = float(np.sum(grad * p))
-                if gtp >= 0.0:
-                    break
-
-            alpha_flip = max_flipfree_step(uv, p, faces)
-            alpha = min(1.0, 0.9 * alpha_flip)
-            accepted = False
-            uv_try = uv
-            f_try = f_val
-            for _ in range(12):
-                cand = uv + alpha * p
-                cand_f, _ = polish_symdir_fg_parallel(
-                    cand,
-                    faces,
-                    m00,
-                    m01,
-                    m11,
-                    w_areas,
-                    c_sd,
-                    c_sd2,
-                    mu_m,
-                    uv_macro,
-                    buf_chunks,
-                    False,
-                )
-                if cand_f <= f_val + 1e-4 * alpha * gtp:
-                    uv_try = cand
-                    f_try = cand_f
-                    accepted = True
-                    break
-                alpha *= 0.5
-
-            if not accepted:
-                break
-
-            _, grad_new = polish_symdir_fg_parallel(
-                uv_try,
-                faces,
-                m00,
-                m01,
-                m11,
-                w_areas,
-                c_sd,
-                c_sd2,
-                mu_m,
-                uv_macro,
-                buf_chunks,
-                True,
-            )
-            s_vec = uv_try - uv
-            y_vec = grad_new - grad
-            sy = float(np.sum(s_vec * y_vec))
-            if sy > 1e-12:
-                s_q_s = float(np.sum(s_vec * q2_mat.dot(s_vec)))
-                if s_q_s > 1e-12:
-                    gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 10.0))
-                if len(s_list) >= cfg.lbfgs_memory:
-                    s_list.pop(0)
-                    y_list.pop(0)
-                    rho_list.pop(0)
-                s_list.append(s_vec)
-                y_list.append(y_vec)
-                rho_list.append(1.0 / sy)
-
-            uv = uv_try
-            f_val = f_try
-            grad = grad_new
-            cb = _emit_snapshot(cb, uv, iteration=it + 1, energy=float(f_val))
-
-        if cfg.verbose:
-            print(f"  Stage 3 (Flip-Free Sobolev Polish): E={f_val:.4f}")
         return uv
-
-    def _apply_geodesic_scale_and_score(
-        self,
-        uv: np.ndarray,
-        geo_dists: np.ndarray,
-        landmarks: np.ndarray,
-        mean_elen: float,
-        cfg: RigaConfig,
-    ) -> tuple[np.ndarray, float]:
-        d_2d_list = []
-        d_3d_list = []
-        for li in range(len(landmarks)):
-            s = int(landmarks[li])
-            g3s = geo_dists[li].astype(np.float64)
-            mask = (g3s > mean_elen) & (g3s < 1e10)
-            if np.any(mask):
-                d_2d_list.append(
-                    np.hypot(uv[:, 0] - uv[s, 0], uv[:, 1] - uv[s, 1])[mask]
-                )
-                d_3d_list.append(g3s[mask])
-
-        if not d_2d_list:
-            return uv, 0.0
-
-        d2_all = np.concatenate(d_2d_list)
-        d3_all = np.concatenate(d_3d_list)
-        if cfg.distance_optimal_scale:
-            s_opt = _optimal_scale_grid(d2_all, d3_all)
-            if np.isfinite(s_opt) and s_opt > 0.0 and s_opt != 1.0:
-                centroid = uv.mean(axis=0, keepdims=True)
-                uv = (uv - centroid) * s_opt + centroid
-                d2_all = d2_all * s_opt
-            if cfg.verbose:
-                print(f"Distance-optimal output scale: x{s_opt:.4f}")
-
-        total_d3 = float(np.sum(d3_all))
-        mean_pct_error = (
-            100.0 * float(np.sum(np.abs(d2_all - d3_all))) / total_d3
-            if total_d3 > 0.0
-            else 0.0
-        )
-        return uv, mean_pct_error
 
     @staticmethod
     def _print_final_summary(
