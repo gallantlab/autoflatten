@@ -109,6 +109,16 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
         )
         if subject is not None:
             backend_kwargs["subject"] = subject
+    elif args.backend == "riga":
+        backend_kwargs.update(
+            {
+                "config_path": getattr(args, "riga_config", None),
+                "fast": getattr(args, "fast", False),
+                "n_jobs": n_jobs,
+                "snapshot_path": getattr(args, "save_snapshots", None),
+                "snapshot_every": getattr(args, "snapshot_every", 1),
+            }
+        )
     return backend_kwargs
 
 
@@ -1046,9 +1056,9 @@ def add_backend_args(parser):
     """Add backend selection arguments to a parser."""
     parser.add_argument(
         "--backend",
-        choices=["pyflatten", "freesurfer"],
+        choices=["pyflatten", "riga", "freesurfer"],
         default="pyflatten",
-        help="Flattening backend (default: pyflatten)",
+        help="Flattening backend: 'pyflatten' (default), 'riga' (rapid injective geodesic-ARAP), or 'freesurfer'",
     )
 
 
@@ -1151,6 +1161,16 @@ def add_pyflatten_args(parser):
         default=10,
         help="Save snapshot every N iterations (default: 10). "
         "Only used with --save-snapshots.",
+    )
+
+
+def add_riga_args(parser):
+    """Add RIGA-specific arguments to a parser."""
+    group = parser.add_argument_group("riga options")
+    group.add_argument(
+        "--riga-config",
+        metavar="PATH",
+        help="Path to JSON configuration file for RIGA backend",
     )
 
 
@@ -1272,6 +1292,7 @@ Examples:
     add_projection_args(parser_run)
     add_backend_args(parser_run)
     add_pyflatten_args(parser_run)
+    add_riga_args(parser_run)
     add_freesurfer_args(parser_run)
 
     # 'project' subcommand
@@ -1315,6 +1336,7 @@ Examples:
     )
     add_backend_args(parser_flatten)
     add_pyflatten_args(parser_flatten)
+    add_riga_args(parser_flatten)
     add_freesurfer_args(parser_flatten)
     parser_flatten.set_defaults(func=cmd_flatten)
 

@@ -75,12 +75,21 @@ from .init import (
     scale_to_area,
 )
 
+from .riga import (
+    RigaConfig,
+    RigaFlattener,
+    align_to_freesurfer_orientation_ccw,
+    count_flipped_triangles_np,
+)
+
 __all__ = [
     # Main class
     "SurfaceFlattener",
+    "RigaFlattener",
     "TopologyError",
     # Configuration
     "FlattenConfig",
+    "RigaConfig",
     "CoarseToFineConfig",
     "DistanceOptimalScaleConfig",
     "KRingConfig",
@@ -96,8 +105,10 @@ __all__ = [
     "restore_logging",
     # Mesh utilities
     "count_flipped_triangles",
+    "count_flipped_triangles_np",
     "freesurfer_projection",
     "align_to_freesurfer_orientation",
+    "align_to_freesurfer_orientation_ccw",
     "remove_isolated_vertices",
     "validate_topology",
     # Distance computation

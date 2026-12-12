@@ -1,0 +1,156 @@
+"""RIGA backend (Rapid Injective Geodesic-ARAP flattening).
+
+This module provides the RIGA backend for cortical surface flattening,
+combining exact Schur-complement coupled geodesic-ARAP unfolding,
+Garanzha subpatch untangling, and flip-free Sobolev Symmetric Dirichlet
+polishing on CPU.
+"""
+
+from dataclasses import fields
+from typing import Optional
+
+from .base import FlattenBackend
+from ..flatten.threading import configure_threading
+
+
+def _check_riga_available() -> bool:
+    """Check if RIGA dependencies are available."""
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+    missing = []
+    for module in ["numpy", "scipy", "igl", "numba"]:
+        try:
+            __import__(module)
+        except ImportError as e:
+            missing.append(f"{module}: {e}")
+
+    if missing:
+        logger.debug(f"RIGA dependencies unavailable: {'; '.join(missing)}")
+        return False
+    return True
+
+
+class RigaBackend(FlattenBackend):
+    """RIGA backend for rapid injective cortical surface flattening."""
+
+    @property
+    def name(self) -> str:
+        return "riga"
+
+    def is_available(self) -> bool:
+        """Check if RIGA dependencies are available."""
+        return _check_riga_available()
+
+    def get_install_instructions(self) -> str:
+        return (
+            "RIGA backend requires numpy, scipy, libigl, and numba.\n"
+            "Install with: pip install autoflatten"
+        )
+
+    def flatten(
+        self,
+        patch_path: str,
+        surface_path: str,
+        output_path: str,
+        verbose: bool = True,
+        config_path: Optional[str] = None,
+        fast: bool = False,
+        n_jobs: int = -1,
+        snapshot_path: Optional[str] = None,
+        snapshot_every: int = 1,
+        **kwargs,
+    ) -> str:
+        """Flatten a cortical surface patch using the RIGA solver.
+
+        Parameters
+        ----------
+        patch_path : str
+            Path to the input patch file
+        surface_path : str
+            Path to the base surface file (fiducial or white)
+        output_path : str
+            Path for the output flat patch file
+        verbose : bool
+            Whether to print progress messages
+        config_path : str, optional
+            Path to JSON configuration file for RIGA
+        fast : bool
+            Whether to use the faster ``RigaConfig.fast()`` preset
+        n_jobs : int
+            Number of parallel CPU threads (-1 = all available)
+        snapshot_path : str, optional
+            Path to save intermediate UV snapshots (.npz)
+        snapshot_every : int
+            Snapshot capture interval in iterations
+        **kwargs
+            Optional field overrides for :class:`~autoflatten.flatten.RigaConfig`
+
+        Returns
+        -------
+        str
+            Path to the output flat patch file
+        """
+        configure_threading(n_jobs)
+
+        from ..flatten import (
+            RigaConfig,
+            RigaFlattener,
+            restore_logging,
+            setup_logging,
+        )
+
+        if config_path is not None:
+            config = RigaConfig.from_json_file(config_path)
+        elif fast:
+            config = RigaConfig.fast()
+        else:
+            config = RigaConfig()
+
+        valid_fields = {f.name for f in fields(RigaConfig)}
+        for key, value in kwargs.items():
+            if key in valid_fields and value is not None:
+                setattr(config, key, value)
+
+        config.verbose = verbose
+        config.n_jobs = n_jobs
+
+        original_stdout, log_file = setup_logging(output_path, verbose=verbose)
+        try:
+            if verbose:
+                print("Running riga backend")
+                print(f"  Input patch: {patch_path}")
+                print(f"  Base surface: {surface_path}")
+                print(f"  Output: {output_path}")
+                print(
+                    f"  Preset: {'fast' if fast and config_path is None else 'default'} "
+                    f"(landmarks={config.n_boundary_landmarks}+"
+                    f"{config.n_interior_landmarks})"
+                )
+
+            flattener = RigaFlattener(config)
+            flattener.load_data(patch_path, surface_path)
+
+            snapshot_callback = None
+            collector = None
+            if snapshot_path is not None:
+                from ..animation import SnapshotCollector
+
+                collector = SnapshotCollector(every_n=snapshot_every)
+                snapshot_callback = collector
+
+            uv = flattener.run(snapshot_callback=snapshot_callback)
+            flattener.save_result(uv, output_path)
+
+            if collector is not None and collector.n_snapshots > 0:
+                collector.save(
+                    snapshot_path,
+                    vertices_3d=flattener.vertices,
+                    faces=flattener.faces,
+                    orig_indices=flattener.orig_indices,
+                )
+
+            return output_path
+        finally:
+            restore_logging(original_stdout, log_file)
