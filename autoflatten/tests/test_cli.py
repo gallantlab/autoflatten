@@ -480,6 +480,29 @@ class TestMainFunction:
                 assert args.flat_patch == str(flat_patch)
                 assert args.subject_dir == "/path/to/subject/surf"
                 assert args.output == "/tmp/output.png"
+                assert args.linear_hist is False
+
+    def test_plot_flatmap_linear_hist_flag_forwarded(self, tmp_path):
+        """plot-flatmap --linear-hist should pass log_hist=False to plot_patch."""
+        subject_dir = tmp_path / "sub-01"
+        surf_dir = subject_dir / "surf"
+        surf_dir.mkdir(parents=True)
+        patch_file = surf_dir / "lh.flat.patch.3d"
+        patch_file.touch()
+        (surf_dir / "lh.inflated").touch()
+
+        with patch.object(
+            sys,
+            "argv",
+            ["autoflatten", "plot-flatmap", str(patch_file), "--linear-hist"],
+        ):
+            with patch(
+                "autoflatten.cli.plot_patch", return_value=str(tmp_path / "out.png")
+            ) as mock_plot_patch:
+                result = main()
+                assert result == 0
+                mock_plot_patch.assert_called_once()
+                assert mock_plot_patch.call_args.kwargs["log_hist"] is False
 
     def test_plot_projection_subcommand_requires_patch(self):
         """plot-projection subcommand should require patch argument."""
