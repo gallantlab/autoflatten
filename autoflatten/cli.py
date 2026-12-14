@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -57,6 +58,7 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
     dict
         Keyword arguments for the backend.
     """
+    explicit_n_jobs = n_jobs
     if n_jobs is None:
         n_jobs = args.n_cores
 
@@ -87,7 +89,9 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
                 "cache_distances": args.debug_save_distances,
                 "print_every": args.print_every,
                 "snapshot_path": args.save_snapshots,
-                "snapshot_every": args.snapshot_every,
+                "snapshot_every": (
+                    args.snapshot_every if args.snapshot_every is not None else 10
+                ),
                 "coarse_to_fine": args.coarse_to_fine,
                 "fast": args.fast,
             }
@@ -110,13 +114,47 @@ def _build_backend_kwargs(args, n_jobs=None, subject=None):
         if subject is not None:
             backend_kwargs["subject"] = subject
     elif args.backend == "riga":
+        ignored_flags = []
+        for attr, flag in (
+            ("k_ring", "--k-ring"),
+            ("n_neighbors", "--n-neighbors"),
+            ("init_method", "--init"),
+            ("neg_area", "--neg-area"),
+            ("coarse_to_fine", "--coarse-to-fine"),
+            ("print_every", "--print-every"),
+            ("skip_phase", "--skip-phase"),
+            ("skip_spring_smoothing", "--skip-spring-smoothing"),
+            ("skip_neg_area", "--skip-neg-area"),
+            ("pyflatten_config", "--pyflatten-config"),
+            ("debug_save_distances", "--debug-save-distances"),
+        ):
+            val = getattr(args, attr, None)
+            if val:
+                ignored_flags.append(flag)
+        if ignored_flags:
+            warnings.warn(
+                f"Ignoring pyflatten-only flag(s) with --backend riga: "
+                f"{', '.join(ignored_flags)}. Use --riga-config for RIGA options.",
+                UserWarning,
+                stacklevel=2,
+            )
+        snap_every = getattr(args, "snapshot_every", None)
+        if explicit_n_jobs is not None:
+            riga_n_jobs = explicit_n_jobs
+        elif (
+            getattr(args, "_n_cores_explicit", False) is True
+            or getattr(args, "n_cores", -1) != -1
+        ):
+            riga_n_jobs = args.n_cores
+        else:
+            riga_n_jobs = None
         backend_kwargs.update(
             {
                 "config_path": getattr(args, "riga_config", None),
                 "fast": getattr(args, "fast", False),
-                "n_jobs": n_jobs,
+                "n_jobs": riga_n_jobs,
                 "snapshot_path": getattr(args, "save_snapshots", None),
-                "snapshot_every": getattr(args, "snapshot_every", 1),
+                "snapshot_every": snap_every if snap_every is not None else 1,
             }
         )
     return backend_kwargs
@@ -445,7 +483,7 @@ def run_flatten_backend(
     output_path : str
         Path for the output flat patch file
     backend_name : str, optional
-        Backend name ('pyflatten' or 'freesurfer'). If None, uses default.
+        Backend name ('pyflatten', 'riga', or 'freesurfer'). If None, uses default.
     verbose : bool
         Whether to print progress messages
     **backend_kwargs
@@ -670,14 +708,26 @@ def cmd_run_full_pipeline(args):
 
     # Determine cores per hemisphere
     n_cores = args.n_cores
-    if args.parallel and len(hemispheres) > 1 and n_cores > 0:
-        # Split cores between hemispheres when running in parallel
-        n_cores_per_hemi = max(1, n_cores // 2)
-        print(
-            f"Parallel mode: {n_cores} cores split to {n_cores_per_hemi} per hemisphere"
-        )
+    if args.parallel and len(hemispheres) > 1:
+        if n_cores > 0:
+            # Split cores between hemispheres when running in parallel
+            n_cores_per_hemi = max(1, n_cores // 2)
+            print(
+                f"Parallel mode: {n_cores} cores split to {n_cores_per_hemi} per hemisphere"
+            )
+        else:
+            total_cpus = os.cpu_count() or 2
+            n_cores_per_hemi = max(1, total_cpus // len(hemispheres))
+            print(
+                f"Parallel mode: {total_cpus} detected cores split to "
+                f"{n_cores_per_hemi} per hemisphere"
+            )
     else:
-        n_cores_per_hemi = n_cores
+        n_cores_per_hemi = (
+            n_cores
+            if (getattr(args, "_n_cores_explicit", False) is True or n_cores != -1)
+            else None
+        )
 
     backend_kwargs = _build_backend_kwargs(args, n_jobs=n_cores_per_hemi)
 
@@ -1062,8 +1112,50 @@ def add_backend_args(parser):
     )
 
 
+class _StoreNCoresAction(argparse.Action):
+    """Store --n-cores value while recording explicit CLI specification."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_n_cores_explicit", True)
+
+
+def _add_shared_flatten_args(parser):
+    """Add backend-agnostic flattening options shared by pyflatten and riga."""
+    if getattr(parser, "_has_shared_flatten_args", False):
+        return
+    parser._has_shared_flatten_args = True
+    group = parser.add_argument_group("flattening options (pyflatten & riga)")
+    group.add_argument(
+        "--fast",
+        action="store_true",
+        help="Speed preset (pyflatten robust_fast or RIGA fast preset)",
+    )
+    group.add_argument(
+        "--n-cores",
+        type=int,
+        default=-1,
+        action=_StoreNCoresAction,
+        help="Number of CPU cores to use (-1 = all cores). "
+        "When combined with --parallel, cores are split between hemispheres.",
+    )
+    group.add_argument(
+        "--save-snapshots",
+        metavar="PATH",
+        help="Save intermediate UV snapshots to .npz file for animation",
+    )
+    group.add_argument(
+        "--snapshot-every",
+        type=int,
+        default=None,
+        help="Save snapshot every N iterations (default: 10 for pyflatten, 1 for riga). "
+        "Only used with --save-snapshots.",
+    )
+
+
 def add_pyflatten_args(parser):
     """Add pyflatten-specific arguments to a parser."""
+    _add_shared_flatten_args(parser)
     group = parser.add_argument_group("pyflatten options")
     group.add_argument(
         "--k-ring",
@@ -1092,12 +1184,6 @@ def add_pyflatten_args(parser):
         action="store_true",
         help="Run the initial negative-area-removal phase (off by default; only "
         "useful with --init freesurfer)",
-    )
-    group.add_argument(
-        "--fast",
-        action="store_true",
-        help="Speed preset (robust_fast): 6 neighbors/ring and 7 line-search "
-        "points (~3x faster, slightly higher distortion)",
     )
     group.add_argument(
         "--coarse-to-fine",
@@ -1139,33 +1225,15 @@ def add_pyflatten_args(parser):
         help="Path to JSON configuration file for pyflatten",
     )
     group.add_argument(
-        "--n-cores",
-        type=int,
-        default=-1,
-        help="Number of CPU cores to use (-1 = all cores). "
-        "When combined with --parallel, cores are split between hemispheres.",
-    )
-    group.add_argument(
         "--debug-save-distances",
         action="store_true",
         help="Save k-ring distances to cache file for debugging",
-    )
-    group.add_argument(
-        "--save-snapshots",
-        metavar="PATH",
-        help="Save intermediate UV snapshots to .npz file for animation",
-    )
-    group.add_argument(
-        "--snapshot-every",
-        type=int,
-        default=10,
-        help="Save snapshot every N iterations (default: 10). "
-        "Only used with --save-snapshots.",
     )
 
 
 def add_riga_args(parser):
     """Add RIGA-specific arguments to a parser."""
+    _add_shared_flatten_args(parser)
     group = parser.add_argument_group("riga options")
     group.add_argument(
         "--riga-config",
@@ -1267,6 +1335,9 @@ Examples:
 
   # Flatten an existing patch file:
   autoflatten flatten lh.autoflatten.patch.3d
+
+  # Use RIGA multiscale second-order backend:
+  autoflatten /path/to/subjects/sub-01 --backend riga
 
   # Use FreeSurfer backend instead of pyflatten:
   autoflatten /path/to/subjects/sub-01 --backend freesurfer

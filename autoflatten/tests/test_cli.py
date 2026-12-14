@@ -655,3 +655,16 @@ class TestMainFunction:
             "snapshot_path": "/tmp/snaps.npz",
             "snapshot_every": 2,
         }
+
+        # Omitted --n-cores must yield n_jobs=None so --riga-config n_jobs is kept
+        args_default = parser.parse_args(
+            ["--backend", "riga", "--riga-config", "/tmp/riga.json"]
+        )
+        assert args_default.n_cores == -1
+        assert _build_backend_kwargs(args_default)["n_jobs"] is None
+
+        # Explicit --n-cores -1 must override JSON n_jobs
+        args_explicit_all = parser.parse_args(
+            ["--backend", "riga", "--riga-config", "/tmp/riga.json", "--n-cores", "-1"]
+        )
+        assert _build_backend_kwargs(args_explicit_all)["n_jobs"] == -1

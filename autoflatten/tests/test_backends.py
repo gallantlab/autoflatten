@@ -429,10 +429,15 @@ class TestRigaBackend:
             assert cfg_fast.stage3_iters == 18
 
             cfg_path = os.path.join(tmpdir, "riga.json")
-            RigaConfig(coarse_smacof_iters=100, stage3_area_weight=0.25).to_json_file(
-                cfg_path
-            )
-            with mock.patch("autoflatten.flatten.RigaFlattener") as cls_json:
+            RigaConfig(
+                coarse_smacof_iters=100, stage3_area_weight=0.25, n_jobs=2
+            ).to_json_file(cfg_path)
+            with (
+                mock.patch("autoflatten.flatten.RigaFlattener") as cls_json,
+                mock.patch(
+                    "autoflatten.backends.riga.configure_threading"
+                ) as mock_thread,
+            ):
                 RigaBackend().flatten(
                     patch_path,
                     surface_path,
@@ -445,6 +450,26 @@ class TestRigaBackend:
             assert cfg_json.coarse_smacof_iters == 100
             assert cfg_json.stage3_area_weight == 0.25
             assert cfg_json.stage3_iters == 12
+            assert cfg_json.n_jobs == 2
+            mock_thread.assert_called_once_with(2)
+
+            for explicit_jobs in (4, -1):
+                with (
+                    mock.patch("autoflatten.flatten.RigaFlattener") as cls_ov,
+                    mock.patch(
+                        "autoflatten.backends.riga.configure_threading"
+                    ) as mock_thread_ov,
+                ):
+                    RigaBackend().flatten(
+                        patch_path,
+                        surface_path,
+                        output_path,
+                        verbose=False,
+                        config_path=cfg_path,
+                        n_jobs=explicit_jobs,
+                    )
+                assert cls_ov.call_args[0][0].n_jobs == explicit_jobs
+                mock_thread_ov.assert_called_once_with(explicit_jobs)
 
             cfg_compat = RigaConfig.from_dict(
                 {"legacy_unknown_key": 99, "stage3_iters": 15}

@@ -7,6 +7,7 @@ L-BFGS optimization on CPU.
 """
 
 from dataclasses import fields
+import warnings
 from typing import Optional
 
 from .base import FlattenBackend
@@ -57,7 +58,7 @@ class RigaBackend(FlattenBackend):
         verbose: bool = True,
         config_path: Optional[str] = None,
         fast: bool = False,
-        n_jobs: int = -1,
+        n_jobs: Optional[int] = None,
         snapshot_path: Optional[str] = None,
         snapshot_every: int = 1,
         **kwargs,
@@ -78,8 +79,10 @@ class RigaBackend(FlattenBackend):
             Path to JSON configuration file for RIGA
         fast : bool
             Whether to use the faster ``RigaConfig.fast()`` preset
-        n_jobs : int
-            Number of parallel CPU threads (-1 = all available)
+        n_jobs : int, optional
+            Number of parallel CPU threads (``-1`` = all available). When None,
+            preserves ``n_jobs`` from ``config_path`` or the ``RigaConfig``
+            default (``-1``).
         snapshot_path : str, optional
             Path to save intermediate UV snapshots (.npz)
         snapshot_every : int
@@ -92,8 +95,6 @@ class RigaBackend(FlattenBackend):
         str
             Path to the output flat patch file
         """
-        configure_threading(n_jobs)
-
         from ..flatten import (
             RigaConfig,
             RigaFlattener,
@@ -102,6 +103,13 @@ class RigaBackend(FlattenBackend):
         )
 
         if config_path is not None:
+            if fast:
+                warnings.warn(
+                    "Both config_path and fast=True were provided to RigaBackend.flatten; "
+                    "ignoring fast=True and using config_path.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             config = RigaConfig.from_json_file(config_path)
         elif fast:
             config = RigaConfig.fast()
@@ -109,12 +117,24 @@ class RigaBackend(FlattenBackend):
             config = RigaConfig()
 
         valid_fields = {f.name for f in fields(RigaConfig)}
+        unknown_keys = []
         for key, value in kwargs.items():
-            if key in valid_fields and value is not None:
-                setattr(config, key, value)
+            if key in valid_fields:
+                if value is not None:
+                    setattr(config, key, value)
+            else:
+                unknown_keys.append(key)
+        if unknown_keys:
+            warnings.warn(
+                f"Ignoring unknown RigaConfig option(s): {', '.join(sorted(unknown_keys))}",
+                UserWarning,
+                stacklevel=2,
+            )
 
         config.verbose = verbose
-        config.n_jobs = n_jobs
+        if n_jobs is not None:
+            config.n_jobs = n_jobs
+        configure_threading(config.n_jobs)
 
         original_stdout, log_file = setup_logging(output_path, verbose=verbose)
         try:
@@ -145,9 +165,14 @@ class RigaBackend(FlattenBackend):
             flattener.save_result(uv, output_path)
 
             if collector is not None and collector.n_snapshots > 0:
+                verts_3d = (
+                    flattener.fiducial_vertices
+                    if flattener.fiducial_vertices is not None
+                    else flattener.vertices
+                )
                 collector.save(
                     snapshot_path,
-                    vertices_3d=flattener.vertices,
+                    vertices_3d=verts_3d,
                     faces=flattener.faces,
                     orig_indices=flattener.orig_indices,
                 )

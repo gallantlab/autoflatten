@@ -82,7 +82,12 @@ def _optimal_scale_grid(d2, dg, scales=None):
     """Exact O(N) evaluation of ``argmin_s mean(|s * d2 - dg| / dg)`` over ``scales``."""
     if scales is None:
         scales = np.linspace(0.85, 1.20, 71)
-    r = d2 / dg
+    d2 = np.asarray(d2, dtype=np.float64)
+    dg = np.asarray(dg, dtype=np.float64)
+    valid = (dg > 0.0) & np.isfinite(d2) & np.isfinite(dg)
+    if not np.any(valid):
+        return 1.0
+    r = d2[valid] / dg[valid]
     inv_asc = (1.0 / scales)[::-1]
     bins = np.searchsorted(inv_asc, r, side="left")
     n_bins = len(scales) + 1

@@ -280,9 +280,8 @@ def coarse_to_fine_init(
         mesh was below the size threshold or decimation fell back to Tutte/LSCM.
     """
     faces_i = np.asarray(faces, dtype=np.int64)
-    if (
-        int(c2f_config.target_faces) <= 0
-        or len(faces_i) <= int(c2f_config.target_faces * 1.5)
+    if int(c2f_config.target_faces) <= 0 or len(faces_i) <= int(
+        c2f_config.target_faces * 1.5
     ):
         uv = flipfree_init(
             patch_vertices, faces_i, method=fallback_method, boundary=boundary

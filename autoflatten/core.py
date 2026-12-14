@@ -265,9 +265,7 @@ def _shortest_path_csr(csr, src, dst):
         path.reverse()
         return path
 
-    path = _dijkstra_csr_nb(
-        csr.indptr, csr.indices, csr.data, src_i, dst_i, n_verts
-    )
+    path = _dijkstra_csr_nb(csr.indptr, csr.indices, csr.data, src_i, dst_i, n_verts)
     if path.size == 0:
         return None
     return path.tolist()
@@ -375,9 +373,7 @@ def ensure_continuous_cuts(
             pts_wm, _ = load_surface(
                 subject, "smoothwm", hemi, subjects_dir=subjects_dir
             )
-            pts_pial, _ = load_surface(
-                subject, "pial", hemi, subjects_dir=subjects_dir
-            )
+            pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
             pts_fiducial = (pts_wm + pts_pial) / 2.0
 
     # Create sparse surface graph for path finding (using fiducial)
@@ -559,9 +555,7 @@ def ensure_continuous_cuts(
             direct_path = _shortest_path_csr(csr, global_start, global_end)
             if direct_path is not None:
                 final_vertices.update(direct_path)
-                print(
-                    f"Added direct path from start to end: length {len(direct_path)}"
-                )
+                print(f"Added direct path from start to end: length {len(direct_path)}")
             else:
                 print("Warning: Could not connect global endpoints")
 
@@ -679,7 +673,9 @@ def fill_holes_in_patch(faces, excluded_vertices):
 
     for iteration in range(HOLE_FILL_MAX_ITERATIONS):
         # Build patch faces via vectorized vertex membership mask
-        face_mask = in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
+        face_mask = (
+            in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
+        )
         patch_faces = faces[face_mask]
 
         if len(patch_faces) == 0:

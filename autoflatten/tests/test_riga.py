@@ -294,3 +294,367 @@ class TestRigaEndToEnd:
 
         snaps = np.load(str(snap_path), allow_pickle=True)
         assert len(snaps["snapshots"]) >= 4
+
+
+class TestRigaAdversarialFixes:
+    """Adversarial regression tests for numerical, topological, and integration fixes."""
+
+    def test_max_flipfree_step_cancellation_small_roots_and_scales(self):
+        """Citardauq solver handles float64 cancellation, tiny roots, c0<=0, and extreme scales."""
+        faces = np.array([[0, 1, 2]], dtype=np.int64)
+
+        # Case 1: c0=1.0, c1=-2.0, c2=1e-17 -> true root 0.5 (old formula gave 2e17)
+        uv1 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+        step1 = np.array([[0.0, 0.0], [-2.0, 0.0], [0.0, -5e-18]], dtype=np.float64)
+        a1 = max_flipfree_step(uv1, step1, faces)
+        assert abs(a1 - 0.5) < 1e-12
+
+        # Case 2: Sliver c0=1e-6, c1=-1.0, c2=-1e-12 -> true root ~1e-6 (old gave 1e30)
+        uv2 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1e-6]], dtype=np.float64)
+        step2 = np.array([[0.0, 0.0], [1e-12, 0.0], [0.0, -1.0]], dtype=np.float64)
+        a2 = max_flipfree_step(uv2, step2, faces)
+        assert abs(a2 - 1e-6) < 1e-15
+
+        # Case 3: Small positive root 0 < r1 <= 1e-14 must NOT be skipped
+        uv3 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1e-16]], dtype=np.float64)
+        step3 = np.array([[0.0, 0.0], [-0.5, 0.0], [0.0, -1.0]], dtype=np.float64)
+        a3 = max_flipfree_step(uv3, step3, faces)
+        assert 0.0 < a3 <= 2e-16
+
+        # Case 4: Already inverted or degenerate triangle -> 0.0
+        uv4 = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+        assert max_flipfree_step(uv4, step1, faces) == 0.0
+
+        # Case 5: Extreme scale R=1e-5 and R=1e5 give identical alpha
+        for scale in (1e-5, 1e5):
+            a_scaled = max_flipfree_step(uv1 * scale, step1 * scale, faces)
+            assert abs(a_scaled - 0.5) < 1e-12
+
+    def test_fine_coupled_fg_and_sobolev_lbfgs_degenerate_guard(self):
+        """fine_coupled_fg returns full (n_v, 2) grad on det_j<=1e-15 and L-BFGS exits cleanly."""
+        import igl
+        import scipy.sparse as sp
+        from autoflatten.flatten.riga import (
+            _build_positive_cot_laplacian,
+            _degree_balanced_weights,
+            _run_sobolev_lbfgs,
+            build_exact_jacobian_laplacian_coo,
+            fine_coupled_fg,
+        )
+
+        v3d, faces = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.2)
+        n_v = len(v3d)
+        m00, m01, m11, areas = precompute_arap_frames(v3d, faces)
+        r, c, v = build_exact_jacobian_laplacian_coo(faces, m00, m01, m11, areas)
+        l_arap = sp.csc_matrix((v, (r, c)), shape=(n_v, n_v))
+        l_pos = _build_positive_cot_laplacian(l_arap, n_v, 0.05)
+        q_prec = (l_pos + sp.diags(np.ones(n_v) * 1e-3, format="csc")).tocsc()
+        mq_s = igl.min_quad_with_fixed_data()
+        igl.min_quad_with_fixed_precompute(
+            q_prec, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq_s
+        )
+
+        uv_bad = v3d[:, :2].copy()
+        uv_bad[faces[0, 1]] = uv_bad[faces[0, 0]]  # zero-area triangle (det_j == 0)
+        eu = faces[:, 0].astype(np.int32)
+        ev = faces[:, 1].astype(np.int32)
+        ed = np.linalg.norm(v3d[eu] - v3d[ev], axis=1)
+        ew = _degree_balanced_weights(eu, ev, ed, n_v, float(np.sum(areas)))
+        buf = np.zeros((1, n_v, 2), dtype=np.float64)
+
+        e_val, grad, terms = fine_coupled_fg(
+            uv_bad,
+            eu,
+            ev,
+            ed,
+            ew,
+            2.5,
+            faces,
+            m00,
+            m01,
+            m11,
+            areas,
+            0.08,
+            0.22,
+            0.04,
+            buf,
+            True,
+        )
+        assert np.isinf(e_val)
+        assert grad.shape == (n_v, 2)
+        assert terms.shape == (4,)
+
+        uv_out, f_out = _run_sobolev_lbfgs(
+            uv_bad,
+            mq_s,
+            q_prec,
+            lambda u, wg: fine_coupled_fg(
+                u,
+                eu,
+                ev,
+                ed,
+                ew,
+                2.5,
+                faces,
+                m00,
+                m01,
+                m11,
+                areas,
+                0.08,
+                0.22,
+                0.04,
+                buf,
+                wg,
+            ),
+            faces,
+            areas,
+            float(np.sum(areas)),
+            5,
+            8,
+        )
+        assert uv_out.shape == (n_v, 2)
+        assert np.isinf(f_out)
+
+    def test_garanzha_deep_sliver_inversion_and_scale_invariance(self):
+        """Garanzha untangler recovers 0 flips from d_min < -20 and is scale-invariant."""
+        from autoflatten.flatten.riga import _min_normalized_det
+
+        v3d, faces = _make_spherical_cap(radius=1.0, n_rings=6, max_theta=0.02)
+        uv_rest = v3d[:, :2].copy()
+        # Deliberately create a deep multi-ring foldover (d_min < -20)
+        uv_folded_1 = uv_rest.copy()
+        uv_folded_1[0] += np.array([0.15, 0.12])
+
+        results = []
+        for scale in (1e-4, 1e4):
+            v_flat = np.column_stack([uv_rest * scale, np.zeros(len(uv_rest))])
+            m00, m01, m11, areas = precompute_arap_frames(v_flat, faces)
+            uv_f = uv_folded_1 * scale
+            assert _min_normalized_det(uv_f, faces, areas) < -20.0
+            assert count_flipped_triangles_np(uv_f, faces) > 0
+            uv_u = untangle_garanzha_all(uv_f, faces, m00, m01, m11, areas)
+            assert count_flipped_triangles_np(uv_u, faces) == 0
+            results.append(uv_u / scale)
+
+        assert _align_procrustes_rms(results[0], results[1]) < 1e-4
+
+    def test_multiscale_scale_invariance(self):
+        """Multiscale coarse-to-fine RIGA path is covariant across R=1e-3 and R=1e3."""
+        v_base, f_base = _make_vnotch_obtuse_patch(n_rings=12)
+        uvs = []
+        for scale in (1e-3 / 50.0, 1e3 / 50.0):
+            cfg = RigaConfig(
+                coarse_target_faces=250,
+                coarse_smacof_iters=35,
+                coarse_polish_iters=12,
+                stage3_iters=15,
+                align_orientation=False,
+                verbose=False,
+            )
+            fl = RigaFlattener(cfg)
+            fl.vertices = (v_base * scale).copy()
+            fl.fiducial_vertices = v_base * scale
+            fl.faces = f_base
+            uv = fl.run()
+            assert count_flipped_triangles_np(uv, f_base) == 0
+            uvs.append(uv / scale)
+        assert _align_procrustes_rms(uvs[0], uvs[1]) < 1e-3
+
+    def test_boundary_only_quad_collinear_tri_and_zero_edge_scale(self):
+        """Handles outerplanar quad, collinear 3D triangle, and zero-length 3D edge cleanly."""
+        # 1. 2-triangle quad (len(bnd) == n_v)
+        v_quad = np.array(
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.5, 0.0], [0.0, 1.5, 0.0]],
+            dtype=np.float64,
+        )
+        f_quad = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+        fl = RigaFlattener(RigaConfig(verbose=False))
+        fl.vertices = v_quad
+        fl.fiducial_vertices = v_quad
+        fl.faces = f_quad
+        uv_q = fl.run()
+        assert count_flipped_triangles_np(uv_q, f_quad) == 0
+        assert np.all(np.isfinite(uv_q))
+
+        # 2. Collinear 3D sliver inside a cap: no NaN/Inf stiffness blowup
+        v_cap, f_cap = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.4)
+        v_sliv = v_cap.copy()
+        v_sliv[0] = 0.5 * (v_sliv[1] + v_sliv[2])
+        m00, m01, m11, areas = precompute_arap_frames(v_sliv, f_cap)
+        assert (
+            np.all(np.isfinite(m00))
+            and np.all(np.isfinite(m01))
+            and np.all(np.isfinite(m11))
+        )
+        assert np.max(np.abs(m01)) <= 1e6
+
+        # 3. _optimal_scale_grid ignores zero-length targets instead of returning 0.85
+        from autoflatten.flatten.distance import _optimal_scale_grid
+
+        d2 = np.array([1.0, 2.0, 3.0, 0.5])
+        dg = np.array([1.0, 2.0, 3.0, 0.0])
+        assert abs(_optimal_scale_grid(d2, dg) - 1.0) < 1e-9
+
+    def test_decimate_pinched_fallback_and_load_data_errors(self, tmp_path):
+        """Pinched decimation falls back cleanly; load_data & lifecycle enforce errors."""
+        from unittest import mock
+
+        from autoflatten.flatten.mesh_utils import TopologyError
+
+        fl_uninit = RigaFlattener(RigaConfig(verbose=False))
+        with pytest.raises(RuntimeError, match="load_data"):
+            fl_uninit.run()
+        with pytest.raises(RuntimeError, match="load_data"):
+            fl_uninit.save_result(np.zeros((3, 2)), str(tmp_path / "out.flat.patch.3d"))
+
+        # Simulate pinched multi-component decimation returning 2 disconnected triangles
+        v_base, f_base = _make_vnotch_obtuse_patch(n_rings=10)
+        u_bad = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [11.0, 0.0, 0.0],
+                [10.0, 1.0, 0.0],
+            ]
+        )
+        g_bad = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        idx_bad = np.arange(6, dtype=np.int32)
+        with mock.patch("igl.decimate", return_value=(u_bad, g_bad, None, idx_bad)):
+            res = RigaFlattener._decimate_coarse_disk(
+                v_base, f_base, RigaConfig(verbose=False)
+            )
+            assert res is None  # clean fallback without raising TopologyError
+
+        # Multi-loop topology raises TopologyError when strict_topology=True
+        nib = pytest.importorskip("nibabel")
+        v_cap, f_cap = _make_spherical_cap(radius=10.0, n_rings=5, max_theta=0.8)
+        f_hole = f_cap[np.all(f_cap != 0, axis=1)]
+        surf_p = tmp_path / "lh.fiducial"
+        patch_p = tmp_path / "lh.patch.3d"
+        nib.freesurfer.write_geometry(str(surf_p), v_cap, f_hole.astype(np.int32))
+        write_patch(str(patch_p), v_cap, np.arange(len(v_cap), dtype=np.int32))
+        fl_hole = RigaFlattener(RigaConfig(strict_topology=True, verbose=False))
+        with pytest.raises(TopologyError):
+            fl_hole.load_data(str(patch_p), str(surf_p))
+
+    def test_n_jobs_threading_and_jax_free_execution(self, tmp_path):
+        """RigaConfig.n_jobs works, configure_threading recovers, and RIGA runs without JAX."""
+        import subprocess
+        import sys
+        from autoflatten.flatten.threading import configure_threading
+
+        configure_threading(1)
+        configure_threading(-1)
+        import numba
+
+        assert numba.get_num_threads() >= 1
+
+        v3d, faces = _make_spherical_cap(radius=10.0, n_rings=5, max_theta=0.6)
+        fl = RigaFlattener(RigaConfig(n_jobs=1, verbose=False, record_history=True))
+        fl.vertices = v3d
+        fl.fiducial_vertices = v3d
+        fl.faces = faces
+        uv = fl.run()
+        assert count_flipped_triangles_np(uv, faces) == 0
+        assert len(fl.history) > 0
+
+        # Subprocess test blocking jax completely
+        code = (
+            "import sys; sys.modules['jax'] = None; sys.modules['jaxlib'] = None; "
+            "from autoflatten.backends import get_backend; "
+            "be = get_backend('riga'); assert be.is_available(); "
+            "import numpy as np; from autoflatten.flatten.riga import RigaFlattener, RigaConfig; "
+            "fl = RigaFlattener(RigaConfig(verbose=False)); "
+            "v = np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]]); "
+            "f = np.array([[0,1,2]], dtype=np.int64); "
+            "fl.vertices = v; fl.fiducial_vertices = v; fl.faces = f; "
+            "uv = fl.run(); assert uv.shape == (3, 2)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def test_multiscale_snapshots_render_and_plot_flatmap(self, tmp_path):
+        """Multiscale RIGA emits initial-to-final aligned snapshots, renders frames, and plots."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        nib = pytest.importorskip("nibabel")
+        from autoflatten.animation import render_snapshot_frames
+        from autoflatten.viz import plot_flatmap
+
+        v_cut, f_cut = _make_vnotch_obtuse_patch(n_rings=12)
+        surf_dir = tmp_path / "sub-ms" / "surf"
+        surf_dir.mkdir(parents=True)
+        surf_path = surf_dir / "lh.fiducial"
+        patch_path = surf_dir / "lh.autoflatten.patch.3d"
+        out_path = surf_dir / "lh.autoflatten.flat.patch.3d"
+        snap_path = tmp_path / "ms_snaps.npz"
+
+        nib.freesurfer.write_geometry(str(surf_path), v_cut, f_cut.astype(np.int32))
+        write_patch(str(patch_path), v_cut, np.arange(len(v_cut), dtype=np.int32))
+
+        backend = get_backend("riga")
+        backend.flatten(
+            patch_path=str(patch_path),
+            surface_path=str(surf_path),
+            output_path=str(out_path),
+            verbose=True,
+            snapshot_path=str(snap_path),
+            snapshot_every=1,
+            coarse_target_faces=250,
+            coarse_smacof_iters=25,
+            coarse_polish_iters=8,
+            stage3_iters=10,
+        )
+        snaps = np.load(str(snap_path), allow_pickle=True)
+        import json
+
+        meta = json.loads(str(snaps["metadata_json"]))
+        phases = [m.get("phase") for m in meta]
+        assert "initial" in phases
+        assert "stage1a_coarse" in phases
+        assert "stage3_polish" in phases
+        assert phases[-1] == "final"
+
+        # Verify initial-to-final alignment has no wild 180-deg spin at the end
+        uv_arr = snaps["snapshots"]
+        assert len(uv_arr) >= 10
+        assert _align_procrustes_rms(uv_arr[-2], uv_arr[-1]) < 0.25 * float(
+            np.std(uv_arr[-1])
+        )
+
+        # Render both curvature and distortion modes
+        frames_curv = render_snapshot_frames(
+            str(snap_path),
+            output_dir=str(tmp_path / "frames_curv"),
+            n_frames=8,
+            hold_start=0.0,
+            hold_phase_transition=0.0,
+            hold_end=0.0,
+            color_mode="curvature",
+        )
+        frames_dist = render_snapshot_frames(
+            str(snap_path),
+            output_dir=str(tmp_path / "frames_dist"),
+            n_frames=8,
+            hold_start=0.0,
+            hold_phase_transition=0.0,
+            hold_end=0.0,
+            color_mode="distortion",
+        )
+        assert len(frames_curv) >= 6
+        assert len(frames_dist) >= 6
+
+        # Plot flatmap + parse log
+        fig_path = tmp_path / "flatmap.png"
+        plot_flatmap(
+            flat_patch_path=str(out_path),
+            base_surface_path=str(surf_path),
+            output_path=str(fig_path),
+            distance_method="fast",
+        )
+        assert fig_path.exists()

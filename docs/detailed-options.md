@@ -21,6 +21,9 @@ Process a subject through the complete pipeline (projection + flattening):
 # Basic usage with default pyflatten backend
 autoflatten /path/to/subjects/sub-01 --output-dir /path/to/output
 
+# Use RIGA multiscale second-order backend
+autoflatten /path/to/subjects/sub-01 --backend riga
+
 # Use FreeSurfer backend instead
 autoflatten /path/to/subjects/sub-01 --backend freesurfer
 
@@ -166,7 +169,7 @@ For each processed hemisphere, the pipeline creates:
 |------|-------------|
 | `{hemi}.autoflatten.patch.3d` | 3D patch file with cuts |
 | `{hemi}.autoflatten.flat.patch.3d` | 2D flattened surface |
-| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log (pyflatten) |
+| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log (`pyflatten` or `riga`) |
 | `{hemi}.autoflatten.patch.png` | 3D projection visualization |
 | `{hemi}.autoflatten.flat.patch.png` | 2D flatmap visualization |
 | `{hemi}.autoflatten.projection.log` | Projection phase log |
@@ -190,12 +193,20 @@ For each processed hemisphere, the pipeline creates:
 | `--init` | tutte | Initial 2D projection: `tutte` (flip-free), `lscm`, or `freesurfer` |
 | `--neg-area` | False | Run the initial negative-area-removal phase (only useful with `--init freesurfer`) |
 | `--skip-neg-area` | (default behavior) | Skip the initial negative-area-removal phase; kept for backward compatibility |
-| `--fast` | False | Speed preset (`robust_fast`): 6 neighbors/ring, 7 line-search points |
+| `--fast` | False | Speed preset (`pyflatten` `robust_fast` or `riga` fast preset) |
 | `--n-cores` | -1 | CPU cores (-1 = all) |
 | `--skip-phase` | - | Skip specific optimization phases |
 | `--skip-spring-smoothing` | False | Skip final smoothing |
 | `--save-snapshots` | - | Save optimization snapshots to `.npz` file |
-| `--snapshot-every` | 10 | Save snapshot every N iterations |
+| `--snapshot-every` | 10 (`pyflatten`), 1 (`riga`) | Save snapshot every N iterations |
+
+## RIGA Backend Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--riga-config` | - | Path to JSON configuration file for `RigaConfig` |
+| `--fast` | False | Faster RIGA preset (fewer coarse faces, k-ring hops, and iterations) |
+| `--n-cores` | -1 | CPU cores for Numba parallel kernels (-1 = all) |
 
 ## FreeSurfer Backend Options
 
