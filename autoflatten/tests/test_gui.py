@@ -1196,3 +1196,352 @@ def test_project_unordered_cut_bridges_three_plus_components(tmp_path):
     n_comp, _ = csgraph.connected_components(sub_csr, directed=False)
     assert n_comp == 1
     assert set(chosen).issubset(set(projected.tolist()))
+
+
+def test_gui_load_existing_patch_and_export_suffix(tmp_path):
+    """Test loading full-hemi & regional .patch.3d files, CLI --patch, and export suffix."""
+    from autoflatten.gui.engine import sanitize_export_suffix
+    from autoflatten.gui.server import _resolve_patches_for_hemis
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+
+    # 1. Suffix validation
+    assert sanitize_export_suffix("") == ""
+    assert sanitize_export_suffix(None) == ""
+    assert sanitize_export_suffix("v2") == "v2"
+    assert sanitize_export_suffix("_v2-test.1") == "v2-test.1"
+    for bad in ("../evil", "a/b", "a\\b", "has space", "a..b", "x.", "CON", "nul.txt"):
+        with pytest.raises(ValueError, match="Invalid export suffix"):
+            sanitize_export_suffix(bad)
+
+    # 2. Export template cuts with suffix -> creates .v2.patch.3d & .v2.flat.patch.3d
+    eng.load_template_cuts()
+    out_dir = tmp_path / "out_suffix"
+    exp = eng.export_patch_and_cuts(str(out_dir), suffix="v2")
+    assert Path(exp["patch_path"]).name == "lh.realtime.v2.patch.3d"
+    assert Path(exp["cuts_json_path"]).name == "lh.realtime.v2_cuts.json"
+    assert Path(exp["patch_path"]).is_file()
+
+    exp_flat = eng.export_fullres_flatmap(str(out_dir), fast=True, suffix="v2")
+    assert Path(exp_flat["flat_path"]).name == "lh.realtime.v2.flat.patch.3d"
+    assert Path(exp_flat["flat_path"]).is_file()
+    assert exp_flat["flips"] == 0
+
+    # 3. Export a regional sub-patch (.patch.3d) as well
+    eng.set_subpatch_preset("atl", radius_mm=45.0)
+    exp_sub = eng.export_patch_and_cuts(str(out_dir), suffix="atltest")
+    assert Path(exp_sub["patch_path"]).name == "lh.realtime.atl.atltest.patch.3d"
+
+    # 4. Preload full-hemi cut patch into a fresh engine (like CLI --patch)
+    eng_loaded = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+        patch_path=exp["patch_path"],
+    )
+    assert eng_loaded.initial_patch_loaded is True
+    assert eng_loaded.loaded_patch_name == "lh.realtime.v2.patch.3d"
+    assert len(eng_loaded.cuts) >= 1
+    assert eng_loaded.patch_coarse_mask is None
+    assert eng_loaded.get_init_payload()["patch_loaded"] is True
+    done = eng_loaded.flatten_streaming(warm_start=False)
+    assert done["flips"] == 0
+
+    # 5. Load regional sub-patch .patch.3d into engine -> detected as sub-patch
+    sub_res = eng_loaded.load_patch_file(exp_sub["patch_path"])
+    assert sub_res["cuts_source"] == "patch_subpatch"
+    assert sub_res["patch"]["is_subpatch"] is True
+    assert eng_loaded.patch_mode == "loaded"
+    done_sub = eng_loaded.flatten_streaming(warm_start=False)
+    assert done_sub["flips"] == 0
+
+    # 6. Discovered patches list & CLI --patch resolution
+    avail = eng_loaded.list_available_patches([out_dir])
+    avail_names = [a["name"] for a in avail]
+    assert "lh.realtime.v2.patch.3d" in avail_names
+    assert "lh.realtime.v2.flat.patch.3d" in avail_names
+    assert "lh.realtime.v2_cuts.json" in avail_names
+
+    resolved = _resolve_patches_for_hemis([exp["patch_path"]], ["lh", "rh"])
+    assert resolved == {"lh": str(Path(exp["patch_path"]).resolve())}
+    resolved_prefixed = _resolve_patches_for_hemis(
+        [f"lh:{exp['patch_path']}"], ["lh", "rh"]
+    )
+    assert resolved_prefixed == {"lh": str(Path(exp["patch_path"]).resolve())}
+    with pytest.raises(ValueError, match="targets hemisphere"):
+        _resolve_patches_for_hemis([exp["patch_path"]], ["rh"])
+
+    # 7. CLI `autoflatten edit --patch ... --export-suffix ...`
+    with patch("autoflatten.gui.server.run_gui_server", return_value=0) as mock_run:
+        with patch(
+            "sys.argv",
+            [
+                "autoflatten",
+                "edit",
+                str(sub_dir),
+                "--patch",
+                exp["patch_path"],
+                "--export-suffix",
+                "v3",
+                "--no-browser",
+            ],
+        ):
+            assert cli_main() == 0
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["patches"] == [exp["patch_path"]]
+    assert kwargs["export_suffix"] == "v3"
+
+
+def test_gui_security_hardening(tmp_path):
+    """Verify Origin/Host/CSRF/token checks, path restrictions, and binary parser guards."""
+    tornado_hc = pytest.importorskip("tornado.httpclient")
+    tornado_hs = pytest.importorskip("tornado.httpserver")
+    tornado_nu = pytest.importorskip("tornado.netutil")
+    tornado_ws = pytest.importorskip("tornado.websocket")
+
+    from autoflatten.freesurfer import parse_patch_bytes
+
+    # 1. Binary patch parser bounds & OOM protection (H3)
+    with pytest.raises(ValueError, match="Truncated"):
+        parse_patch_bytes(b"\xff\xff")
+    with pytest.raises(ValueError, match="Invalid patch vertex count"):
+        parse_patch_bytes(struct.pack(">2i", -1, -5))
+    with pytest.raises(ValueError, match="Invalid patch vertex index"):
+        parse_patch_bytes(struct.pack(">2i", -1, 1) + struct.pack(">i3f", 0, 0.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="non-finite"):
+        parse_patch_bytes(
+            struct.pack(">2i", -1, 1) + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0)
+        )
+    # Rogue huge index in extract_patch_faces must not OOM
+    small_faces = np.array([[0, 1, 2]], dtype=np.int32)
+    extracted = extract_patch_faces(
+        small_faces, np.array([0, 1, 2, 0x7FFFFFF0], dtype=np.int64)
+    )
+    assert len(extracted) == 1
+
+    subjects_dir, sub_dir, tpl_path, tpl = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+
+    # Create an external .annot outside subject/label to test WS path probe block (C3)
+    ext_annot = tmp_path / "lh.secret_ext.annot"
+    _write_synthetic_annot(
+        ext_annot,
+        eng.pts_inf,
+        np.asarray(tpl["lh_mwall"], dtype=np.int64),
+        ["cuneus", "lingual"],
+    )
+
+    # Create a valid patch to upload via POST /api/load-patch
+    eng.load_template_cuts()
+    seed_dir = tmp_path / "seed_patch"
+    seed_exp = eng.export_patch_and_cuts(str(seed_dir))
+    valid_patch_bytes = Path(seed_exp["patch_path"]).read_bytes()
+    eng.clear_cuts()
+
+    # Resolution cache must stay bounded (H2)
+    eng.set_coarse_resolution(700)
+    eng.set_coarse_resolution(900)
+    eng.set_coarse_resolution(1100)
+    assert len(eng._resolution_cache) <= 2
+
+    # NaN radius and invalid preset_id rejected (C2 / H2)
+    with pytest.raises(ValueError, match="finite"):
+        eng.set_subpatch_geodesic(seed_coarse=0, radius_mm=float("nan"))
+    with pytest.raises(ValueError, match="Unknown patch preset"):
+        eng.set_subpatch_geodesic(seed_coarse=0, radius_mm=40.0, preset_id="../evil")
+
+    async def _run():
+        export_dir = tmp_path / "safe_export"
+        rogue_dir = tmp_path / "rogue_out_dir"
+        app, state = make_app(engine=eng, export_dir=str(export_dir))
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+
+        http_client = tornado_hc.AsyncHTTPClient()
+        ws = None
+        try:
+            # Security headers on GET / (M4)
+            idx_resp = await http_client.fetch(f"http://127.0.0.1:{port}/")
+            assert idx_resp.headers.get("X-Frame-Options") == "DENY"
+            assert idx_resp.headers.get("X-Content-Type-Options") == "nosniff"
+            assert "frame-ancestors 'none'" in idx_resp.headers.get(
+                "Content-Security-Policy", ""
+            )
+
+            # DNS rebinding Host header rejected (H1)
+            bad_host_resp = await http_client.fetch(
+                tornado_hc.HTTPRequest(
+                    f"http://127.0.0.1:{port}/api/health",
+                    headers={"Host": f"evil.com:{port}"},
+                ),
+                raise_error=False,
+            )
+            assert bad_host_resp.code == 403
+
+            # CSWSH cross-origin WebSocket rejected (C1)
+            with pytest.raises(tornado_hc.HTTPClientError) as exc_info:
+                await tornado_ws.websocket_connect(
+                    tornado_hc.HTTPRequest(
+                        f"ws://127.0.0.1:{port}/ws",
+                        headers={"Origin": "https://evil.example"},
+                    )
+                )
+            assert exc_info.value.code == 403
+
+            # POST /api/load-patch without CSRF token rejected (C1/CSRF)
+            no_csrf = await http_client.fetch(
+                tornado_hc.HTTPRequest(
+                    f"http://127.0.0.1:{port}/api/load-patch?hemi=lh",
+                    method="POST",
+                    body=valid_patch_bytes,
+                ),
+                raise_error=False,
+            )
+            assert no_csrf.code == 403
+
+            # POST /api/load-patch with valid CSRF token succeeds
+            ok_upload = await http_client.fetch(
+                tornado_hc.HTTPRequest(
+                    f"http://127.0.0.1:{port}/api/load-patch?hemi=lh&filename=lh.up.patch.3d",
+                    method="POST",
+                    headers={
+                        "X-AutoFlatten-Token": state.csrf_token,
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                    body=valid_patch_bytes,
+                ),
+                raise_error=False,
+            )
+            assert ok_upload.code == 200
+            up_data = json.loads(ok_upload.body)
+            assert up_data["loaded_patch_name"] == "lh.up.patch.3d"
+            assert len(up_data["cuts"]) >= 1
+
+            # Same-origin WebSocket succeeds
+            ws = await tornado_ws.websocket_connect(
+                tornado_hc.HTTPRequest(
+                    f"ws://127.0.0.1:{port}/ws",
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                ),
+                max_message_size=16 * 1024 * 1024,
+            )
+
+            async def _recv():
+                raw = await asyncio.wait_for(ws.read_message(), timeout=15.0)
+                return json.loads(raw)
+
+            _ = await _recv()  # init_mesh
+
+            # C3: WS load_parcellation must reject arbitrary filesystem paths
+            await ws.write_message(
+                json.dumps({"action": "load_parcellation", "id": str(ext_annot)})
+            )
+            err_parc = await _recv()
+            assert err_parc["type"] == "error"
+
+            # C2: WS export must ignore client-supplied out_dir and reject bad suffix
+            await ws.write_message(
+                json.dumps({"action": "export", "suffix": "../escape"})
+            )
+            err_suf = await _recv()
+            assert err_suf["type"] == "error"
+
+            await ws.write_message(
+                json.dumps(
+                    {"action": "export", "out_dir": str(rogue_dir), "suffix": "safe1"}
+                )
+            )
+            exp_msg = await _recv()
+            assert exp_msg["type"] == "export_done"
+            assert not rogue_dir.exists()
+            assert Path(exp_msg["patch_path"]).parent == export_dir.resolve()
+            assert Path(exp_msg["patch_path"]).name == "lh.realtime.safe1.patch.3d"
+
+            # GET /api/patches discovers the newly exported patch
+            plist_resp = await http_client.fetch(
+                f"http://127.0.0.1:{port}/api/patches?hemi=lh"
+            )
+            assert plist_resp.code == 200
+            plist = json.loads(plist_resp.body)["patches"]
+            target_patch = next(
+                p for p in plist if p["name"] == "lh.realtime.safe1.patch.3d"
+            )
+
+            # WS load_discovered_patch loads allowlisted patch cleanly
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "load_discovered_patch",
+                        "hemi": "lh",
+                        "patch_id": target_patch["id"],
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            ld_msg = await _recv()
+            assert ld_msg["type"] == "cuts_updated"
+            assert ld_msg["loaded_patch_name"] == "lh.realtime.safe1.patch.3d"
+
+            # M2: Non-object JSON and invalid UTF-8 frame return clean error without crash
+            await ws.write_message("[1, 2, 3]")
+            assert (await _recv())["type"] == "error"
+            await ws.write_message(b"\xff\xfe", binary=True)
+            assert (await _recv())["type"] == "error"
+        finally:
+            if ws is not None:
+                ws.close()
+            http_client.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run())
+
+    # Token-auth mode (used automatically when binding to non-loopback host)
+    async def _run_token():
+        app, state = make_app(
+            engine=eng,
+            export_dir=str(tmp_path / "tok_export"),
+            bind_host="0.0.0.0",
+            auth_token="supersecret-token-123",
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+        http_client = tornado_hc.AsyncHTTPClient()
+        try:
+            r_unauth = await http_client.fetch(
+                f"http://127.0.0.1:{port}/api/health", raise_error=False
+            )
+            assert r_unauth.code == 403
+            r_auth = await http_client.fetch(
+                tornado_hc.HTTPRequest(
+                    f"http://127.0.0.1:{port}/api/health",
+                    headers={"X-AutoFlatten-Auth": "supersecret-token-123"},
+                ),
+                raise_error=False,
+            )
+            assert r_auth.code == 200
+        finally:
+            http_client.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run_token())

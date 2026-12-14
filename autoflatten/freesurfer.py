@@ -1,7 +1,9 @@
 """Utility functions to interface with FreeSurfer."""
 
 import os
+import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -167,7 +169,7 @@ def setup_freesurfer(freesurfer_home=None, subjects_dir=None):
         # Get environment variables from the setup script
         try:
             # This command sources the FreeSurfer setup and prints all environment variables
-            cmd = f"source {fs_setup} && env"
+            cmd = f"source {shlex.quote(fs_setup)} && env"
             output = subprocess.check_output(cmd, shell=True, executable="/bin/bash")
             output = output.decode("utf-8")
 
@@ -799,7 +801,75 @@ def run_mris_flatten(
 # =============================================================================
 
 
-def read_patch(filepath):
+_MAX_PATCH_VERTICES = 5_000_000
+_MAX_ANNOT_BYTES = 128 * 1024 * 1024
+_MAX_ANNOT_VERTICES = 5_000_000
+_MAX_ANNOT_ENTRIES = 100_000
+_MAX_ANNOT_NAME_LEN = 4096
+
+
+def parse_patch_bytes(raw_bytes, max_vertices=_MAX_PATCH_VERTICES):
+    """Parse FreeSurfer binary patch bytes with strict bounds validation.
+
+    Parameters
+    ----------
+    raw_bytes : bytes or bytearray or memoryview
+        Raw binary contents of a FreeSurfer ``.patch.3d`` file.
+    max_vertices : int, optional
+        Maximum allowed vertex count (default: 5,000,000).
+
+    Returns
+    -------
+    vertices : ndarray of shape (N, 3)
+        Vertex coordinates.
+    original_indices : ndarray of shape (N,)
+        Original vertex indices in the full surface (0-based).
+    is_border : ndarray of shape (N,) of bool
+        True for border vertices (on the patch boundary).
+    """
+    buf = memoryview(raw_bytes)
+    if len(buf) < 8:
+        raise ValueError(
+            f"Truncated patch file: expected at least 8 header bytes, got {len(buf)}."
+        )
+    header = struct.unpack(">2i", buf[:8])
+    if header[0] != -1:
+        raise ValueError(f"Invalid patch file header: expected -1, got {header[0]}")
+    n_vertices = int(header[1])
+    if n_vertices < 0 or n_vertices > int(max_vertices):
+        raise ValueError(
+            f"Invalid patch vertex count: {n_vertices} "
+            f"(expected 0 <= n_vertices <= {int(max_vertices)})."
+        )
+
+    expected_size = 16 * n_vertices
+    body = buf[8:]
+    if len(body) < expected_size:
+        raise ValueError(
+            f"Truncated patch file: expected {expected_size} bytes of vertex data, "
+            f"got {len(body)} bytes ({len(body) // 16} complete vertices "
+            f"out of {n_vertices})"
+        )
+    if len(body) > expected_size:
+        raise ValueError(
+            f"Malformed patch file: expected {8 + expected_size} total bytes, "
+            f"got {len(buf)} bytes."
+        )
+
+    records = np.frombuffer(body, dtype=_PATCH_RECORD_DTYPE, count=n_vertices)
+    raw_idx = records["raw_idx"].astype(np.int64)
+    if np.any(raw_idx == 0) or np.any(raw_idx == -(1 << 31)):
+        raise ValueError("Invalid patch vertex index record (0 or INT32_MIN).")
+    is_border = raw_idx < 0
+    original_indices = np.where(is_border, -raw_idx - 1, raw_idx - 1).astype(np.int32)
+    vertices = records["xyz"].astype(np.float64)
+    if not np.all(np.isfinite(vertices)):
+        raise ValueError("Patch file contains non-finite (NaN/Inf) coordinates.")
+
+    return vertices, original_indices, is_border
+
+
+def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
     """
     Read FreeSurfer binary patch file.
 
@@ -811,6 +881,8 @@ def read_patch(filepath):
     ----------
     filepath : str
         Path to patch file (e.g., 'lh.cortex.patch.3d').
+    max_vertices : int, optional
+        Maximum allowed vertex count (default: 5,000,000).
 
     Returns
     -------
@@ -840,14 +912,36 @@ def read_patch(filepath):
     >>> faces = extract_patch_faces(orig_faces, orig_idx)
     """
     with open(filepath, "rb") as fp:
-        # Read header
-        header = struct.unpack(">2i", fp.read(8))
+        st = os.fstat(fp.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Patch file must be a regular file.")
+        if st.st_size < 8:
+            raise ValueError(
+                f"Truncated patch file: expected at least 8 header bytes, got {st.st_size}."
+            )
+        hdr_bytes = fp.read(8)
+        if len(hdr_bytes) != 8:
+            raise ValueError("Truncated patch file header.")
+        header = struct.unpack(">2i", hdr_bytes)
         if header[0] != -1:
             raise ValueError(f"Invalid patch file header: expected -1, got {header[0]}")
-        n_vertices = header[1]
+        n_vertices = int(header[1])
+        if n_vertices < 0 or n_vertices > int(max_vertices):
+            raise ValueError(
+                f"Invalid patch vertex count: {n_vertices} "
+                f"(expected 0 <= n_vertices <= {int(max_vertices)})."
+            )
 
-        # Read all vertex data at once (16 bytes per vertex: 1 int32 + 3 float32)
+        # Validate file size before allocating/reading vertex payload
         expected_size = 16 * n_vertices
+        if st.st_size - 8 < expected_size:
+            avail = st.st_size - 8
+            raise ValueError(
+                f"Truncated patch file: expected {expected_size} bytes of vertex data, "
+                f"got {avail} bytes ({avail // 16} complete vertices "
+                f"out of {n_vertices})"
+            )
+
         raw_data = fp.read(expected_size)
         if len(raw_data) != expected_size:
             raise ValueError(
@@ -859,9 +953,13 @@ def read_patch(filepath):
     # Parse vertex data from pre-read buffer (vectorized zero-copy structured view)
     records = np.frombuffer(raw_data, dtype=_PATCH_RECORD_DTYPE, count=n_vertices)
     raw_idx = records["raw_idx"].astype(np.int64)
+    if np.any(raw_idx == 0) or np.any(raw_idx == -(1 << 31)):
+        raise ValueError("Invalid patch vertex index record (0 or INT32_MIN).")
     is_border = raw_idx < 0
     original_indices = np.where(is_border, -raw_idx - 1, raw_idx - 1).astype(np.int32)
     vertices = records["xyz"].astype(np.float64)
+    if not np.all(np.isfinite(vertices)):
+        raise ValueError("Patch file contains non-finite (NaN/Inf) coordinates.")
 
     return vertices, original_indices, is_border
 
@@ -953,10 +1051,23 @@ def extract_patch_faces(faces, patch_indices):
     if len(faces) == 0 or len(patch_indices) == 0:
         return np.zeros((0, 3), dtype=np.int32)
 
-    # Create a boolean mask for which original indices are in the patch
-    max_idx = max(int(faces.max()), int(patch_indices.max())) + 1
+    faces = np.asarray(faces)
+    patch_indices = np.asarray(patch_indices, dtype=np.int64)
+    if int(patch_indices.min()) < 0:
+        raise ValueError("patch_indices must contain only non-negative vertex indices.")
+
+    # Bound lookup arrays by the surface face index range (never by rogue patch indices)
+    max_face_idx = int(faces.max())
+    if max_face_idx < 0:
+        return np.zeros((0, 3), dtype=np.int32)
+    max_idx = max_face_idx + 1
+    valid_mask = patch_indices < max_idx
+    valid_orig = patch_indices[valid_mask]
+    if len(valid_orig) == 0:
+        return np.zeros((0, 3), dtype=np.int32)
+
     in_patch = np.zeros(max_idx, dtype=bool)
-    in_patch[patch_indices] = True
+    in_patch[valid_orig] = True
 
     # Filter faces where all 3 vertices are in the patch (vectorized)
     face_mask = in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
@@ -965,9 +1076,9 @@ def extract_patch_faces(faces, patch_indices):
     if len(selected_faces) == 0:
         return np.zeros((0, 3), dtype=np.int32)
 
-    # Build remapping array from original index to patch index
+    # Build remapping array from original index to patch-local index
     old_to_new = np.full(max_idx, -1, dtype=np.int32)
-    old_to_new[patch_indices] = np.arange(len(patch_indices), dtype=np.int32)
+    old_to_new[valid_orig] = np.flatnonzero(valid_mask).astype(np.int32)
 
     return old_to_new[selected_faces]
 
@@ -1165,20 +1276,31 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
     resolved_lut = lut if lut is not None else read_freesurfer_lut()
     lut_lower = {k.lower(): v for k, v in resolved_lut.items()}
 
+    def _read_i32(fobj, label):
+        arr = np.fromfile(fobj, ">i4", 1)
+        if arr.size != 1:
+            raise ValueError(f"Truncated {label} in annotation file.")
+        return int(arr[0])
+
     with open(path_str, "rb") as fobj:
+        st = os.fstat(fobj.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Annotation file must be a regular file.")
+        if st.st_size > _MAX_ANNOT_BYTES:
+            raise ValueError(
+                f"Annotation file too large ({st.st_size} bytes; max {_MAX_ANNOT_BYTES})."
+            )
         hdr = np.fromfile(fobj, ">i4", 1)
         if hdr.size == 0:
-            raise ValueError(f"Empty FreeSurfer annotation file: {path_str}")
+            raise ValueError("Empty FreeSurfer annotation file.")
         vnum = int(hdr[0])
-        if vnum < 0:
-            raise ValueError(
-                f"Invalid vertex count {vnum} in annotation file: {path_str}"
-            )
+        if vnum < 0 or vnum > _MAX_ANNOT_VERTICES or 4 + vnum * 8 > st.st_size:
+            raise ValueError(f"Invalid vertex count ({vnum}) in annotation file.")
 
         raw_pairs = np.fromfile(fobj, ">i4", vnum * 2)
         if raw_pairs.size != vnum * 2:
             raise ValueError(
-                f"Truncated annotation file {path_str}: expected {vnum} vertex records"
+                f"Truncated annotation file: expected {vnum} vertex records."
             )
         pairs = raw_pairs.reshape(vnum, 2)
         vno = pairs[:, 0].astype(np.int64)
@@ -1192,19 +1314,24 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         ctab_entries = []
         tag_arr = np.fromfile(fobj, ">i4", 1)
         if tag_arr.size > 0 and int(tag_arr[0]) != 0:
-            ver_arr = np.fromfile(fobj, ">i4", 1)
-            if ver_arr.size == 0:
-                raise ValueError(f"Truncated color table header in {path_str}")
-            ver_or_n = int(ver_arr[0])
+            ver_or_n = _read_i32(fobj, "color table header")
             if ver_or_n > 0:
                 n_entries = ver_or_n
+                if n_entries > _MAX_ANNOT_ENTRIES:
+                    raise ValueError(
+                        f"Too many color table entries ({n_entries}) in annotation file."
+                    )
                 orig_len_arr = np.fromfile(fobj, ">i4", 1)
                 orig_len = int(orig_len_arr[0]) if orig_len_arr.size > 0 else 0
+                if orig_len < 0 or orig_len > st.st_size:
+                    raise ValueError("Invalid color table path length.")
                 if orig_len > 0:
                     fobj.read(orig_len)
                 for idx in range(n_entries):
-                    name_len = int(np.fromfile(fobj, ">i4", 1)[0])
-                    raw_name = fobj.read(max(name_len, 0))
+                    name_len = _read_i32(fobj, "color table name length")
+                    if name_len < 0 or name_len > _MAX_ANNOT_NAME_LEN:
+                        raise ValueError("Invalid color table entry name length.")
+                    raw_name = fobj.read(name_len)
                     name = (
                         raw_name.split(b"\x00", 1)[0]
                         .decode("utf-8", errors="replace")
@@ -1212,7 +1339,7 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                     )
                     rgbt = np.fromfile(fobj, ">i4", 4)
                     if rgbt.size != 4:
-                        raise ValueError(f"Truncated color table entry in {path_str}")
+                        raise ValueError("Truncated color table entry in annotation file.")
                     r, g, b, t = (int(x) for x in rgbt)
                     ctab_entries.append((idx, name, r, g, b, t))
             else:
@@ -1221,15 +1348,23 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                     raise ValueError(
                         f"Unrecognized .annot color table version ({ctab_version})"
                     )
-                _max_index = int(np.fromfile(fobj, ">i4", 1)[0])
-                orig_len = int(np.fromfile(fobj, ">i4", 1)[0])
+                _max_index = _read_i32(fobj, "color table max index")
+                orig_len = _read_i32(fobj, "color table path length")
+                if orig_len < 0 or orig_len > st.st_size:
+                    raise ValueError("Invalid color table path length.")
                 if orig_len > 0:
                     fobj.read(orig_len)
-                entries_to_read = int(np.fromfile(fobj, ">i4", 1)[0])
+                entries_to_read = _read_i32(fobj, "color table entry count")
+                if entries_to_read < 0 or entries_to_read > _MAX_ANNOT_ENTRIES:
+                    raise ValueError(
+                        f"Invalid color table entry count ({entries_to_read})."
+                    )
                 for _ in range(entries_to_read):
-                    idx = int(np.fromfile(fobj, ">i4", 1)[0])
-                    name_len = int(np.fromfile(fobj, ">i4", 1)[0])
-                    raw_name = fobj.read(max(name_len, 0))
+                    idx = _read_i32(fobj, "color table entry index")
+                    name_len = _read_i32(fobj, "color table name length")
+                    if name_len < 0 or name_len > _MAX_ANNOT_NAME_LEN:
+                        raise ValueError("Invalid color table entry name length.")
+                    raw_name = fobj.read(name_len)
                     name = (
                         raw_name.split(b"\x00", 1)[0]
                         .decode("utf-8", errors="replace")
@@ -1237,7 +1372,7 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                     )
                     rgbt = np.fromfile(fobj, ">i4", 4)
                     if rgbt.size != 4:
-                        raise ValueError(f"Truncated color table entry in {path_str}")
+                        raise ValueError("Truncated color table entry in annotation file.")
                     r, g, b, t = (int(x) for x in rgbt)
                     ctab_entries.append((idx, name, r, g, b, t))
 

@@ -1476,6 +1476,202 @@
       justify-content: space-between;
       align-items: center;
     }
+
+    /* ---------------- EXPORT SUFFIX & LOAD PATCH MODAL ---------------- */
+    .export-suffix-box {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: rgba(11, 16, 27, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 7px;
+    }
+    .export-suffix-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .export-suffix-lbl {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-dim);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .input-text-sm {
+      padding: 3px 6px;
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+    .input-text-sm.invalid {
+      border-color: rgba(239, 68, 68, 0.85);
+      color: #fca5a5;
+    }
+    .export-preview-line {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .export-preview-line.invalid {
+      color: #fca5a5;
+    }
+    .loaded-patch-badge {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.10);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      font-size: 10.5px;
+      color: #7dd3fc;
+    }
+    .loaded-patch-badge span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 950;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(5, 8, 15, 0.68);
+      backdrop-filter: blur(2px);
+      padding: 16px;
+    }
+    .modal-overlay.open {
+      display: flex;
+    }
+    .modal-card {
+      width: 440px;
+      max-width: calc(100vw - 32px);
+      max-height: calc(100vh - 48px);
+      display: flex;
+      flex-direction: column;
+      background: rgba(15, 22, 37, 0.98);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 12px;
+      box-shadow: 0 20px 54px rgba(0, 0, 0, 0.65);
+      color: var(--text);
+      overflow: hidden;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .modal-body {
+      padding: 12px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-subhead {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin-bottom: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .patch-dropzone {
+      border: 1.5px dashed rgba(56, 189, 248, 0.45);
+      border-radius: 8px;
+      background: rgba(11, 16, 27, 0.72);
+      padding: 14px 12px;
+      text-align: center;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.14s, background 0.14s;
+    }
+    .patch-dropzone:hover,
+    .patch-dropzone.dragover {
+      border-color: #38bdf8;
+      background: rgba(56, 189, 248, 0.10);
+    }
+    .patch-dropzone-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .patch-dropzone-hint {
+      font-size: 10.5px;
+      color: var(--text-dim);
+    }
+    .patch-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .patch-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: rgba(11, 16, 27, 0.75);
+      border: 1px solid var(--border);
+    }
+    .patch-item:hover {
+      border-color: rgba(56, 189, 248, 0.5);
+    }
+    .patch-item-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .patch-item-name {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .patch-item-sub {
+      font-size: 10px;
+      color: var(--text-muted);
+      display: flex;
+      gap: 6px;
+    }
+    .patch-list-empty {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 10px 8px;
+      text-align: center;
+      background: rgba(11, 16, 27, 0.45);
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
   </style>
 </head>
 <body>
@@ -1566,9 +1762,20 @@
           </div>
           <button class="btn btn-primary" id="btnFlattenNow">Flatten Now</button>
           <div class="btn-row">
-            <button class="btn btn-sm" id="btnLoadTemplate" title="Load or reset the 5 default AutoFlatten template cuts">Reset Default Cuts</button>
-            <button class="btn btn-sm" id="btnExport" title="Save native full-resolution 3D .patch.3d and cuts JSON">Export .patch.3d</button>
+            <button class="btn btn-sm" id="btnLoadTemplate" title="Load or reset the 5 default AutoFlatten template cuts">Reset Cuts</button>
+            <button class="btn btn-sm" id="btnLoadPatch" title="Load an existing FreeSurfer .patch.3d or _cuts.json file">Load Patch…</button>
           </div>
+          <div class="loaded-patch-badge" id="loadedPatchBadge" title="Currently loaded patch file">
+            <span id="lblLoadedPatchName"></span>
+          </div>
+          <div class="export-suffix-box">
+            <div class="export-suffix-row">
+              <label class="export-suffix-lbl" for="inputExportSuffix">Suffix</label>
+              <input type="text" class="input-text input-text-sm" id="inputExportSuffix" placeholder="optional (e.g. v2)" maxlength="64" autocomplete="off" spellcheck="false" title="Optional filename suffix added to exported .patch.3d, .flat.patch.3d, and _cuts.json files" />
+            </div>
+            <div class="export-preview-line" id="exportPreviewLine" title="Output filename preview">lh.realtime.patch.3d</div>
+          </div>
+          <button class="btn btn-sm" id="btnExport" title="Save native full-resolution 3D .patch.3d and cuts JSON">Export .patch.3d</button>
           <button class="btn btn-emerald btn-sm" id="btnExportFlat" title="Run native full-resolution RIGA flattening (~6-10s/hemi) and save .flat.patch.3d">
             Flatten &amp; Export Full-Res (.flat.patch.3d)
           </button>
@@ -1900,6 +2107,41 @@
 
   <div class="toast-stack" id="toastStack"></div>
 
+  <!-- LOAD EXISTING PATCH MODAL -->
+  <div class="modal-overlay" id="loadPatchModal" role="dialog" aria-modal="true" aria-labelledby="loadPatchModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="loadPatchModalTitle">Load Existing Patch</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="hemi-pill-group" id="modalPatchHemiSwitch" style="display:none;" title="Target hemisphere for loaded patch">
+            <button type="button" class="hemi-pill-btn active" data-patch-hemi="lh">LH</button>
+            <button type="button" class="hemi-pill-btn" data-patch-hemi="rh">RH</button>
+          </div>
+          <button type="button" class="tour-close-btn" id="btnCloseLoadPatchModal" title="Close (Esc)" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div>
+          <div class="modal-subhead"><span>Upload Local Patch File</span></div>
+          <input type="file" id="inputPatchFile" accept=".patch.3d,.3d,.json" style="display:none;" />
+          <div class="patch-dropzone" id="patchDropzone" tabindex="0" role="button">
+            <div class="patch-dropzone-title">Click to browse or drop a .patch.3d / _cuts.json file</div>
+            <div class="patch-dropzone-hint">Supports full-hemisphere cut patches, regional sub-patches, and saved GUI cuts JSON (max 32 MB).</div>
+          </div>
+        </div>
+        <div>
+          <div class="modal-subhead">
+            <span id="lblDiscoveredPatchesTitle">Existing Patches on Server</span>
+            <button type="button" class="btn btn-sm" id="btnRefreshPatches" style="padding:2px 7px;font-size:10px;">Refresh</button>
+          </div>
+          <div class="patch-list" id="discoveredPatchList">
+            <div class="patch-list-empty">Scanning subject surf/ and export directory…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- GUIDED TOUR OVERLAY (SIMPLE MODE WORKFLOW) -->
   <div class="tour-overlay" id="tourOverlay" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
     <div class="tour-backdrop" id="tourBackdrop"></div>
@@ -1996,6 +2238,8 @@
 
           // Cuts & Medial wall
           cuts: [],
+          patchLoaded: false,
+          loadedPatchName: null,
           mwallBorderCoarse: [],
           mwall: { available: false, excluded: true, edited: false, closed: true, n_fine: 0, n_coarse: 0, coarse_indices: [], border_fine: [], fine_path: [], coarse_path: [], waypoints_fine: [], waypoints_coarse: [] },
           mwallCut: null,
@@ -2250,12 +2494,26 @@
         teleVertsCard: document.getElementById("teleVertsCard"),
 
         btnLoadTemplate: document.getElementById("btnLoadTemplate"),
+        btnLoadPatch: document.getElementById("btnLoadPatch"),
+        loadedPatchBadge: document.getElementById("loadedPatchBadge"),
+        lblLoadedPatchName: document.getElementById("lblLoadedPatchName"),
+        inputExportSuffix: document.getElementById("inputExportSuffix"),
+        exportPreviewLine: document.getElementById("exportPreviewLine"),
         btnFlattenNow: document.getElementById("btnFlattenNow"),
         chkAutoFlatten: document.getElementById("chkAutoFlatten"),
         chkWarmStart: document.getElementById("chkWarmStart"),
         btnClearCuts: document.getElementById("btnClearCuts"),
         btnExport: document.getElementById("btnExport"),
         btnExportFlat: document.getElementById("btnExportFlat"),
+
+        loadPatchModal: document.getElementById("loadPatchModal"),
+        modalPatchHemiSwitch: document.getElementById("modalPatchHemiSwitch"),
+        btnCloseLoadPatchModal: document.getElementById("btnCloseLoadPatchModal"),
+        inputPatchFile: document.getElementById("inputPatchFile"),
+        patchDropzone: document.getElementById("patchDropzone"),
+        lblDiscoveredPatchesTitle: document.getElementById("lblDiscoveredPatchesTitle"),
+        btnRefreshPatches: document.getElementById("btnRefreshPatches"),
+        discoveredPatchList: document.getElementById("discoveredPatchList"),
 
         btnDrawMode: document.getElementById("btnDrawMode"),
         chkInstantCut: document.getElementById("chkInstantCut"),
@@ -2521,6 +2779,8 @@
           ui.pendingPatchWaypoints = [];
         }
         updateHeaderAndTelemetry();
+        updateExportPreview();
+        updateLoadedPatchBadge();
         updateQcCard();
         updatePendingUI();
         updatePatchUI();
@@ -7721,7 +7981,18 @@
             H.mwallBorderCoarse = msg.mwall_border_coarse || [];
             ingestMwallPayload(H, msg.mwall || H.mwall);
             H.cuts = msg.cuts || [];
+            H.patchLoaded = !!msg.patch_loaded;
+            H.loadedPatchName = msg.loaded_patch_name || null;
             ingestPatchPayload(H, msg.patch || H.patch);
+            if (
+              !isReload &&
+              typeof msg.default_export_suffix === "string" &&
+              msg.default_export_suffix &&
+              el.inputExportSuffix &&
+              !el.inputExportSuffix.value
+            ) {
+              el.inputExportSuffix.value = msg.default_export_suffix;
+            }
             H.dragPreviewCutId = null;
             H.dragPreviewWaypointsCoarse = null;
             H.dragPreviewWaypointsFine = null;
@@ -7794,6 +8065,8 @@
 
             updateHeaderAndTelemetry();
             updateResolutionUI();
+            updateExportPreview();
+            updateLoadedPatchBadge();
             if (H.hemi === ui.activeHemi) {
               updatePendingUI();
               updatePatchUI();
@@ -7806,11 +8079,25 @@
               const allArrived = ui.availableHemis.every((x) => ui.receivedInitHemis.has(x));
               if (allArrived && !ui.didInitialAutoload) {
                 ui.didInitialAutoload = true;
+                const preloadedHemis = ui.availableHemis.filter((x) => hemis[x].patchLoaded);
+                if (preloadedHemis.length === 1 && preloadedHemis[0] !== ui.activeHemi) {
+                  setActiveHemi(preloadedHemis[0], false);
+                }
+                if (preloadedHemis.length > 0) {
+                  const pLines = preloadedHemis.map(
+                    (x) => `${x.toUpperCase()}: ${hemis[x].loadedPatchName || "patch"}`
+                  );
+                  showToast("Loaded CLI Patch", pLines, "info", 5500);
+                }
                 const allowAutoload =
                   new URLSearchParams(location.search).get("autoload") !== "0";
                 const missingCutsHemis = allowAutoload
                   ? ui.availableHemis.filter(
-                      (x) => hemis[x].canAutoloadCuts && hemis[x].cuts.length === 0
+                      (x) =>
+                        hemis[x].canAutoloadCuts &&
+                        !hemis[x].patchLoaded &&
+                        hemis[x].cuts.length === 0 &&
+                        !(hemis[x].patch && hemis[x].patch.is_subpatch)
                     )
                   : [];
                 const unflattenedWithCuts = allowAutoload
@@ -7818,12 +8105,14 @@
                       (x) =>
                         !missingCutsHemis.includes(x) &&
                         !hemis[x].uv &&
-                        (hemis[x].cuts.some((c) => c.enabled) ||
+                        (hemis[x].patchLoaded ||
+                          hemis[x].cuts.some((c) => c.enabled) ||
                           (hemis[x].patch && hemis[x].patch.is_subpatch))
                     )
                   : [];
                 const anyExistingCuts = ui.availableHemis.some(
                   (x) =>
+                    hemis[x].patchLoaded ||
                     hemis[x].cuts.length > 0 ||
                     (hemis[x].patch && hemis[x].patch.is_subpatch)
                 );
@@ -7890,6 +8179,13 @@
           case "cuts_updated": {
             const H = resolveMsgHemi(msg);
             H.cuts = msg.cuts || [];
+            if (msg.cuts_source === "template") {
+              H.loadedPatchName = null;
+              H.patchLoaded = false;
+            } else if (typeof msg.loaded_patch_name === "string" && msg.loaded_patch_name) {
+              H.loadedPatchName = msg.loaded_patch_name;
+              H.patchLoaded = true;
+            }
             if (msg.mwall) {
               ingestMwallPayload(H, msg.mwall);
             }
@@ -7915,8 +8211,27 @@
             if (typeof msg.route_ms === "number") {
               el.teleRoute.textContent = `${msg.route_ms.toFixed(1)} ms`;
             }
+            if (
+              (msg.cuts_source === "patch_file" ||
+                msg.cuts_source === "patch_subpatch" ||
+                msg.cuts_source === "saved_json") &&
+              msg.loaded_patch_name
+            ) {
+              const summary =
+                msg.cuts_source === "patch_subpatch"
+                  ? "Loaded as regional sub-patch"
+                  : `${H.cuts.length} cut${H.cuts.length === 1 ? "" : "s"} restored`;
+              showToast(
+                `Loaded ${H.hemi.toUpperCase()} Patch`,
+                [`${msg.loaded_patch_name} (${summary})`],
+                "success",
+                5000
+              );
+            }
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
+              updateExportPreview();
+              updateLoadedPatchBadge();
               renderCutsList();
               updateSelectedCutEditorUI();
             }
@@ -7929,7 +8244,10 @@
           case "patch_updated": {
             const H = resolveMsgHemi(msg);
             ingestPatchPayload(H, msg.patch || H.patch);
-            if (H.hemi === ui.activeHemi) updatePatchUI();
+            if (H.hemi === ui.activeHemi) {
+              updatePatchUI();
+              updateExportPreview();
+            }
             uploadPatchToGL(H);
             request3DRender();
             request2DRender();
@@ -8230,15 +8548,27 @@
           });
         };
         el.btnExport.onclick = () => {
+          const sCheck = validateExportSuffix(el.inputExportSuffix ? el.inputExportSuffix.value : "");
+          if (!sCheck.ok) {
+            showToast("Invalid Export Suffix", [sCheck.error], "error", 5000);
+            if (el.inputExportSuffix) el.inputExportSuffix.focus();
+            return;
+          }
           const targetH =
             ui.viewMode === "both" && ui.availableHemis.length > 1
               ? "both"
               : ui.activeHemi;
-          sendAction({ action: "export", hemi: targetH });
+          sendAction({ action: "export", hemi: targetH, suffix: sCheck.cleaned });
         };
         if (el.btnExportFlat) {
           el.btnExportFlat.onclick = () => {
             if (ui.exportingFlat) return;
+            const sCheck = validateExportSuffix(el.inputExportSuffix ? el.inputExportSuffix.value : "");
+            if (!sCheck.ok) {
+              showToast("Invalid Export Suffix", [sCheck.error], "error", 5000);
+              if (el.inputExportSuffix) el.inputExportSuffix.focus();
+              return;
+            }
             const targetH =
               ui.viewMode === "both" && ui.availableHemis.length > 1
                 ? "both"
@@ -8247,7 +8577,64 @@
             el.btnExportFlat.disabled = true;
             el.btnExportFlat.textContent = "Flattening Full-Res...";
             setStatus("running", "Starting Full-Res RIGA...", 2);
-            sendAction({ action: "export_flatmap", hemi: targetH });
+            sendAction({ action: "export_flatmap", hemi: targetH, suffix: sCheck.cleaned });
+          };
+        }
+        if (el.inputExportSuffix) {
+          el.inputExportSuffix.addEventListener("input", () => updateExportPreview());
+        }
+        if (el.btnLoadPatch) {
+          el.btnLoadPatch.onclick = () => openLoadPatchModal();
+        }
+        if (el.btnCloseLoadPatchModal) {
+          el.btnCloseLoadPatchModal.onclick = () => closeLoadPatchModal();
+        }
+        if (el.loadPatchModal) {
+          el.loadPatchModal.addEventListener("click", (ev) => {
+            if (ev.target === el.loadPatchModal) closeLoadPatchModal();
+          });
+        }
+        if (el.modalPatchHemiSwitch) {
+          el.modalPatchHemiSwitch.querySelectorAll("[data-patch-hemi]").forEach((btn) => {
+            btn.onclick = () => {
+              const h = btn.dataset.patchHemi;
+              if (!hemis[h] || !hemis[h].loaded) return;
+              patchModalState.targetHemi = h;
+              updateLoadPatchModalHemiButtons();
+              refreshDiscoveredPatches();
+            };
+          });
+        }
+        if (el.btnRefreshPatches) {
+          el.btnRefreshPatches.onclick = () => refreshDiscoveredPatches();
+        }
+        if (el.patchDropzone && el.inputPatchFile) {
+          el.patchDropzone.onclick = () => el.inputPatchFile.click();
+          el.patchDropzone.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              el.inputPatchFile.click();
+            }
+          });
+          el.patchDropzone.addEventListener("dragover", (ev) => {
+            ev.preventDefault();
+            el.patchDropzone.classList.add("dragover");
+          });
+          el.patchDropzone.addEventListener("dragleave", () => {
+            el.patchDropzone.classList.remove("dragover");
+          });
+          el.patchDropzone.addEventListener("drop", (ev) => {
+            ev.preventDefault();
+            el.patchDropzone.classList.remove("dragover");
+            const files = ev.dataTransfer && ev.dataTransfer.files;
+            if (files && files.length > 0) {
+              uploadPatchFile(files[0]);
+            }
+          });
+          el.inputPatchFile.onchange = () => {
+            const file = el.inputPatchFile.files && el.inputPatchFile.files[0];
+            el.inputPatchFile.value = "";
+            if (file) uploadPatchFile(file);
           };
         }
 
@@ -8637,6 +9024,13 @@
 
         // Keyboard shortcuts
         window.addEventListener("keydown", (ev) => {
+          if (patchModalState.open) {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              closeLoadPatchModal();
+            }
+            return;
+          }
           if (tourState.active) {
             if (ev.key === "Escape") {
               ev.preventDefault();
@@ -8647,6 +9041,12 @@
             } else if (ev.key === "ArrowLeft") {
               ev.preventDefault();
               prevTourStep();
+            }
+            return;
+          }
+          if (document.activeElement === el.inputExportSuffix) {
+            if (ev.key === "Escape") {
+              el.inputExportSuffix.blur();
             }
             return;
           }
@@ -9237,6 +9637,270 @@
           request2DRender();
           if (tourState.active) positionTourStep();
         });
+      }
+
+      /* ================================================================
+       * EXPORT SUFFIX & LOAD EXISTING PATCH MODAL
+       * ================================================================ */
+      const patchModalState = {
+        open: false,
+        targetHemi: "lh",
+        uploading: false,
+      };
+
+      const EXPORT_SUFFIX_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,63}$/;
+      const WINDOWS_RESERVED_STEMS = new Set([
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+      ]);
+
+      function getCsrfToken() {
+        const parts = document.cookie ? document.cookie.split(";") : [];
+        for (const p of parts) {
+          const idx = p.indexOf("=");
+          if (idx < 0) continue;
+          const k = p.slice(0, idx).trim();
+          if (k === "af_csrf") {
+            return decodeURIComponent(p.slice(idx + 1).trim());
+          }
+        }
+        return "";
+      }
+
+      function validateExportSuffix(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return { ok: true, cleaned: "", error: "" };
+        if (/[\\/\x00:]/.test(s) || s.includes("..")) {
+          return { ok: false, cleaned: "", error: "No '/', '\\\\', ':' or '..' allowed" };
+        }
+        if (/\s/.test(s)) {
+          return { ok: false, cleaned: "", error: "No spaces allowed in suffix" };
+        }
+        const cleaned = s.replace(/^[._-]+/, "");
+        if (!cleaned || cleaned.endsWith(".")) {
+          return { ok: false, cleaned: "", error: "Must start with letter/digit and not end with '.'" };
+        }
+        if (!EXPORT_SUFFIX_RE.test(cleaned)) {
+          return { ok: false, cleaned: "", error: "Use only A-Z, 0-9, '_', '-', '.' (max 64)" };
+        }
+        if (WINDOWS_RESERVED_STEMS.has(cleaned.split(".")[0].toUpperCase())) {
+          return { ok: false, cleaned: "", error: "Reserved filename stem" };
+        }
+        return { ok: true, cleaned, error: "" };
+      }
+
+      function updateExportPreview() {
+        if (!el.exportPreviewLine) return;
+        const raw = el.inputExportSuffix ? el.inputExportSuffix.value : "";
+        const check = validateExportSuffix(raw);
+        if (!check.ok) {
+          if (el.inputExportSuffix) el.inputExportSuffix.classList.add("invalid");
+          el.exportPreviewLine.classList.add("invalid");
+          el.exportPreviewLine.textContent = check.error;
+          return;
+        }
+        if (el.inputExportSuffix) el.inputExportSuffix.classList.remove("invalid");
+        el.exportPreviewLine.classList.remove("invalid");
+        const H = activeH();
+        const hemiTag = (H && H.hemi) || "lh";
+        let prefix = `${hemiTag}.realtime`;
+        if (H && H.patch && H.patch.is_subpatch) {
+          const pTag = (H.patch.preset_id && H.patch.preset_id !== "full")
+            ? H.patch.preset_id
+            : String(H.patch.mode || "patch").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32) || "patch";
+          prefix = `${hemiTag}.realtime.${pTag}`;
+        }
+        if (check.cleaned) {
+          prefix = `${prefix}.${check.cleaned}`;
+        }
+        el.exportPreviewLine.textContent = `${prefix}.flat.patch.3d`;
+      }
+
+      function updateLoadedPatchBadge() {
+        if (!el.loadedPatchBadge || !el.lblLoadedPatchName) return;
+        const H = activeH();
+        if (H && H.loadedPatchName) {
+          el.loadedPatchBadge.style.display = "flex";
+          el.lblLoadedPatchName.textContent = `Patch: ${H.loadedPatchName}`;
+        } else {
+          el.loadedPatchBadge.style.display = "none";
+          el.lblLoadedPatchName.textContent = "";
+        }
+      }
+
+      function updateLoadPatchModalHemiButtons() {
+        if (!el.modalPatchHemiSwitch) return;
+        const multi = ui.availableHemis.length > 1;
+        el.modalPatchHemiSwitch.style.display = multi ? "inline-flex" : "none";
+        el.modalPatchHemiSwitch.querySelectorAll("[data-patch-hemi]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.patchHemi === patchModalState.targetHemi);
+        });
+        if (el.lblDiscoveredPatchesTitle) {
+          el.lblDiscoveredPatchesTitle.textContent =
+            `Existing ${patchModalState.targetHemi.toUpperCase()} Patches on Server`;
+        }
+      }
+
+      function fmtByteSize(n) {
+        if (!Number.isFinite(n) || n <= 0) return "0 B";
+        if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+        if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+        return `${n} B`;
+      }
+
+      async function refreshDiscoveredPatches() {
+        if (!el.discoveredPatchList) return;
+        el.discoveredPatchList.textContent = "";
+        const loading = document.createElement("div");
+        loading.className = "patch-list-empty";
+        loading.textContent = "Scanning subject surf/ and export directory…";
+        el.discoveredPatchList.appendChild(loading);
+
+        try {
+          const resp = await fetch(`/api/patches?hemi=${encodeURIComponent(patchModalState.targetHemi)}`, {
+            cache: "no-store",
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+          }
+          const items = Array.isArray(data.patches) ? data.patches : [];
+          el.discoveredPatchList.textContent = "";
+          if (items.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "patch-list-empty";
+            empty.textContent = `No existing ${patchModalState.targetHemi}.*.patch.3d or _cuts.json files found.`;
+            el.discoveredPatchList.appendChild(empty);
+            return;
+          }
+          for (const item of items) {
+            const row = document.createElement("div");
+            row.className = "patch-item";
+
+            const meta = document.createElement("div");
+            meta.className = "patch-item-meta";
+            const nameEl = document.createElement("div");
+            nameEl.className = "patch-item-name";
+            nameEl.textContent = item.name;
+            nameEl.title = item.name;
+            const subEl = document.createElement("div");
+            subEl.className = "patch-item-sub";
+            const kindLabel =
+              item.kind === "flat_patch"
+                ? "flat.patch.3d"
+                : item.kind === "cuts_json"
+                  ? "cuts JSON"
+                  : "patch.3d";
+            subEl.textContent = `${item.source} · ${kindLabel} · ${fmtByteSize(item.size_bytes)}`;
+            meta.appendChild(nameEl);
+            meta.appendChild(subEl);
+
+            const loadBtn = document.createElement("button");
+            loadBtn.type = "button";
+            loadBtn.className = "btn btn-primary btn-sm";
+            loadBtn.textContent = "Load";
+            loadBtn.onclick = () => {
+              const targetH = patchModalState.targetHemi;
+              if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
+                setActiveHemi(targetH, false);
+              }
+              closeLoadPatchModal();
+              setStatus("running", `Loading ${item.name}…`, 15);
+              sendAction({
+                action: "load_discovered_patch",
+                hemi: targetH,
+                patch_id: item.id,
+                auto_flatten: el.chkAutoFlatten.checked,
+              });
+            };
+
+            row.appendChild(meta);
+            row.appendChild(loadBtn);
+            el.discoveredPatchList.appendChild(row);
+          }
+        } catch (err) {
+          el.discoveredPatchList.textContent = "";
+          const errEl = document.createElement("div");
+          errEl.className = "patch-list-empty";
+          errEl.textContent = `Could not list patches: ${err.message || err}`;
+          el.discoveredPatchList.appendChild(errEl);
+        }
+      }
+
+      function openLoadPatchModal() {
+        if (!el.loadPatchModal) return;
+        if (tourState.active) endTour();
+        patchModalState.open = true;
+        patchModalState.targetHemi = ui.activeHemi || ui.availableHemis[0] || "lh";
+        updateLoadPatchModalHemiButtons();
+        el.loadPatchModal.classList.add("open");
+        refreshDiscoveredPatches();
+      }
+
+      function closeLoadPatchModal() {
+        if (!el.loadPatchModal) return;
+        patchModalState.open = false;
+        el.loadPatchModal.classList.remove("open");
+      }
+
+      async function uploadPatchFile(file) {
+        if (!file || patchModalState.uploading) return;
+        if (file.size > 32 * 1024 * 1024) {
+          showToast("Patch File Too Large", ["Maximum allowed file size is 32 MB."], "error", 6000);
+          return;
+        }
+        let targetH = patchModalState.targetHemi;
+        const lowerName = String(file.name || "").toLowerCase();
+        if (lowerName.startsWith("lh.") && hemis.lh && hemis.lh.loaded) {
+          targetH = "lh";
+        } else if (lowerName.startsWith("rh.") && hemis.rh && hemis.rh.loaded) {
+          targetH = "rh";
+        }
+        patchModalState.targetHemi = targetH;
+        updateLoadPatchModalHemiButtons();
+
+        patchModalState.uploading = true;
+        setStatus("running", `Loading ${file.name}…`, 15);
+        try {
+          const buf = await file.arrayBuffer();
+          const url = `/api/load-patch?hemi=${encodeURIComponent(targetH)}&filename=${encodeURIComponent(file.name)}`;
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-AutoFlatten-Token": getCsrfToken(),
+            },
+            body: buf,
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+          }
+          closeLoadPatchModal();
+          if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
+            setActiveHemi(targetH, false);
+          }
+          handleServerMessage({
+            type: "cuts_updated",
+            hemi: targetH,
+            cuts: data.cuts,
+            mwall: data.mwall,
+            patch: data.patch,
+            cuts_source: data.cuts_source,
+            loaded_patch_name: data.loaded_patch_name,
+          });
+          if (el.chkAutoFlatten.checked) {
+            sendAction({ action: "flatten", hemi: targetH, warm_start: false });
+          } else {
+            setStatus("ready", "Ready", 100);
+          }
+        } catch (err) {
+          setStatus("error", "Error", 0);
+          showToast("Failed to Load Patch", [err.message || String(err)], "error", 7000);
+        } finally {
+          patchModalState.uploading = false;
+        }
       }
 
       /* ================================================================

@@ -1110,6 +1110,8 @@ def cmd_edit(args):
             open_browser=not args.no_browser,
             template_path=args.template_file,
             parcellation=getattr(args, "parcellation", None),
+            patches=getattr(args, "patches", None),
+            export_suffix=getattr(args, "export_suffix", "") or "",
         )
     except Exception as e:
         print(f"Error starting interactive editor server: {e}")
@@ -1588,6 +1590,18 @@ Examples:
         help="Path to custom JSON template file defining cuts",
     )
     parser_edit.add_argument(
+        "--patch",
+        dest="patches",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Existing FreeSurfer .patch.3d (or _cuts.json) file to preload instead of "
+            "template cuts. Repeat for both hemispheres (e.g. --patch lh.x.patch.3d "
+            "--patch rh.x.patch.3d) or prefix with lh:/rh:."
+        ),
+    )
+    parser_edit.add_argument(
         "--parcellation",
         help=(
             "FreeSurfer parcellation name (e.g. aparc, aparc.a2009s, aparc.DKTatlas) "
@@ -1617,6 +1631,14 @@ Examples:
         help=(
             "Default output directory for exported patches and cuts JSON "
             "(default: <subject_dir>/surf)"
+        ),
+    )
+    parser_edit.add_argument(
+        "--export-suffix",
+        default="",
+        help=(
+            "Optional default filename suffix for exported patches and full-res "
+            "flatmaps (e.g. v2 -> lh.realtime.v2.flat.patch.3d)"
         ),
     )
     parser_edit.add_argument(
