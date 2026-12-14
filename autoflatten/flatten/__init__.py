@@ -63,10 +63,12 @@ from .init import (
 )
 
 from .riga import (
+    RigaCancelledError,
     RigaConfig,
     RigaFlattener,
     align_to_freesurfer_orientation_ccw,
     count_flipped_triangles_np,
+    warmup_riga_numba,
 )
 
 # JAX-dependent symbols are lazily loaded on access so JAX-free backends (RIGA)
@@ -103,10 +105,12 @@ __all__ = [
     # Main class
     "SurfaceFlattener",
     "RigaFlattener",
+    "RigaCancelledError",
     "TopologyError",
     # Configuration
     "FlattenConfig",
     "RigaConfig",
+    "warmup_riga_numba",
     "CoarseToFineConfig",
     "DistanceOptimalScaleConfig",
     "KRingConfig",

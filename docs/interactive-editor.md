@@ -44,7 +44,7 @@ Simple Mode is designed for reviewing and tweaking automatic AutoFlatten results
     - **Both | LH | RH view switch**: By default, both hemispheres are displayed side-by-side in 3D (with mirrored anatomical cameras so **Medial** shows both medial walls at once without occlusion) and side-by-side in 2D at matched physical millimeter scale. Clicking on either hemisphere focuses it for editing, or use the topbar **Both | LH | RH** toggle to expand a single hemisphere full-width.
     - **Left pane (3D Inflated Surface — Full Native Resolution)**: Renders the full-resolution FreeSurfer inflated mesh (~130k–170k vertices per hemisphere) so parcellation borders and geodesic cuts have zero decimation distortion. Drag to orbit, scroll to zoom, right-drag to pan, or click camera presets (**Medial**, **Lateral**, **Ventral**, **Occipital**, **Reset**).
     - **Right pane (2D Flatmap)**: Drag to pan, scroll to zoom, and hover over either pane to see a cross-linked cursor on both surfaces.
-3. **Drag-to-edit cuts**: Click any cut in the **Cuts** list (or click its handle on the 3D surface) to select it, then drag its numbered waypoint handles directly on the 3D cortex. Releasing a handle reroutes the geodesic cut in milliseconds and warm-starts the JAX solver to update the 2D flatmap in ~0.3–1.0 s.
+3. **Drag-to-edit cuts**: Click any cut in the **Cuts** list (or click its handle on the 3D surface) to select it, then drag its numbered waypoint handles directly on the 3D cortex. Releasing a handle reroutes the geodesic cut in milliseconds and warm-starts the RIGA solver to update the 2D flatmap in ~0.1–0.4 s with zero flipped triangles.
 4. **Add, toggle, or reset cuts**:
     - Toggle individual cuts on or off with their checkboxes.
     - Click **+ Add Cut (Click 2 Points)** and click two vertices on the 3D surface to add an extra relief cut.
@@ -88,7 +88,7 @@ The 3D viewport always renders the **full-resolution native FreeSurfer surface**
 | **8k (Default)** | ~8,000 | 16,000 | Sub-second live flattening and general cut adjustments |
 | **16k (Precise)** | ~16,000 | 32,000 | Higher 2D flatmap resolution around narrow sulci and regional boundaries |
 
-Both hemispheres share a single compiled XLA solver kernel and cache their decimated topology after first use, so switching back and forth is instantaneous.
+Both hemispheres run on the JAX-free **RIGA** solver (cached Numba kernels, zero XLA compilation latency) and cache their decimated topology after first use, so switching between `8k` and `16k` is instantaneous.
 
 ---
 
@@ -96,14 +96,15 @@ Both hemispheres share a single compiled XLA solver kernel and cache their decim
 
 Interactive editing runs on the coarse mesh (`8k` or `16k` vertices) for real-time speed, while **all cut paths and sub-patch masks are tracked on the native full-resolution FreeSurfer surface** (~130k–170k vertices).
 
-1. Click **Export .patch.3d** in the sidebar. By default, files are saved to `<subject_dir>/surf/` (or the directory passed via `-o` / `--output-dir`):
-    - `{hemi}.realtime.patch.3d` (or `{hemi}.realtime.<region>.patch.3d` for a sub-patch): native full-resolution FreeSurfer 3D patch file.
+1. **Direct full-resolution flatmap export (recommended)**: Click **Flatten & Export Full-Res (.flat.patch.3d)** in the sidebar to export the native patch + cuts JSON and immediately flatten the full native surface with RIGA (~6–10 s per hemisphere, 0 flipped triangles), saving:
+    - `{hemi}.realtime.flat.patch.3d` (or `{hemi}.realtime.<region>.flat.patch.3d` for a sub-patch): native full-resolution 2D flatmap ready for visualization and downstream analysis.
+    - `{hemi}.realtime.patch.3d`: native full-resolution FreeSurfer 3D patch file.
     - `{hemi}.realtime_cuts.json`: saved cut waypoints and vertex indices (automatically reloaded the next time you run `autoflatten edit` on this subject).
-2. Run `autoflatten flatten` on the exported patch to generate the final native-resolution flatmap:
+2. **Patch-only export**: Click **Export .patch.3d** to save only the 3D patch and cuts JSON to `<subject_dir>/surf/` (or `-o` / `--output-dir`) if you prefer to run flattening offline via the CLI:
 
 ```bash
-# Flatten the exported native-resolution patch
-autoflatten flatten /path/to/subjects/sub-01/surf/lh.realtime.patch.3d
+# Flatten the exported native-resolution patch with RIGA or pyflatten
+autoflatten flatten /path/to/subjects/sub-01/surf/lh.realtime.patch.3d --backend riga
 
 # Optional: generate the 3-panel QC flatmap figure
 autoflatten plot-flatmap /path/to/subjects/sub-01/surf/lh.realtime.flat.patch.3d

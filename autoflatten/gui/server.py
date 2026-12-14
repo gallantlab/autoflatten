@@ -77,7 +77,9 @@ class ServerState:
         return self.engines[target]
 
     def bump_seq(self, hemi: str | None = None) -> int:
-        target = hemi if (hemi and hemi in self.latest_flatten_seq) else self.default_hemi
+        target = (
+            hemi if (hemi and hemi in self.latest_flatten_seq) else self.default_hemi
+        )
         with self.seq_lock:
             self.latest_flatten_seq[target] += 1
             return self.latest_flatten_seq[target]
@@ -91,7 +93,9 @@ class ServerState:
             return out
 
     def current_seq(self, hemi: str | None = None) -> int:
-        target = hemi if (hemi and hemi in self.latest_flatten_seq) else self.default_hemi
+        target = (
+            hemi if (hemi and hemi in self.latest_flatten_seq) else self.default_hemi
+        )
         with self.seq_lock:
             return self.latest_flatten_seq[target]
 
@@ -127,6 +131,7 @@ class HealthHandler(tornado.web.RequestHandler):
         per_hemi = {
             h: {
                 "hemi": e.hemi,
+                "solver": "riga",
                 "n_fine_verts": int(len(e.pts_inf)),
                 "n_fine_faces": int(len(e.polys)),
                 "n_coarse_verts": int(e.v_max),
@@ -143,6 +148,7 @@ class HealthHandler(tornado.web.RequestHandler):
             json.dumps(
                 {
                     "status": "ok",
+                    "solver": "riga",
                     "subject": eng.subject,
                     "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
                     "hemis": list(self.state.hemis),
@@ -178,6 +184,59 @@ class FineMeshHandler(tornado.web.RequestHandler):
 
         with self.state.lock:
             blob = eng.pack_fine_mesh_binary()
+        self.set_header("Content-Type", "application/octet-stream")
+        self.set_header("Cache-Control", "no-store")
+        self.finish(blob)
+
+
+class BaryMapHandler(tornado.web.RequestHandler):
+    """Return binary fine-to-coarse barycentric UV-lift map on ``GET /api/bary-map``."""
+
+    def initialize(self, state: ServerState) -> None:
+        self.state = state
+
+    def get(self) -> None:
+        raw_hemi = self.get_argument("hemi", default=self.state.default_hemi)
+        try:
+            eng = self.state.get_engine(raw_hemi)
+        except ValueError as exc:
+            self.set_status(404)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": str(exc)}))
+            return
+
+        with self.state.lock:
+            blob = eng.pack_bary_map_binary()
+        self.set_header("Content-Type", "application/octet-stream")
+        self.set_header("Cache-Control", "no-store")
+        self.finish(blob)
+
+
+class FullresFlatmapHandler(tornado.web.RequestHandler):
+    """Return binary native full-resolution flatmap preview on ``GET /api/fullres-flatmap``."""
+
+    def initialize(self, state: ServerState) -> None:
+        self.state = state
+
+    def get(self) -> None:
+        raw_hemi = self.get_argument("hemi", default=self.state.default_hemi)
+        try:
+            eng = self.state.get_engine(raw_hemi)
+        except ValueError as exc:
+            self.set_status(404)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": str(exc)}))
+            return
+
+        with self.state.lock:
+            blob = eng.pack_fullres_flatmap_binary()
+        if blob is None:
+            self.set_status(404)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps({"error": f"No full-res flatmap cached for {eng.hemi}."})
+            )
+            return
         self.set_header("Content-Type", "application/octet-stream")
         self.set_header("Cache-Control", "no-store")
         self.finish(blob)
@@ -275,9 +334,8 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                         for h in target_hemis:
                             eng = self.state.engines[h]
                             if use_default:
-                                if (
-                                    len(target_hemis) > 1
-                                    and not eng.can_autoload_cuts([self.state.export_dir])
+                                if len(target_hemis) > 1 and not eng.can_autoload_cuts(
+                                    [self.state.export_dir]
                                 ):
                                     continue
                                 res = eng.load_default_cuts([self.state.export_dir])
@@ -898,7 +956,9 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
                                     eng.patch_coarse_mask is not None
                                     or any(c["enabled"] for c in eng.cuts)
                                 )
-                                if should_flatten and seq_h == self.state.current_seq(h):
+                                if should_flatten and seq_h == self.state.current_seq(
+                                    h
+                                ):
                                     eng.flatten_streaming(
                                         warm_start=False,
                                         on_event=self._emit_from_worker,
@@ -943,6 +1003,46 @@ class FlattenWebSocketHandler(tornado.websocket.WebSocketHandler):
             self.state.executor.submit(self._run_job, task)
             return
 
+        if mtype in ("export_flatmap", "export_fullres"):
+            try:
+                target_hemis = self.state.resolve_hemis(raw_hemi, default_all=False)
+            except ValueError as exc:
+                self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
+                return
+            out_dir = str(msg.get("out_dir") or self.state.export_dir)
+            fast = bool(msg.get("fast", False))
+
+            def task() -> None:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        exports: list[dict[str, Any]] = []
+                        for h in target_hemis:
+                            eng = self.state.engines[h]
+                            res = eng.export_fullres_flatmap(
+                                out_dir,
+                                fast=fast,
+                                on_event=self._emit_from_worker,
+                            )
+                            if res.get("cancelled"):
+                                return
+                            exports.append({"hemi": h, **res})
+                        if not exports:
+                            return
+                        primary = exports[0]
+                        self._emit_from_worker(
+                            {
+                                "type": "export_flatmap_done",
+                                **primary,
+                                "exports": exports,
+                            }
+                        )
+                    finally:
+                        self.state.is_busy = False
+
+            self.state.executor.submit(self._run_job, task)
+            return
+
         self._safe_write(
             json.dumps({"type": "error", "message": f"Unknown message type: {mtype!r}"})
         )
@@ -962,6 +1062,8 @@ def make_app(
             (r"/", IndexHandler, {"static_dir": sdir}),
             (r"/api/health", HealthHandler, {"state": state}),
             (r"/api/fine-mesh", FineMeshHandler, {"state": state}),
+            (r"/api/bary-map", BaryMapHandler, {"state": state}),
+            (r"/api/fullres-flatmap", FullresFlatmapHandler, {"state": state}),
             (r"/ws", FlattenWebSocketHandler, {"state": state}),
             (r"/static/(.*)", tornado.web.StaticFileHandler, {"path": str(sdir)}),
         ],
@@ -1012,9 +1114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _resolve_parcellation_for_hemi(
-    parcellation: str | None, hemi: str
-) -> str | None:
+def _resolve_parcellation_for_hemi(parcellation: str | None, hemi: str) -> str | None:
     if not parcellation:
         return None
     cand = Path(parcellation).expanduser()

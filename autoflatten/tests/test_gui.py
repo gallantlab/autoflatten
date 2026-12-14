@@ -26,7 +26,6 @@ def _write_synthetic_annot(
     region_names: list[str],
 ) -> None:
     """Write a synthetic FreeSurfer .annot partitioning cortex into latitude bands."""
-    n_v = len(pts)
     ctab = [[25, 5, 25, 0, 0]]
     names = ["unknown"]
     for nm in region_names:
@@ -113,9 +112,7 @@ def _make_icosphere(subdivisions: int = 3, radius: float = 60.0):
             ab = _mid(a, b)
             bc = _mid(b, c)
             ca = _mid(c, a)
-            new_faces.extend(
-                [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]
-            )
+            new_faces.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]])
         faces = np.asarray(new_faces, dtype=np.int32)
 
     unit = np.asarray(vert_list, dtype=np.float64)
@@ -306,8 +303,13 @@ def test_gui_engine_cuts_subpatches_and_draw_cut_regression(tmp_path):
     assert any(e["type"] == "flatten_start" and not e["warm_start"] for e in events)
     assert any(e["type"] == "flatten_frame" for e in events)
     assert done["type"] == "flatten_done"
-    assert done["flips"] <= 10
+    assert done["solver"] == "riga"
+    assert done["flips"] == 0
     assert len(done["uv"]) == eng.v_max
+
+    # Cancellation returns early cleanly
+    cancelled = eng.flatten_streaming(warm_start=False, should_cancel=lambda: True)
+    assert cancelled == {"cancelled": True}
 
     # Add custom cut & warm-start
     lateral_v = int(np.argmin(eng.v_base_inf[:, 0]))
@@ -357,7 +359,17 @@ def test_gui_engine_cuts_subpatches_and_draw_cut_regression(tmp_path):
     interior = [i for i in np.flatnonzero(p_mask).tolist() if i not in b_set]
     assert len(interior) >= 2
     w0 = int(interior[0])
-    w1 = int(interior[int(np.argmax(np.linalg.norm(eng.v_base_inf[interior] - eng.v_base_inf[w0], axis=1)))])
+    w1 = int(
+        interior[
+            int(
+                np.argmax(
+                    np.linalg.norm(
+                        eng.v_base_inf[interior] - eng.v_base_inf[w0], axis=1
+                    )
+                )
+            )
+        ]
+    )
 
     sub_cut, _ = eng.add_geodesic_cut([w0, w1], snap_to_mwall=True)
     assert eng.apply_cuts_in_subpatch is True
@@ -365,23 +377,43 @@ def test_gui_engine_cuts_subpatches_and_draw_cut_regression(tmp_path):
     assert all(p_mask[int(v)] for v in sub_cut["waypoints_coarse"])
     assert all(p_mask[int(v)] for v in sub_cut["coarse_indices"])
     done_sub = eng.flatten_streaming(warm_start=False)
-    assert done_sub["flips"] <= 5
+    assert done_sub["flips"] == 0
 
     # Bisecting cut across the sub-patch still yields a clean single-component flatmap
     b_list = sorted(b_set)
     b0 = b_list[0]
-    b1 = int(b_list[int(np.argmax(np.linalg.norm(eng.v_base_inf[b_list] - eng.v_base_inf[b0], axis=1)))])
+    b1 = int(
+        b_list[
+            int(
+                np.argmax(
+                    np.linalg.norm(eng.v_base_inf[b_list] - eng.v_base_inf[b0], axis=1)
+                )
+            )
+        ]
+    )
     eng.clear_cuts()
     eng.add_geodesic_cut([b0, opp_seed, b1], snap_to_mwall=True)
     done_bisect = eng.flatten_streaming(warm_start=False)
-    assert done_bisect["flips"] <= 5
+    assert done_bisect["flips"] == 0
 
-    # Export sub-patch + boundary-drawn sub-patch check
+    # Export sub-patch + direct full-res flatmap export check
     exp_dir = tmp_path / "export_sub"
     exp = eng.export_patch_and_cuts(str(exp_dir))
     _, orig_v, _ = read_patch(exp["patch_path"])
     assert len(orig_v) == exp["n_patch_vertices"]
     assert len(extract_patch_faces(eng.polys, orig_v)) > 0
+
+    fullres_events = []
+    exp_flat = eng.export_fullres_flatmap(
+        str(exp_dir), fast=True, on_event=fullres_events.append
+    )
+    assert any(e["type"] == "fullres_start" for e in fullres_events)
+    assert any(e["type"] == "fullres_progress" for e in fullres_events)
+    assert Path(exp_flat["flat_path"]).is_file()
+    assert exp_flat["flips"] == 0
+    flat_v, flat_orig, _ = read_patch(exp_flat["flat_path"])
+    assert len(flat_v) == exp_flat["n_flat_vertices"]
+    assert np.all(np.isfinite(flat_v[:, :2]))
 
     # Closed-loop boundary patch on lateral side & flip side
     eng.clear_cuts()
@@ -426,7 +458,9 @@ def test_gui_parcellation_discovery_lut_and_projection(tmp_path):
     assert len(aparc["vertex_labels"]) == eng.v_max
     assert len(aparc["face_labels"]) == eng.f_max
     by_name = {p["name"]: p for p in aparc["parcels"]}
-    assert by_name["pericalcarine"]["rgb"] == list(DESIKAN_KILLIANY_LUT["pericalcarine"])
+    assert by_name["pericalcarine"]["rgb"] == list(
+        DESIKAN_KILLIANY_LUT["pericalcarine"]
+    )
     assert by_name["cuneus"]["rgb"] == list(DESIKAN_KILLIANY_LUT["cuneus"])
     assert by_name["lingual"]["rgb"] == list(DESIKAN_KILLIANY_LUT["lingual"])
 
@@ -565,7 +599,9 @@ def test_gui_server_http_and_websocket(tmp_path):
             assert json.loads(hlth_resp.body)["status"] == "ok"
 
             ws_req = tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws")
-            ws = await tornado_ws.websocket_connect(ws_req, max_message_size=16 * 1024 * 1024)
+            ws = await tornado_ws.websocket_connect(
+                ws_req, max_message_size=16 * 1024 * 1024
+            )
 
             async def _recv():
                 raw = await asyncio.wait_for(ws.read_message(), timeout=20.0)
@@ -809,7 +845,9 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
         "rh.fiducial",
         "rh.sphere.reg",
     ):
-        (sub_dir / "surf" / fname).write_bytes((sub_rh_src / "surf" / fname).read_bytes())
+        (sub_dir / "surf" / fname).write_bytes(
+            (sub_rh_src / "surf" / fname).read_bytes()
+        )
     # Deliberately omit rh.curv to exercise _estimate_curvature_from_surface fallback
     (subjects_dir / "fsaverage" / "surf" / "rh.sphere.reg").write_bytes(
         (sub_rh_src.parent / "fsaverage" / "surf" / "rh.sphere.reg").read_bytes()
@@ -837,16 +875,14 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
     )
 
     # Both hemispheres are decimated for solver speed while keeping full-res pts_inf,
-    # and share the same compiled XLA solver function and capacity buckets.
+    # and run on the JAX-free RIGA solver without XLA capacity buckets.
     assert eng_lh.v_max < len(eng_lh.pts_inf)
     assert eng_rh.v_max < len(eng_rh.pts_inf)
-    assert np.std(eng_rh.curv) > 1e-3  # Fallback curvature estimation populated non-zero sulci/gyri
-    assert eng_lh._multi_step_fn is eng_rh._multi_step_fn
-    assert (eng_lh.v_cap, eng_lh.f_cap, eng_lh.e_cap) == (
-        eng_rh.v_cap,
-        eng_rh.f_cap,
-        eng_rh.e_cap,
-    )
+    assert (
+        np.std(eng_rh.curv) > 1e-3
+    )  # Fallback curvature estimation populated non-zero sulci/gyri
+    assert eng_lh.get_init_payload()["solver"] == "riga"
+    assert eng_rh.get_init_payload()["solver"] == "riga"
 
     async def _run():
         export_dir = str(tmp_path / "dual_export")
@@ -866,8 +902,9 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
             )
             assert hlth["hemi"] == "both"
             assert hlth["hemis"] == ["lh", "rh"]
+            assert hlth["solver"] == "riga"
 
-            # Verify binary /api/fine-mesh payload for both hemispheres
+            # Verify binary /api/fine-mesh and /api/bary-map payloads for both hemispheres
             for h, eng in (("lh", eng_lh), ("rh", eng_rh)):
                 resp = await http_client.fetch(
                     f"http://127.0.0.1:{port}/api/fine-mesh?hemi={h}"
@@ -886,6 +923,17 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
                     32 + nf * 12 + ff * 12 + nf * 4 + nf * 4 + nc * 4 + nb * 4 + nf
                 )
                 assert len(resp.body) == expected_len
+
+                bresp = await http_client.fetch(
+                    f"http://127.0.0.1:{port}/api/bary-map?hemi={h}"
+                )
+                assert bresp.code == 200
+                bmagic, bnf, bncf, bhcode = struct.unpack("<4s3I", bresp.body[:16])
+                assert bmagic == b"AFB1"
+                assert bnf == len(eng.pts_inf)
+                assert bncf == eng.f_max
+                assert bhcode == (0 if h == "lh" else 1)
+                assert len(bresp.body) == 16 + bnf * 12
 
             ws_req = tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws")
             ws = await tornado_ws.websocket_connect(
@@ -1021,6 +1069,36 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
                 assert Path(item["patch_path"]).is_file()
                 assert Path(item["cuts_json_path"]).is_file()
 
+            # Flatten & export full-res flatmap for LH via WebSocket
+            await ws.write_message(
+                json.dumps({"action": "export_flatmap", "hemi": "lh", "fast": True})
+            )
+            got_flat_done = None
+            got_fullres_start = False
+            while got_flat_done is None:
+                ev = await _recv()
+                if ev["type"] == "fullres_start" and ev["hemi"] == "lh":
+                    got_fullres_start = True
+                elif ev["type"] == "export_flatmap_done":
+                    got_flat_done = ev
+            assert got_fullres_start is True
+            assert Path(got_flat_done["flat_path"]).is_file()
+            assert got_flat_done["flips"] == 0
+            assert got_flat_done["has_fullres_preview"] is True
+            assert "qc" in got_flat_done
+            assert len(got_flat_done["qc"]["hist_counts"]) == 24
+
+            fresp = await http_client.fetch(
+                f"http://127.0.0.1:{port}/api/fullres-flatmap?hemi=lh"
+            )
+            assert fresp.code == 200
+            fmagic, fnv, fnf, fhcode, _ = struct.unpack("<4s4I", fresp.body[:20])
+            assert fmagic == b"AFF1"
+            assert fnv == got_flat_done["n_flat_vertices"]
+            assert fnf == got_flat_done["n_flat_faces"]
+            assert fhcode == 0
+            assert len(fresp.body) == 20 + fnv * 8 + fnf * 12 + fnv * 4 + fnv * 4
+
             # Reset template cuts on LH -> medial wall resets to default unedited mask
             await ws.write_message(
                 json.dumps(
@@ -1051,3 +1129,70 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
             state.shutdown()
 
     asyncio.run(_run())
+
+
+def test_gui_engine_imports_without_jax():
+    """Importing autoflatten.gui.engine must not require or import JAX."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import autoflatten.gui.engine as eng; "
+        "assert 'jax' not in sys.modules, 'GUI engine unexpectedly imported jax'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_gui_mismatched_curv_falls_back_to_surface_estimate(tmp_path):
+    """A .curv file whose length mismatches the surface falls back cleanly."""
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="rh")
+    # Overwrite rh.curv with wrong vertex count (e.g. from another FreeSurfer run)
+    nib.freesurfer.write_morph_data(
+        str(sub_dir / "surf" / "rh.curv"),
+        np.ones(999, dtype=np.float32),
+    )
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="rh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=500,
+        template_path=str(tpl_path),
+    )
+    assert len(eng.curv) == len(eng.pts_inf)
+    assert np.std(eng.curv) > 1e-3
+
+
+def test_project_unordered_cut_bridges_three_plus_components(tmp_path):
+    """_project_unordered_cut_to_coarse must bridge 3+ disconnected components into 1."""
+    from scipy.sparse import csgraph
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=500,
+        template_path=str(tpl_path),
+    )
+    # Pick 4 mutually non-adjacent cortical vertices to force >= 3 disconnected components
+    cortex_c = eng._cortex_coarse_indices
+    chosen = []
+    for cv in cortex_c:
+        nbs = set(
+            eng.coarse_csr.indices[
+                eng.coarse_csr.indptr[cv] : eng.coarse_csr.indptr[cv + 1]
+            ].tolist()
+        )
+        if all(int(p) not in nbs and int(p) != int(cv) for p in chosen):
+            chosen.append(int(cv))
+            if len(chosen) == 4:
+                break
+    assert len(chosen) == 4
+    fine_pts = eng.coarse_to_full_idx[np.asarray(chosen, dtype=np.int64)]
+    projected = eng._project_unordered_cut_to_coarse(fine_pts)
+    sub_csr = eng.coarse_csr[projected][:, projected]
+    n_comp, _ = csgraph.connected_components(sub_csr, directed=False)
+    assert n_comp == 1
+    assert set(chosen).issubset(set(projected.tolist()))

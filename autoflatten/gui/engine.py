@@ -1,14 +1,14 @@
 """Real-time interactive cortical surface cut-and-flatten engine.
 
-Adapts ``InteractiveCoarseSession`` into a clean, thread-safe backend engine
-with:
+Provides a thread-safe backend engine powered by RIGA (Rapid Injective
+Geodesic-ARAP) with zero JAX/XLA dependency:
 - One-time subject loading, medial-wall resolution, cortical decimation, and
-  fixed-shape XLA ``@jax.jit`` solver precompilation (zero XLA recompilation
-  across cut edits).
+  cached Numba kernel warmup (zero XLA compilation latency).
 - Interactive template-cut loading and sub-100ms CSR geodesic cut routing.
-- Chunked streaming optimization emitting live UV frames, flips, metric error,
-  and per-vertex distortion maps.
-- Native-resolution FreeSurfer ``.patch.3d`` + cut JSON export.
+- Streaming flip-free RIGA optimization with warm-starting, instant
+  cancellation, live UV frames, metric error, and per-vertex distortion maps.
+- Native-resolution FreeSurfer ``.patch.3d``, cut JSON, and direct full-res
+  ``.flat.patch.3d`` export.
 """
 
 from __future__ import annotations
@@ -21,8 +21,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import igl
-import jax
-import jax.numpy as jnp
 import nibabel as nib
 import numpy as np
 from numba import njit
@@ -37,20 +35,19 @@ from autoflatten.core import (
     fill_holes_in_patch,
     map_cuts_to_subject,
 )
-from autoflatten.flatten.algorithm import (
+from autoflatten.flatten.mesh_utils import (
     TopologyError,
-    _fit_quadratic_minimum,
     count_boundary_loops,
     remove_isolated_vertices,
     remove_small_components,
 )
-from autoflatten.flatten.distance import compute_kring_geodesic_distances_angular
-from autoflatten.flatten.energy import (
-    compute_3d_surface_area,
-    prepare_compact_smoothing_data,
-    prepare_undirected_metric_edges,
+from autoflatten.flatten.riga import (
+    RigaCancelledError,
+    RigaConfig,
+    RigaFlattener,
+    count_flipped_triangles_np,
+    warmup_riga_numba,
 )
-from autoflatten.flatten.init import flipfree_init, scale_to_area
 from autoflatten.freesurfer import (
     create_patch_file,
     extract_patch_faces,
@@ -102,7 +99,7 @@ _PARCELLATION_PRIORITY: dict[str, int] = {
     "aparc.a2009s": 3,
 }
 
-_SHARED_MULTI_STEP_FNS: dict[tuple[int, int], Any] = {}
+_RIGA_WARMED_UP: bool = False
 
 RESOLUTION_PRESETS: list[dict[str, Any]] = [
     {
@@ -295,9 +292,7 @@ def _dijkstra_plane_csr_nb(
     return out
 
 
-def _largest_face_component_verts(
-    faces: np.ndarray, n_total_verts: int
-) -> np.ndarray:
+def _largest_face_component_verts(faces: np.ndarray, n_total_verts: int) -> np.ndarray:
     """Return boolean mask over ``n_total_verts`` for the single largest face component."""
     mask = np.zeros(n_total_verts, dtype=bool)
     if len(faces) == 0:
@@ -359,29 +354,6 @@ def _make_chordless_simple_path(path: list[int], csr: Any) -> list[int]:
     return out
 
 
-def _largest_face_component_verts(
-    faces: np.ndarray, n_total_verts: int
-) -> np.ndarray:
-    """Return boolean mask over ``n_total_verts`` for the single largest face component."""
-    mask = np.zeros(n_total_verts, dtype=bool)
-    if len(faces) == 0:
-        return mask
-    u_verts, inv = np.unique(faces, return_inverse=True)
-    f_loc = inv.reshape(-1, 3)
-    row = np.concatenate([f_loc[:, 0], f_loc[:, 1], f_loc[:, 2]])
-    col = np.concatenate([f_loc[:, 1], f_loc[:, 2], f_loc[:, 0]])
-    data = np.ones(len(row), dtype=np.int8)
-    adj = csr_matrix((data, (row, col)), shape=(len(u_verts), len(u_verts)))
-    adj = adj + adj.T
-    n_comp, labels = csgraph.connected_components(adj, directed=False)
-    if n_comp == 1:
-        mask[u_verts] = True
-        return mask
-    largest_cid = int(np.argmax(np.bincount(labels)))
-    mask[u_verts[labels == largest_cid]] = True
-    return mask
-
-
 def _compute_flip_stats(
     uv_sub: np.ndarray, f_sub: np.ndarray
 ) -> tuple[int, np.ndarray]:
@@ -405,7 +377,7 @@ def _compute_flip_stats(
 
 
 class RealtimeFlattenEngine:
-    """Stateful real-time coarse cortical flattening engine with 0 ms XLA recompile."""
+    """Stateful real-time cortical flattening engine powered by RIGA."""
 
     def __init__(
         self,
@@ -429,7 +401,9 @@ class RealtimeFlattenEngine:
             Path(subjects_dir).resolve() if subjects_dir else self.subject_dir.parent
         )
         self.target_coarse_faces = int(target_coarse_faces)
-        self.template_path = str(template_path) if template_path else fsaverage_cut_template
+        self.template_path = (
+            str(template_path) if template_path else fsaverage_cut_template
+        )
 
         surf_dir = self.subject_dir / "surf"
         inf_path = surf_dir / f"{hemi}.inflated"
@@ -453,15 +427,26 @@ class RealtimeFlattenEngine:
                 + np.asarray(pts_pial, dtype=np.float64)
             ) * 0.5
 
+        curv_loaded = False
         if curv_path.exists():
-            self.curv = np.asarray(
+            raw_curv = np.asarray(
                 nib.freesurfer.read_morph_data(str(curv_path)), dtype=np.float64
             )
-        else:
+            if len(raw_curv) == len(self.pts_inf):
+                self.curv = raw_curv
+                curv_loaded = True
+            else:
+                print(
+                    f"Warning: {curv_path.name} has {len(raw_curv):,} vertices "
+                    f"(expected {len(self.pts_inf):,}); estimating curvature from surface."
+                )
+        if not curv_loaded:
             wm_curv_src = surf_dir / f"{hemi}.smoothwm"
             if wm_curv_src.exists():
                 pts_curv_src, _ = read_surface(str(wm_curv_src))
                 pts_curv_arr = np.asarray(pts_curv_src, dtype=np.float64)
+                if len(pts_curv_arr) != len(self.pts_inf):
+                    pts_curv_arr = self.pts_fid
             else:
                 pts_curv_arr = self.pts_fid
             self.curv = self._estimate_curvature_from_surface(pts_curv_arr, self.polys)
@@ -487,8 +472,10 @@ class RealtimeFlattenEngine:
         self._full_inf_tree = cKDTree(self.pts_inf)
         self._full_fid_tree = cKDTree(self.pts_fid)
         keep_cort_f = ~np.any(mwall_mask[self.polys], axis=1)
-        self.cortex_polys = np.ascontiguousarray(self.polys[keep_cort_f], dtype=np.int32)
-        self.cortex_fine_csr: sp.csr_matrix | None = None
+        self.cortex_polys = np.ascontiguousarray(
+            self.polys[keep_cort_f], dtype=np.int32
+        )
+        self.cortex_fine_csr: csr_matrix | None = None
 
         # Warm up Numba CSR Dijkstra kernel so interactive cut routing stays <20 ms
         if self.fine_csr.nnz > 0:
@@ -520,28 +507,12 @@ class RealtimeFlattenEngine:
         self.fine_inf_csr = _build_surface_csr(self.pts_inf, self.polys)
         self.normals_fine_inf = self._compute_outward_normals(self.pts_inf, self.polys)
 
-        # Optimizer hyperparameters & per-resolution coarse mesh / XLA cache
-        self.k_ring = 3
-        self.n_neighbors = 6
-        self.n_coarse_steps = 7
-        self.cap_deg = 12
+        # Per-resolution coarse mesh cache + one-time RIGA Numba kernel warmup
         self._resolution_cache: dict[int, dict[str, Any]] = {}
-
-        # Warm up Numba angular k-ring kernel on a tiny tetrahedron
-        tet_v = np.array(
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
-        tet_f = np.array(
-            [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], dtype=np.int32
-        )
-        compute_kring_geodesic_distances_angular(
-            tet_v,
-            tet_f,
-            k=self.k_ring,
-            n_samples_per_ring=self.n_neighbors,
-            return_padded=True,
-        )
+        global _RIGA_WARMED_UP
+        if not _RIGA_WARMED_UP:
+            warmup_riga_numba()
+            _RIGA_WARMED_UP = True
 
         self._activate_coarse_level(self.target_coarse_faces)
         self._refresh_mwall_loop_and_waypoints(n_waypoints=12)
@@ -551,6 +522,7 @@ class RealtimeFlattenEngine:
         self.last_uv: np.ndarray | None = None
         self._last_sub_to_base: np.ndarray | None = None
         self._last_flatten_cache: dict[str, Any] | None = None
+        self._last_fullres_cache: dict[str, Any] | None = None
         self._cut_removed_since_flatten = False
 
         # Active sub-patch selection state (None = full hemisphere)
@@ -587,10 +559,12 @@ class RealtimeFlattenEngine:
 
     @staticmethod
     def _compute_outward_normals(pts: np.ndarray, tris: np.ndarray) -> np.ndarray:
-        n_arr = np.asarray(igl.per_vertex_normals(pts, tris), dtype=np.float64)
-        va = pts[tris[:, 0]]
-        vb = pts[tris[:, 1]]
-        vc = pts[tris[:, 2]]
+        pts_f = np.ascontiguousarray(pts, dtype=np.float64)
+        tris_i = np.ascontiguousarray(tris, dtype=np.int32)
+        n_arr = np.asarray(igl.per_vertex_normals(pts_f, tris_i), dtype=np.float64)
+        va = pts_f[tris_i[:, 0]]
+        vb = pts_f[tris_i[:, 1]]
+        vc = pts_f[tris_i[:, 2]]
         if float(np.sum(va * np.cross(vb, vc))) < 0.0:
             n_arr = -n_arr
         n_len = np.linalg.norm(n_arr, axis=1, keepdims=True)
@@ -627,7 +601,7 @@ class RealtimeFlattenEngine:
         return np.ascontiguousarray(h, dtype=np.float64)
 
     def _activate_coarse_level(self, target_coarse_faces: int) -> None:
-        """Build or restore a cached decimated coarse mesh + fixed-shape XLA solver."""
+        """Build or restore a cached decimated coarse mesh for interactive flattening."""
         tf = int(target_coarse_faces)
         self.target_coarse_faces = tf
         cached = self._resolution_cache.get(tf)
@@ -694,9 +668,7 @@ class RealtimeFlattenEngine:
         if self.coarse_inf_csr.nnz > 0 and len(self.v_base_fid) > 0:
             for i in range(len(self.v_base_fid)):
                 if self.coarse_inf_csr.indptr[i + 1] > self.coarse_inf_csr.indptr[i]:
-                    dw = int(
-                        self.coarse_inf_csr.indices[self.coarse_inf_csr.indptr[i]]
-                    )
+                    dw = int(self.coarse_inf_csr.indices[self.coarse_inf_csr.indptr[i]])
                     self._shortest_straight_path_inf(
                         i, dw, coarse=True, avoid_mwall=False
                     )
@@ -704,27 +676,18 @@ class RealtimeFlattenEngine:
 
         self.v_max = len(self.v_base_fid)
         self.f_max = len(self.f_base)
-        if self.v_max <= 1024:
-            self.v_cap = max(256, ((self.v_max + 255) // 256) * 256)
-        else:
-            self.v_cap = ((self.v_max + 2047) // 2048) * 2048
-        if self.f_max <= 2048:
-            self.f_cap = max(512, ((self.f_max + 511) // 512) * 512)
-        else:
-            self.f_cap = ((self.f_max + 4095) // 4096) * 4096
-        self.e_max = self.v_max * self.k_ring * self.n_neighbors
-        self.e_cap = self.v_cap * self.k_ring * self.n_neighbors
         self.fine_to_coarse_idx = self._query_active_coarse_inf(self.pts_inf).astype(
             np.int32
         )
-        self._multi_step_fn = self._build_fixed_shape_xla()
-        self._warmup_xla()
+        self.bary_face_idx, self.bary_weights = self._compute_barycentric_lift_map()
 
         cache_keys = (
             "v_base_fid",
             "f_base",
             "coarse_to_full_idx",
             "fine_to_coarse_idx",
+            "bary_face_idx",
+            "bary_weights",
             "_mwall_coarse_mask",
             "inf_center",
             "v_base_inf",
@@ -738,13 +701,45 @@ class RealtimeFlattenEngine:
             "normals_base_inf",
             "v_max",
             "f_max",
-            "e_max",
-            "v_cap",
-            "f_cap",
-            "e_cap",
-            "_multi_step_fn",
         )
         self._resolution_cache[tf] = {k: getattr(self, k) for k in cache_keys}
+
+    def _compute_barycentric_lift_map(self) -> tuple[np.ndarray, np.ndarray]:
+        """Compute fine-to-coarse barycentric triangle coordinates in inflated space."""
+        pts_inf_c = np.ascontiguousarray(
+            self.pts_inf - self.inf_center, dtype=np.float64
+        )
+        v_c = np.ascontiguousarray(self.v_base_inf, dtype=np.float64)
+        f_c = np.ascontiguousarray(self.f_base, dtype=np.int64)
+        if len(pts_inf_c) == 0 or len(f_c) == 0:
+            return np.zeros(len(pts_inf_c), dtype=np.uint32), np.zeros(
+                (len(pts_inf_c), 2), dtype=np.float32
+            )
+        _, fi, closest = igl.point_mesh_squared_distance(pts_inf_c, v_c, f_c)
+        fi_arr = np.asarray(fi, dtype=np.int64).ravel()
+        closest_arr = np.asarray(closest, dtype=np.float64)
+        a = v_c[f_c[fi_arr, 0]]
+        b = v_c[f_c[fi_arr, 1]]
+        c = v_c[f_c[fi_arr, 2]]
+        v0 = b - a
+        v1 = c - a
+        v2 = closest_arr - a
+        d00 = np.einsum("ij,ij->i", v0, v0)
+        d01 = np.einsum("ij,ij->i", v0, v1)
+        d11 = np.einsum("ij,ij->i", v1, v1)
+        d20 = np.einsum("ij,ij->i", v2, v0)
+        d21 = np.einsum("ij,ij->i", v2, v1)
+        denom = np.maximum(d00 * d11 - d01 * d01, 1e-24)
+        w1 = (d11 * d20 - d01 * d21) / denom
+        w2 = (d00 * d21 - d01 * d20) / denom
+        w0 = 1.0 - w1 - w2
+        w_all = np.clip(np.column_stack([w0, w1, w2]), 0.0, 1.0)
+        w_sum = np.maximum(w_all.sum(axis=1, keepdims=True), 1e-12)
+        w_all /= w_sum
+        return (
+            np.ascontiguousarray(fi_arr, dtype=np.uint32),
+            np.ascontiguousarray(w_all[:, :2], dtype=np.float32),
+        )
 
     def _current_resolution_id(self) -> str:
         for preset in RESOLUTION_PRESETS:
@@ -752,16 +747,12 @@ class RealtimeFlattenEngine:
                 return str(preset["id"])
         return "16k" if self.v_max >= 12000 else "8k"
 
-    def set_coarse_resolution(
-        self, target_coarse_faces: int | str
-    ) -> dict[str, Any]:
+    def set_coarse_resolution(self, target_coarse_faces: int | str) -> dict[str, Any]:
         """Switch interactive coarse mesh resolution (e.g. ``'8k'`` / ``16000`` or ``'16k'`` / ``32000``)."""
         t0 = time.perf_counter()
         if isinstance(target_coarse_faces, str):
             raw_s = target_coarse_faces.strip().lower()
-            matched = next(
-                (p for p in RESOLUTION_PRESETS if p["id"] == raw_s), None
-            )
+            matched = next((p for p in RESOLUTION_PRESETS if p["id"] == raw_s), None)
             if matched is not None:
                 tf = int(matched["target_faces"])
             else:
@@ -812,7 +803,11 @@ class RealtimeFlattenEngine:
             )
         )
         old_bnd_fine = (
-            [int(f) for f in self.patch_boundary_waypoints_fine if 0 <= int(f) < n_fine_total]
+            [
+                int(f)
+                for f in self.patch_boundary_waypoints_fine
+                if 0 <= int(f) < n_fine_total
+            ]
             if self.patch_boundary_waypoints_fine
             else [
                 int(old_c2f[int(w)])
@@ -884,9 +879,7 @@ class RealtimeFlattenEngine:
                 except ValueError:
                     rerouted = False
             if not rerouted:
-                coarse_raw = self._project_unordered_cut_to_coarse(
-                    cut["fine_indices"]
-                )
+                coarse_raw = self._project_unordered_cut_to_coarse(cut["fine_indices"])
                 coarse_verts, wps, snap_mw = (
                     self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
                 )
@@ -952,192 +945,30 @@ class RealtimeFlattenEngine:
 
         mwall_label = self.subject_dir / "label" / f"{self.hemi}.Medial_wall.label"
         if mwall_label.exists():
-            return np.asarray(
-                read_freesurfer_label(str(mwall_label)), dtype=np.int64
-            )
+            return np.asarray(read_freesurfer_label(str(mwall_label)), dtype=np.int64)
 
         return np.array([], dtype=np.int64)
 
-    def _build_fixed_shape_xla(self):
-        cache_key = (int(self.n_coarse_steps), int(self.cap_deg))
-        existing = _SHARED_MULTI_STEP_FNS.get(cache_key)
-        if existing is not None:
-            return existing
-
-        n_coarse_steps = self.n_coarse_steps
-
-        @jax.jit
-        def multi_step_fixed(
-            u_init,
-            faces_j,
-            face_active_j,
-            eu_j,
-            ev_j,
-            et_j,
-            ew_j,
-            bn_j,
-            bm_j,
-            sc_j,
-            avg_nbrs_f32,
-            n_active_verts_f32,
-            ld,
-            la,
-            na,
-            max_steps,
-            s_tol,
-        ):
-            def _jd_fn(u):
-                diff = u[ev_j] - u[eu_j]
-                dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
-                return jnp.sum(ew_j * (dists - et_j) ** 2)
-
-            def _ja_fn(u):
-                v0, v1, v2 = u[faces_j[:, 0]], u[faces_j[:, 1]], u[faces_j[:, 2]]
-                areas = 0.5 * (
-                    (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
-                    - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
-                )
-                ratio = jnp.clip(areas, -40.0, 40.0)
-                err = jax.nn.softplus(10.0 * ratio) / 10.0 - ratio
-                return jnp.sum(face_active_j * err)
-
-            def _smooth(g):
-                def s_body(_, cur_g):
-                    nbr_sum = jnp.sum(
-                        jnp.where(bm_j[:, :, None], cur_g[bn_j], 0.0), axis=1
-                    )
-                    return (cur_g + nbr_sum) / sc_j[:, None]
-
-                return jax.lax.fori_loop(0, na, s_body, g)
-
-            def _one_step(uv):
-                g_d = jax.grad(_jd_fn)(uv)
-                g_a = jax.grad(_ja_fn)(uv)
-                grad = ld * (g_d / avg_nbrs_f32) + la * g_a
-                grad_s = jax.lax.cond(na > 0, _smooth, lambda x: x, grad)
-
-                d = grad_s / (jnp.linalg.norm(grad_s) + 1e-20)
-                max_grad = jnp.max(jnp.abs(d))
-                mean_grad = jnp.sum(jnp.abs(d)) / jnp.maximum(
-                    2.0 * n_active_verts_f32, 1.0
-                )
-                max_dt = 1000.0 / (max_grad + 1e-20)
-                min_dt = jnp.minimum(0.001 / (mean_grad + 1e-20), max_dt / 1000.0)
-                alphas = jnp.logspace(
-                    jnp.log10(min_dt), jnp.log10(max_dt), n_coarse_steps
-                )
-
-                du = uv[ev_j] - uv[eu_j]
-                dd = d[ev_j] - d[eu_j]
-                v0, v1, v2 = uv[faces_j[:, 0]], uv[faces_j[:, 1]], uv[faces_j[:, 2]]
-                e1, e2 = v1 - v0, v2 - v0
-                d0, d1, d2 = d[faces_j[:, 0]], d[faces_j[:, 1]], d[faces_j[:, 2]]
-                dd1, dd2 = d1 - d0, d2 - d0
-
-                def _eval_ray(alpha):
-                    diff = du - alpha * dd
-                    dists = jnp.sqrt(jnp.sum(diff * diff, axis=1) + 1e-12)
-                    jd = jnp.sum(ew_j * (dists - et_j) ** 2)
-                    a1 = e1 - alpha * dd1
-                    a2 = e2 - alpha * dd2
-                    areas = 0.5 * (a1[:, 0] * a2[:, 1] - a2[:, 0] * a1[:, 1])
-                    ratio = jnp.clip(areas, -40.0, 40.0)
-                    ja = jnp.sum(
-                        face_active_j * (jax.nn.softplus(10.0 * ratio) / 10.0 - ratio)
-                    )
-                    return ld * jd + la * ja
-
-                e0 = _eval_ray(jnp.float32(0.0))
-                energies = jax.lax.map(_eval_ray, alphas, batch_size=4)
-                bi = jnp.argmin(energies)
-                be = energies[bi]
-                ba = alphas[bi]
-
-                il = jnp.maximum(bi - 1, 0)
-                ir = jnp.minimum(bi + 1, n_coarse_steps - 1)
-                aq = _fit_quadratic_minimum(
-                    alphas[il],
-                    alphas[bi],
-                    alphas[ir],
-                    energies[il],
-                    energies[bi],
-                    energies[ir],
-                )
-                eq = _eval_ray(aq)
-                use_q = eq < be
-                ce = jnp.where(use_q, eq, be)
-                ca = jnp.where(use_q, aq, ba)
-
-                use_0 = e0 <= ce
-                fe = jnp.where(use_0, e0, ce)
-                fa = jnp.where(use_0, jnp.float32(0.0), ca)
-                fuv = jnp.where(use_0, uv, uv - fa * d)
-                return fuv, fe, fa
-
-            def cond_fn(state):
-                _, sc, _, _, stop = state
-                return (sc < max_steps) & (~stop)
-
-            def body_fn(state):
-                u_cur, sc, os_cur, has_os, _ = state
-                next_u, e_new, alpha = _one_step(u_cur)
-                stop_tol = (
-                    has_os
-                    & (e_new > 0.0)
-                    & ((100.0 * (os_cur - e_new) / jnp.maximum(e_new, 1e-20)) < s_tol)
-                )
-                stop = stop_tol | (alpha == 0.0)
-                return (next_u, sc + 1, e_new, jnp.bool_(True), stop)
-
-            return jax.lax.while_loop(
-                cond_fn,
-                body_fn,
-                (
-                    u_init,
-                    jnp.int32(0),
-                    jnp.float32(0.0),
-                    jnp.bool_(False),
-                    jnp.bool_(False),
-                ),
-            )
-
-        _SHARED_MULTI_STEP_FNS[cache_key] = multi_step_fixed
-        return multi_step_fixed
-
-    def _warmup_xla(self) -> None:
-        dummy_uv = jnp.zeros((self.v_cap, 2), dtype=jnp.float32)
-        faces_pad = np.zeros((self.f_cap, 3), dtype=np.int32)
-        faces_pad[: self.f_max] = self.f_base
-        dummy_f = jnp.asarray(faces_pad, dtype=jnp.int32)
-        fa_pad = np.zeros(self.f_cap, dtype=jnp.float32)
-        fa_pad[: self.f_max] = 1.0
-        dummy_fa = jnp.asarray(fa_pad, dtype=jnp.float32)
-        dummy_eu = jnp.zeros(self.e_cap, dtype=jnp.int32)
-        dummy_ev = jnp.zeros(self.e_cap, dtype=jnp.int32)
-        dummy_et = jnp.zeros(self.e_cap, dtype=jnp.float32)
-        dummy_ew = jnp.zeros(self.e_cap, dtype=jnp.float32)
-        dummy_bn = jnp.zeros((self.v_cap, self.cap_deg), dtype=jnp.int32)
-        dummy_bm = jnp.zeros((self.v_cap, self.cap_deg), dtype=jnp.bool_)
-        dummy_sc = jnp.ones(self.v_cap, dtype=jnp.float32)
-        self._multi_step_fn(
-            dummy_uv,
-            dummy_f,
-            dummy_fa,
-            dummy_eu,
-            dummy_ev,
-            dummy_et,
-            dummy_ew,
-            dummy_bn,
-            dummy_bm,
-            dummy_sc,
-            jnp.float32(17.0),
-            jnp.float32(self.v_max),
-            jnp.float32(1.0),
-            jnp.float32(1.0),
-            jnp.int32(4),
-            jnp.int32(1),
-            jnp.float32(0.2),
-        )[0].block_until_ready()
+    def _make_interactive_riga_config(self, warm_start: bool = False) -> RigaConfig:
+        """Return a tuned interactive RIGA config for the active coarse resolution."""
+        is_hi = self.v_max >= 12000
+        return RigaConfig(
+            coarse_target_faces=3500 if is_hi else 3000,
+            coarse_k_ring=5,
+            coarse_smacof_iters=65 if is_hi else 60,
+            coarse_polish_iters=20 if is_hi else 18,
+            prolong_arap_iters=2,
+            fine_k_ring=3,
+            stage3_iters=(22 if warm_start else 18)
+            if is_hi
+            else (20 if warm_start else 15),
+            smacof_tol=1e-4,
+            lbfgs_gtol=1e-5,
+            lbfgs_ftol=1e-5,
+            align_orientation=False,
+            distance_optimal_scale=True,
+            verbose=False,
+        )
 
     def pack_fine_mesh_binary(self) -> bytes:
         """Pack native full-resolution 3D surface geometry and index maps into binary."""
@@ -1158,9 +989,7 @@ class RealtimeFlattenEngine:
             0,
             0,
         )
-        verts_f32 = np.ascontiguousarray(
-            self.pts_inf - self.inf_center, dtype="<f4"
-        )
+        verts_f32 = np.ascontiguousarray(self.pts_inf - self.inf_center, dtype="<f4")
         faces_u32 = np.ascontiguousarray(self.polys, dtype="<u4")
         curv_f32 = np.ascontiguousarray(self.curv, dtype="<f4")
         f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
@@ -1178,6 +1007,51 @@ class RealtimeFlattenEngine:
                 c2f_i32.tobytes(),
                 mwb_u32.tobytes(),
                 mwm_u8.tobytes(),
+            ]
+        )
+
+    def pack_bary_map_binary(self) -> bytes:
+        """Pack fine-to-coarse barycentric UV-lift map into compact binary (``AFB1``)."""
+        n_fine = int(len(self.bary_face_idx))
+        n_coarse_faces = int(self.f_max)
+        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+        header = struct.pack(
+            "<4s3I",
+            b"AFB1",
+            n_fine,
+            n_coarse_faces,
+            hemi_code,
+        )
+        fi_u32 = np.ascontiguousarray(self.bary_face_idx, dtype="<u4")
+        w0_f32 = np.ascontiguousarray(self.bary_weights[:, 0], dtype="<f4")
+        w1_f32 = np.ascontiguousarray(self.bary_weights[:, 1], dtype="<f4")
+        return b"".join([header, fi_u32.tobytes(), w0_f32.tobytes(), w1_f32.tobytes()])
+
+    def pack_fullres_flatmap_binary(self) -> bytes | None:
+        """Pack latest native full-resolution RIGA flatmap into binary (``AFF1``)."""
+        cache = self._last_fullres_cache
+        if cache is None:
+            return None
+        uv_arr = np.ascontiguousarray(cache["uv"], dtype="<f4")
+        faces_arr = np.ascontiguousarray(cache["faces"], dtype="<u4")
+        orig_arr = np.ascontiguousarray(cache["orig_indices"], dtype="<u4")
+        dist_arr = np.ascontiguousarray(cache["vertex_distortion_pct"], dtype="<f4")
+        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+        header = struct.pack(
+            "<4s4I",
+            b"AFF1",
+            int(len(uv_arr)),
+            int(len(faces_arr)),
+            hemi_code,
+            0,
+        )
+        return b"".join(
+            [
+                header,
+                uv_arr.tobytes(),
+                faces_arr.tobytes(),
+                orig_arr.tobytes(),
+                dist_arr.tobytes(),
             ]
         )
 
@@ -1207,8 +1081,8 @@ class RealtimeFlattenEngine:
             return unique_c
 
         # Bridge any disconnected coarse components using closest Euclidean pair + coarse CSR path
-        merged = set(unique_c.tolist())
         comp_lists = [unique_c[labels == cid] for cid in range(n_comp)]
+        merged = set(comp_lists[0].tolist())
         connected_verts = comp_lists[0]
         remaining = comp_lists[1:]
         while remaining:
@@ -1222,7 +1096,10 @@ class RealtimeFlattenEngine:
                 if float(dists[local_min]) < best_dist:
                     best_dist = float(dists[local_min])
                     best_idx = r_idx
-                    best_pair = (int(connected_verts[int(nn[local_min])]), int(comp[local_min]))
+                    best_pair = (
+                        int(connected_verts[int(nn[local_min])]),
+                        int(comp[local_min]),
+                    )
 
             bridge = _shortest_path_csr(self.coarse_csr, best_pair[0], best_pair[1])
             if bridge is not None:
@@ -1273,6 +1150,40 @@ class RealtimeFlattenEngine:
             ref = np.column_stack((pts_inf[:, 1], pts_inf[:, 2]))
             vis = np.clip(norms[:, 0], 0.0, 1.0)
 
+        w = 0.15 + 0.85 * vis
+        w /= max(float(np.sum(w)), 1e-12)
+        uc = uv_arr - np.sum(uv_arr * w[:, None], axis=0, keepdims=True)
+        rc = ref - np.sum(ref * w[:, None], axis=0, keepdims=True)
+        H = (uc * w[:, None]).T @ rc
+        a = float(H[0, 0] + H[1, 1])
+        b = float(H[0, 1] - H[1, 0])
+        hypot = float(np.hypot(a, b))
+        if hypot > 1e-12:
+            c = a / hypot
+            s = b / hypot
+            rot = np.array([[c, s], [-s, c]], dtype=np.float64)
+            uv_rot = uv_arr @ rot
+        else:
+            uv_rot = uv_arr.copy()
+        return uv_rot - uv_rot.mean(axis=0)
+
+    def _align_uv_to_lateral_view_fine(
+        self, uv_fine: np.ndarray, orig_indices: np.ndarray
+    ) -> np.ndarray:
+        """Properly rotate native full-res UV (SO(2)) to match the 3D Lateral View."""
+        uv_arr = np.asarray(uv_fine, dtype=np.float64)
+        if len(uv_arr) < 3:
+            return uv_arr - uv_arr.mean(axis=0, keepdims=True)
+        idx = np.asarray(orig_indices, dtype=np.int64)
+        pts_inf = self.pts_inf[idx] - self.inf_center
+        norms = self.normals_fine_inf[idx]
+        is_lh = self.hemi.lower().startswith("l")
+        if is_lh:
+            ref = np.column_stack((-pts_inf[:, 1], pts_inf[:, 2]))
+            vis = np.clip(-norms[:, 0], 0.0, 1.0)
+        else:
+            ref = np.column_stack((pts_inf[:, 1], pts_inf[:, 2]))
+            vis = np.clip(norms[:, 0], 0.0, 1.0)
         w = 0.15 + 0.85 * vis
         w /= max(float(np.sum(w)), 1e-12)
         uc = uv_arr - np.sum(uv_arr * w[:, None], axis=0, keepdims=True)
@@ -1653,8 +1564,7 @@ class RealtimeFlattenEngine:
             fine_waypoints = [int(self.coarse_to_full_idx[w]) for w in wp_clean]
 
         in_subpatch = (
-            self.patch_coarse_mask is not None
-            and self.patch_fine_mask is not None
+            self.patch_coarse_mask is not None and self.patch_fine_mask is not None
         )
         if in_subpatch:
             assert self.patch_coarse_mask is not None
@@ -2110,9 +2020,7 @@ class RealtimeFlattenEngine:
                     )
                 raw_fine.append(int(self.coarse_to_full_idx[cw]))
         else:
-            raise ValueError(
-                "Medial wall loop requires at least 3 waypoints."
-            )
+            raise ValueError("Medial wall loop requires at least 3 waypoints.")
 
         fine_wps: list[int] = []
         for fv in raw_fine:
@@ -2121,9 +2029,7 @@ class RealtimeFlattenEngine:
         if len(fine_wps) > 3 and fine_wps[-1] == fine_wps[0]:
             fine_wps.pop()
         if len(fine_wps) < 3:
-            raise ValueError(
-                "Medial wall loop requires at least 3 distinct waypoints."
-            )
+            raise ValueError("Medial wall loop requires at least 3 distinct waypoints.")
 
         prev_mw_segments = (
             self._split_path_at_waypoints(
@@ -2215,16 +2121,16 @@ class RealtimeFlattenEngine:
             np.packbits(self._mwall_mask.astype(np.uint8)).tobytes()
         ).decode("ascii")
         return {
-            "available": bool(
-                len(self.mwall) > 0 or len(self._default_mwall) > 0
-            ),
+            "available": bool(len(self.mwall) > 0 or len(self._default_mwall) > 0),
             "excluded": bool(self.exclude_mwall),
             "edited": bool(self._mwall_edited),
             "closed": True,
             "n_fine": int(len(self.mwall)),
             "n_fine_total": int(len(self.pts_inf)),
             "n_coarse": int(np.sum(self._mwall_coarse_mask)),
-            "coarse_indices": np.flatnonzero(self._mwall_coarse_mask).astype(int).tolist(),
+            "coarse_indices": np.flatnonzero(self._mwall_coarse_mask)
+            .astype(int)
+            .tolist(),
             "border_coarse": self.mwall_border_coarse.astype(int).tolist(),
             "border_fine": self.mwall_border_fine.astype(int).tolist(),
             "fine_path": closed_fine,
@@ -2254,7 +2160,10 @@ class RealtimeFlattenEngine:
                     preset_id=self.patch_preset_id,
                     name=self.patch_name,
                 )
-            elif self.patch_mode == "boundary" and len(self.patch_boundary_waypoints) >= 3:
+            elif (
+                self.patch_mode == "boundary"
+                and len(self.patch_boundary_waypoints) >= 3
+            ):
                 self.set_subpatch_boundary(
                     waypoints_coarse=self.patch_boundary_waypoints,
                     fence_to_mwall=self.patch_fence_to_mwall,
@@ -2305,9 +2214,7 @@ class RealtimeFlattenEngine:
                 else None
             ),
             "seed_fine": (
-                int(self.patch_seed_fine)
-                if self.patch_seed_fine is not None
-                else None
+                int(self.patch_seed_fine) if self.patch_seed_fine is not None else None
             ),
             "radius_mm": (
                 float(round(self.patch_radius_mm, 1))
@@ -2335,6 +2242,7 @@ class RealtimeFlattenEngine:
     def get_init_payload(self) -> dict[str, Any]:
         return {
             "type": "init_mesh",
+            "solver": "riga",
             "subject": self.subject,
             "hemi": self.hemi,
             "n_fine_verts": int(len(self.pts_inf)),
@@ -2446,9 +2354,7 @@ class RealtimeFlattenEngine:
         self, labels_fine: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Project native-mesh parcel labels onto coarse vertices and triangles."""
-        vertex_labels = np.asarray(
-            labels_fine[self.coarse_to_full_idx], dtype=np.int32
-        )
+        vertex_labels = np.asarray(labels_fine[self.coarse_to_full_idx], dtype=np.int32)
         if self.f_max == 0:
             return vertex_labels, np.empty(0, dtype=np.int32)
 
@@ -2729,9 +2635,7 @@ class RealtimeFlattenEngine:
             dirs.append(surf_dir)
         return dirs
 
-    def can_autoload_cuts(
-        self, extra_dirs: list[str | Path] | None = None
-    ) -> bool:
+    def can_autoload_cuts(self, extra_dirs: list[str | Path] | None = None) -> bool:
         """Return True if saved cuts, template cuts, or an AutoFlatten patch exist."""
         if self._src_sphere is not None and self._trg_sphere is not None:
             return True
@@ -2831,11 +2735,7 @@ class RealtimeFlattenEngine:
                                 mw_mask[valid_mw] = True
                                 raw_mw_wps = saved.get("mwall_waypoints_fine")
                                 mw_wps = (
-                                    [
-                                        int(x)
-                                        for x in raw_mw_wps
-                                        if 0 <= int(x) < n_fine
-                                    ]
+                                    [int(x) for x in raw_mw_wps if 0 <= int(x) < n_fine]
                                     if isinstance(raw_mw_wps, list)
                                     and len(raw_mw_wps) >= 3
                                     else None
@@ -2889,8 +2789,8 @@ class RealtimeFlattenEngine:
                     coarse_verts, wps, snap_mw = (
                         self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
                     )
-                    f_spine, f_wps, _ = (
-                        self._extract_ordered_fine_spine_and_waypoints(f_verts)
+                    f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
+                        f_verts
                     )
                     k = len(patch_cuts)
                     color = (
@@ -3023,7 +2923,10 @@ class RealtimeFlattenEngine:
                 self._last_flatten_cache = None
                 if name is not None and str(name).strip():
                     cut["name"] = str(name).strip()
-                if self.patch_coarse_mask is not None and not self.apply_cuts_in_subpatch:
+                if (
+                    self.patch_coarse_mask is not None
+                    and not self.apply_cuts_in_subpatch
+                ):
                     self.apply_cuts_in_subpatch = True
                     self._cut_removed_since_flatten = True
                 return cut, route_ms
@@ -3153,7 +3056,9 @@ class RealtimeFlattenEngine:
             coarse_keep &= ~self._mwall_coarse_mask
         sub_faces_c = self.f_base[np.all(coarse_keep[self.f_base], axis=1)]
         if len(sub_faces_c) == 0:
-            raise ValueError("Selected sub-patch has zero triangles on the coarse mesh.")
+            raise ValueError(
+                "Selected sub-patch has zero triangles on the coarse mesh."
+            )
         uc = np.unique(sub_faces_c)
         sub_csr_c = _build_surface_csr(self.v_base_fid, sub_faces_c)[uc][:, uc]
         nc_comp, c_labels = csgraph.connected_components(sub_csr_c, directed=False)
@@ -3228,7 +3133,9 @@ class RealtimeFlattenEngine:
             seed_c = int(self.fine_to_coarse_idx[seed_f])
         else:
             if seed_coarse is None:
-                raise ValueError("set_subpatch_geodesic requires seed_coarse or seed_fine.")
+                raise ValueError(
+                    "set_subpatch_geodesic requires seed_coarse or seed_fine."
+                )
             seed_c = int(seed_coarse)
             if seed_c < 0 or seed_c >= self.v_max:
                 raise ValueError(
@@ -3236,7 +3143,11 @@ class RealtimeFlattenEngine:
                 )
             seed_f = int(self.coarse_to_full_idx[seed_c])
 
-        if self.exclude_mwall and self._mwall_mask[seed_f] and self._mwall_border_tree is not None:
+        if (
+            self.exclude_mwall
+            and self._mwall_mask[seed_f]
+            and self._mwall_border_tree is not None
+        ):
             _, nn_mw = self._mwall_border_tree.query(self.pts_inf[seed_f])
             seed_f = int(self.mwall_border_fine[int(nn_mw)])
             seed_c = int(self.fine_to_coarse_idx[seed_f])
@@ -3249,12 +3160,12 @@ class RealtimeFlattenEngine:
             csr_graph = self.cortex_fine_csr
         else:
             csr_graph = self.fine_csr
-        dists = csgraph.dijkstra(
-            csr_graph, directed=False, indices=seed_f, limit=rad
-        )
+        dists = csgraph.dijkstra(csr_graph, directed=False, indices=seed_f, limit=rad)
         raw_keep = np.isfinite(dists) & (dists <= rad)
-        fine_mask, coarse_mask, border_coarse, border_fine = self._finalize_subpatch_masks(
-            raw_keep, seed_fine=seed_f, seed_coarse=seed_c
+        fine_mask, coarse_mask, border_coarse, border_fine = (
+            self._finalize_subpatch_masks(
+                raw_keep, seed_fine=seed_f, seed_coarse=seed_c
+            )
         )
 
         self.patch_mode = "preset" if preset_id else "radius"
@@ -3317,11 +3228,15 @@ class RealtimeFlattenEngine:
                 cort_v = np.flatnonzero(~self._mwall_mask)
                 seed_fine = int(
                     cort_v[
-                        np.argmin(np.linalg.norm(self.pts_fid[cort_v] - target_p, axis=1))
+                        np.argmin(
+                            np.linalg.norm(self.pts_fid[cort_v] - target_p, axis=1)
+                        )
                     ]
                 )
 
-        seed_coarse = int(self._query_active_coarse_inf(self.pts_inf[seed_fine : seed_fine + 1])[0])
+        seed_coarse = int(
+            self._query_active_coarse_inf(self.pts_inf[seed_fine : seed_fine + 1])[0]
+        )
         return self.set_subpatch_geodesic(
             seed_coarse=seed_coarse,
             seed_fine=seed_fine,
@@ -3341,7 +3256,11 @@ class RealtimeFlattenEngine:
         waypoints_fine: list[int] | None = None,
     ) -> dict[str, Any]:
         """Partition surface along a geodesic fence or closed loop from waypoints."""
-        use_fence = bool(fence_to_mwall and self.exclude_mwall and self._mwall_border_tree is not None)
+        use_fence = bool(
+            fence_to_mwall
+            and self.exclude_mwall
+            and self._mwall_border_tree is not None
+        )
         req = 2 if use_fence else 3
         n_fine_total = len(self.pts_inf)
         if waypoints_fine is not None and len(waypoints_fine) >= req:
@@ -3379,7 +3298,9 @@ class RealtimeFlattenEngine:
             )
             wp_clean[-1] = int(c1)
 
-        route_pts = fine_waypoints if use_fence else [*fine_waypoints, fine_waypoints[0]]
+        route_pts = (
+            fine_waypoints if use_fence else [*fine_waypoints, fine_waypoints[0]]
+        )
         surf_polys = self.cortex_polys if self.exclude_mwall else self.polys
         fence_path: list[int] = []
         for src_v, dst_v in zip(route_pts[:-1], route_pts[1:]):
@@ -3417,8 +3338,8 @@ class RealtimeFlattenEngine:
         raw_keep = np.zeros(len(self.pts_fid), dtype=bool)
         raw_keep[rem_verts[labels == chosen_cid]] = True
         raw_keep[fence_arr] = True
-        fine_mask, coarse_mask, border_coarse, border_fine = self._finalize_subpatch_masks(
-            raw_keep
+        fine_mask, coarse_mask, border_coarse, border_fine = (
+            self._finalize_subpatch_masks(raw_keep)
         )
 
         path_coarse = self._project_ordered_path_to_coarse(fence_arr)
@@ -3526,22 +3447,23 @@ class RealtimeFlattenEngine:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        """Flatten the current cut configuration and stream intermediate UV frames."""
+        """Flatten the current cut configuration with RIGA and stream live UV frames."""
         t_all = time.perf_counter()
         timings: dict[str, Any] = {}
 
         # 1. Cut exclusion + topology cleanup
         t0 = time.perf_counter()
-        face_active_bool, active_faces, active_verts = self._prepare_active_patch()
+        _, active_faces, active_verts = self._prepare_active_patch()
         sub_to_base = active_verts.astype(np.int64)
         base_to_sub = np.full(self.v_max, -1, dtype=np.int32)
         base_to_sub[sub_to_base] = np.arange(len(sub_to_base), dtype=np.int32)
-        f_sub = np.ascontiguousarray(base_to_sub[active_faces], dtype=np.int32)
-        v_sub = self.v_base_fid[sub_to_base]
+        f_sub = np.ascontiguousarray(base_to_sub[active_faces], dtype=np.int64)
+        v_sub = np.ascontiguousarray(self.v_base_fid[sub_to_base], dtype=np.float64)
+        v_ref = np.ascontiguousarray(self.v_base_inf[sub_to_base], dtype=np.float64)
         timings["cut_and_topology_ms"] = (time.perf_counter() - t0) * 1000.0
 
-        actual_warm = False
-        warm_uv_init: np.ndarray | None = None
+        # 2. Optional warm-start UV candidate (only when previous UV covers submesh)
+        warm_uv_sub: np.ndarray | None = None
         if (
             warm_start
             and self.last_uv is not None
@@ -3551,12 +3473,11 @@ class RealtimeFlattenEngine:
             known_sub = np.isin(sub_to_base, self._last_sub_to_base)
             n_uncovered = int(np.sum(~known_sub))
             if n_uncovered == 0:
-                actual_warm = True
-                warm_uv_init = self.last_uv.copy()
+                warm_uv_sub = self.last_uv[sub_to_base].astype(np.float64).copy()
             elif n_uncovered <= 60 and len(sub_to_base) >= 0.85 * len(
                 self._last_sub_to_base
             ):
-                uv_cand = self.last_uv[sub_to_base].astype(np.float64)
+                uv_cand = self.last_uv[sub_to_base].astype(np.float64).copy()
                 if np.any(known_sub):
                     uv_cand[~known_sub] = uv_cand[known_sub].mean(axis=0)
                     e0 = f_sub[:, 0]
@@ -3567,280 +3488,110 @@ class RealtimeFlattenEngine:
                     unk_idx = np.flatnonzero(~known_sub)
                     deg = np.maximum(np.bincount(src_e, minlength=len(v_sub)), 1)
                     for _ in range(30):
-                        sx = np.bincount(src_e, weights=uv_cand[dst_e, 0], minlength=len(v_sub))
-                        sy = np.bincount(src_e, weights=uv_cand[dst_e, 1], minlength=len(v_sub))
+                        sx = np.bincount(
+                            src_e, weights=uv_cand[dst_e, 0], minlength=len(v_sub)
+                        )
+                        sy = np.bincount(
+                            src_e, weights=uv_cand[dst_e, 1], minlength=len(v_sub)
+                        )
                         uv_cand[unk_idx, 0] = sx[unk_idx] / deg[unk_idx]
                         uv_cand[unk_idx, 1] = sy[unk_idx] / deg[unk_idx]
                     cand_flips, _ = _compute_flip_stats(uv_cand, f_sub)
                     if cand_flips <= max(35, int(0.008 * len(f_sub))):
-                        actual_warm = True
-                        warm_uv_init = np.zeros((self.v_max, 2), dtype=np.float32)
-                        warm_uv_init[sub_to_base] = uv_cand.astype(np.float32)
+                        warm_uv_sub = uv_cand
+
+        if should_cancel is not None and should_cancel():
+            return {"cancelled": True}
 
         if on_event is not None:
             on_event(
                 {
                     "type": "flatten_start",
                     "hemi": self.hemi,
-                    "warm_start": actual_warm,
+                    "solver": "riga",
+                    "warm_start": warm_uv_sub is not None,
                     "active_faces": active_faces.astype(int).tolist(),
                     "n_active_verts": int(len(v_sub)),
                     "n_active_faces": int(len(f_sub)),
                 }
             )
 
-        # 2. K-ring distances on active submesh, padded into fixed V_cap / E_cap
-        t0 = time.perf_counter()
-        nb_sub, tgt_sub, msk_sub, tot_nb = compute_kring_geodesic_distances_angular(
-            v_sub,
-            f_sub,
-            k=self.k_ring,
-            n_samples_per_ring=self.n_neighbors,
-            return_padded=True,
-        )
-        eu_s, ev_s, et_s, ew_s, err_w_s, tot_err_s = prepare_undirected_metric_edges(
-            nb_sub, tgt_sub, msk_sub
-        )
-        n_e = len(eu_s)
-        eu_pad = np.zeros(self.e_cap, dtype=np.int32)
-        ev_pad = np.zeros(self.e_cap, dtype=np.int32)
-        et_pad = np.zeros(self.e_cap, dtype=np.float32)
-        ew_pad = np.zeros(self.e_cap, dtype=np.float32)
-        eu_pad[:n_e] = sub_to_base[eu_s]
-        ev_pad[:n_e] = sub_to_base[ev_s]
-        et_pad[:n_e] = et_s
-        ew_pad[:n_e] = ew_s
-
-        bn_pad = np.zeros((self.v_cap, self.cap_deg), dtype=np.int32)
-        bm_pad = np.zeros((self.v_cap, self.cap_deg), dtype=bool)
-        sc_pad = np.ones(self.v_cap, dtype=np.float32)
-        bn_s, bm_s, _, _, sc_s = prepare_compact_smoothing_data(
-            f_sub, len(v_sub), cap_degree=self.cap_deg
-        )
-        w = bn_s.shape[1]
-        if w > 0:
-            bn_pad[sub_to_base, :w] = sub_to_base[bn_s]
-            bm_pad[sub_to_base, :w] = bm_s
-        sc_pad[sub_to_base] = sc_s
-        timings["kring_and_pad_ms"] = (time.perf_counter() - t0) * 1000.0
-
-        # 3. Initial UV: warm-start or Lateral-aligned Tutte initialization with positive CCW area
-        t0 = time.perf_counter()
-        uv_init_pad = np.zeros((self.v_cap, 2), dtype=np.float32)
-        if actual_warm and warm_uv_init is not None:
-            uv_init_pad[: self.v_max] = warm_uv_init[: self.v_max]
-        else:
-            bnd_sub = igl.boundary_loop(f_sub.astype(np.int64))
-            uv_sub = flipfree_init(v_sub, f_sub, method="tutte", boundary=bnd_sub)
-            orig_area = compute_3d_surface_area(v_sub, f_sub)
-            uv_sub = scale_to_area(uv_sub, f_sub, orig_area)
-            # First enforce positive CCW median signed area, then properly rotate to Lateral View
-            v0 = uv_sub[f_sub[:, 0]]
-            v1 = uv_sub[f_sub[:, 1]]
-            v2 = uv_sub[f_sub[:, 2]]
-            areas = 0.5 * (
-                (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
-                - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
-            )
-            if np.median(areas) < 0:
-                uv_sub[:, 0] = -uv_sub[:, 0]
-            uv_sub = self._align_uv_to_lateral_view(uv_sub, sub_to_base)
-            uv_init_pad[sub_to_base] = uv_sub.astype(np.float32)
-        timings["init_ms"] = (time.perf_counter() - t0) * 1000.0
-
-        # 4. Run pre-compiled fixed-shape XLA solver in streaming chunks
+        # 3. Run RIGA (multiscale SMACOF + guarded Sobolev L-BFGS + flip-free polish)
         t_solve = time.perf_counter()
-        faces_pad = np.zeros((self.f_cap, 3), dtype=np.int32)
-        faces_pad[: self.f_max] = self.f_base
-        fa_pad = np.zeros(self.f_cap, dtype=np.float32)
-        fa_pad[: self.f_max] = face_active_bool.astype(np.float32)
+        cfg = self._make_interactive_riga_config(warm_start=warm_uv_sub is not None)
+        flattener = RigaFlattener(cfg)
+        flattener.load_arrays(v_sub, f_sub, ref_vertices=v_ref)
 
-        uv_j = jnp.asarray(uv_init_pad, dtype=jnp.float32)
-        faces_j = jnp.asarray(faces_pad, dtype=jnp.int32)
-        fa_j = jnp.asarray(fa_pad, dtype=jnp.float32)
-        eu_j = jnp.asarray(eu_pad)
-        ev_j = jnp.asarray(ev_pad)
-        et_j = jnp.asarray(et_pad)
-        ew_j = jnp.asarray(ew_pad)
-        bn_j = jnp.asarray(bn_pad)
-        bm_j = jnp.asarray(bm_pad)
-        sc_j = jnp.asarray(sc_pad)
-        avg_nb = jnp.float32(tot_nb / max(len(v_sub), 1))
-        n_act_v = jnp.float32(len(v_sub))
+        _PHASE_LABELS = {
+            "initial": ("RIGA Tutte Init", 0.05, 0.08),
+            "warm_start": ("RIGA Warm Start", 0.10, 0.15),
+            "stage1a_coarse": ("RIGA Global Unfold", 0.10, 0.45),
+            "stage1_global": ("RIGA Global Unfold", 0.10, 0.55),
+            "stage1b_coarse": ("RIGA Coarse Polish", 0.45, 0.62),
+            "stage2_prolong": ("RIGA Prolongation", 0.65, 0.68),
+            "stage2_local": ("RIGA Local ARAP", 0.68, 0.74),
+            "untangle": ("RIGA Untangle", 0.74, 0.76),
+            "stage3_polish": ("RIGA Sobolev Polish", 0.76, 0.96),
+            "final": ("RIGA Complete", 0.98, 1.0),
+        }
 
-        # Scale Jacobi smoothing iterations with vertex count so physical diffusion
-        # radius r ~ h * sqrt(n_avg) stays consistent between 8k and 16k meshes.
-        s_mult = 2 if self.v_max >= 12000 else 1
-        if actual_warm:
-            phases = [
-                (
-                    "Warm Metric+Area",
-                    1.0,
-                    1.0,
-                    [64 * s_mult, 16 * s_mult, 4 * s_mult, 0],
-                    15,
-                    0.2,
-                ),
-                (
-                    "Warm Polish",
-                    1.0,
-                    0.1,
-                    [16 * s_mult, 4 * s_mult, 1 * s_mult, 0],
-                    15,
-                    0.2,
-                ),
-            ]
-            nar_ratios = [1e-3, 1e-2, 1e-1]
-        else:
-            phases = [
-                (
-                    "Unfold",
-                    0.1,
-                    1.0,
-                    [64 * s_mult, 16 * s_mult, 4 * s_mult, 1 * s_mult, 0],
-                    20,
-                    0.2,
-                ),
-                (
-                    "Metric+Area",
-                    1.0,
-                    1.0,
-                    [64 * s_mult, 16 * s_mult, 4 * s_mult, 1 * s_mult, 0],
-                    20,
-                    0.2,
-                ),
-                (
-                    "Metric Refine",
-                    1.0,
-                    0.1,
-                    [64 * s_mult, 16 * s_mult, 4 * s_mult, 1 * s_mult, 0],
-                    25,
-                    0.2,
-                ),
-            ]
-            nar_ratios = [1e-6, 1e-5, 1e-3, 1e-2, 1e-1]
+        def _on_riga_snapshot(
+            uv_snap: np.ndarray, metadata: dict[str, Any] | None = None
+        ) -> None:
+            if on_event is None:
+                return
+            meta = metadata or {}
+            phase_key = str(meta.get("phase", "stage3_polish"))
+            if phase_key == "final":
+                return
+            label, p0, p1 = _PHASE_LABELS.get(phase_key, ("RIGA Solving", 0.2, 0.9))
+            it = int(meta.get("iteration", 0))
+            max_it = max(int(meta.get("max_iters", 1)), 1)
+            frac = min(1.0, max(0.0, it / max_it)) if it > 0 else 0.0
+            if phase_key == "stage3_polish" and flattener.used_warm_start:
+                p0, p1 = 0.15, 0.96
+            progress = p0 + (p1 - p0) * frac
 
-        total_chunks = sum(len(sched) for _, _, _, sched, _, _ in phases)
-        chunk_idx = 0
-
-        def _eval_uv_metrics(uv_np: np.ndarray) -> tuple[np.ndarray, int, float]:
             uv_sub_c = self._align_uv_to_lateral_view(
-                uv_np[sub_to_base].astype(np.float64), sub_to_base
+                np.asarray(uv_snap, dtype=np.float64), sub_to_base
             )
             uv_full = np.zeros((self.v_max, 2), dtype=np.float32)
             uv_full[sub_to_base] = uv_sub_c.astype(np.float32)
-            flips, _ = _compute_flip_stats(uv_sub_c, f_sub)
-            diff = uv_sub_c[ev_s] - uv_sub_c[eu_s]
-            d2d = np.sqrt(np.sum(diff * diff, axis=1))
-            mean_err = (
-                100.0
-                * float(np.sum(err_w_s * np.abs(d2d - et_s)))
-                / max(tot_err_s, 1e-12)
+            n_flips = meta.get("n_flipped")
+            if n_flips is None:
+                n_flips = count_flipped_triangles_np(uv_sub_c, f_sub)
+            phase_text = f"{label} (iter {it})" if it > 0 else label
+            on_event(
+                {
+                    "type": "flatten_frame",
+                    "hemi": self.hemi,
+                    "phase": phase_text,
+                    "progress": float(min(0.96, progress)),
+                    "elapsed_ms": float((time.perf_counter() - t_all) * 1000.0),
+                    "uv": np.round(uv_full, 3).tolist(),
+                    "flips": int(n_flips),
+                }
             )
-            return uv_full, flips, mean_err
 
-        for phase_name, ld, la, sched, iters, btol in phases:
-            for na in sched:
-                if should_cancel is not None and should_cancel():
-                    return {"cancelled": True}
-
-                stol = float(btol * np.sqrt((na + 1.0) / 1024.0))
-                uv_j, _, _, _, _ = self._multi_step_fn(
-                    uv_j,
-                    faces_j,
-                    fa_j,
-                    eu_j,
-                    ev_j,
-                    et_j,
-                    ew_j,
-                    bn_j,
-                    bm_j,
-                    sc_j,
-                    avg_nb,
-                    n_act_v,
-                    jnp.float32(ld),
-                    jnp.float32(la),
-                    jnp.int32(na),
-                    jnp.int32(iters),
-                    jnp.float32(stol),
-                )
-                chunk_idx += 1
-
-                uv_np = np.asarray(uv_j.block_until_ready())
-                uv_full, flips, mean_err = _eval_uv_metrics(uv_np)
-                if on_event is not None:
-                    on_event(
-                        {
-                            "type": "flatten_frame",
-                            "hemi": self.hemi,
-                            "phase": f"{phase_name} (n_avg={na})",
-                            "progress": float(min(0.95, chunk_idx / max(total_chunks, 1))),
-                            "elapsed_ms": float(
-                                (time.perf_counter() - t_all) * 1000.0
-                            ),
-                            "uv": np.round(uv_full, 3).tolist(),
-                            "flips": int(flips),
-                            "mean_pct_err": float(round(mean_err, 3)),
-                        }
-                    )
-
-        # Final Negative Area Removal (NAR) chunk if any flips remain
-        uv_np = np.asarray(uv_j.block_until_ready())
-        n_flips_pre, _ = _compute_flip_stats(uv_np[sub_to_base], f_sub)
-        if n_flips_pre > 0:
-            if should_cancel is not None and should_cancel():
-                return {"cancelled": True}
-            for r_ld in nar_ratios:
-                for na in (8, 2, 0):
-                    stol = float(0.01 * np.sqrt((na + 1.0) / 1024.0))
-                    uv_j, _, _, _, _ = self._multi_step_fn(
-                        uv_j,
-                        faces_j,
-                        fa_j,
-                        eu_j,
-                        ev_j,
-                        et_j,
-                        ew_j,
-                        bn_j,
-                        bm_j,
-                        sc_j,
-                        avg_nb,
-                        n_act_v,
-                        jnp.float32(r_ld),
-                        jnp.float32(1.0),
-                        jnp.int32(na),
-                        jnp.int32(15),
-                        jnp.float32(stol),
-                    )
-            uv_np = np.asarray(uv_j.block_until_ready())
-            uv_full, flips, mean_err = _eval_uv_metrics(uv_np)
-            if on_event is not None:
-                on_event(
-                    {
-                        "type": "flatten_frame",
-                        "hemi": self.hemi,
-                        "phase": "Final NAR (n_avg=0)",
-                        "progress": 1.0,
-                        "elapsed_ms": float((time.perf_counter() - t_all) * 1000.0),
-                        "uv": np.round(uv_full, 3).tolist(),
-                        "flips": int(flips),
-                        "mean_pct_err": float(round(mean_err, 3)),
-                    }
-                )
+        try:
+            uv_out = flattener.run(
+                snapshot_callback=_on_riga_snapshot if on_event is not None else None,
+                uv_init=warm_uv_sub,
+                should_cancel=should_cancel,
+                snapshot_min_interval_s=0.06,
+            )
+        except RigaCancelledError:
+            return {"cancelled": True}
 
         solve_ms = (time.perf_counter() - t_solve) * 1000.0
+        actual_warm = bool(flattener.used_warm_start)
         timings["solve_ms"] = float(round(solve_ms, 2))
-        timings["xla_solve_ms"] = float(round(solve_ms, 2))
+        timings["riga_solve_ms"] = float(round(solve_ms, 2))
         timings["cut_and_topology_ms"] = float(round(timings["cut_and_topology_ms"], 2))
-        timings["kring_and_pad_ms"] = float(round(timings["kring_and_pad_ms"], 2))
-        timings["init_ms"] = float(round(timings["init_ms"], 2))
         timings["warm_start"] = actual_warm
+        timings["solver"] = "riga"
 
-        uv_out = np.asarray(uv_j.block_until_ready())
-        uv_sub_final = self._align_uv_to_lateral_view(
-            uv_out[sub_to_base].astype(np.float64), sub_to_base
-        )
-
+        uv_sub_final = self._align_uv_to_lateral_view(uv_out, sub_to_base)
         uv_full_final = np.zeros((self.v_max, 2), dtype=np.float32)
         uv_full_final[sub_to_base] = uv_sub_final.astype(np.float32)
 
@@ -3849,28 +3600,58 @@ class RealtimeFlattenEngine:
         self._cut_removed_since_flatten = False
 
         flips_final, flipped_mask = _compute_flip_stats(uv_sub_final, f_sub)
-        diff = uv_sub_final[ev_s] - uv_sub_final[eu_s]
-        d2d = np.sqrt(np.sum(diff * diff, axis=1))
-        mean_pct_err = (
-            100.0
-            * float(np.sum(err_w_s * np.abs(d2d - et_s)))
-            / max(tot_err_s, 1e-12)
-        )
 
-        # Per-vertex coarse metric distortion (mean 100 * |d2d - d3d| / d3d)
-        valid_e = et_s > 1e-6
-        rel_e = np.zeros_like(et_s, dtype=np.float64)
-        rel_e[valid_e] = 100.0 * np.abs(d2d[valid_e] - et_s[valid_e]) / et_s[valid_e]
-        n_sub = len(v_sub)
-        v_sum = np.bincount(
-            eu_s[valid_e], weights=rel_e[valid_e], minlength=n_sub
-        ) + np.bincount(ev_s[valid_e], weights=rel_e[valid_e], minlength=n_sub)
-        v_cnt = np.bincount(eu_s[valid_e], minlength=n_sub) + np.bincount(
-            ev_s[valid_e], minlength=n_sub
-        )
-        v_dist_sub = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
+        # Per-vertex geodesic distance distortion % using RIGA's exact k-ring edges
         v_dist_full = np.zeros(self.v_max, dtype=np.float64)
-        v_dist_full[sub_to_base] = v_dist_sub
+        v_dist_active = np.zeros(len(v_sub), dtype=np.float64)
+        mean_pct_err = float(flattener.last_mean_pct_error)
+        if flattener.last_kring is not None:
+            eu_s, ev_s, ed_s = flattener.last_kring
+            valid_e = ed_s > 1e-6
+            if np.any(valid_e):
+                d2d = np.hypot(
+                    uv_sub_final[ev_s, 0] - uv_sub_final[eu_s, 0],
+                    uv_sub_final[ev_s, 1] - uv_sub_final[eu_s, 1],
+                )
+                rel_e = np.zeros_like(ed_s, dtype=np.float64)
+                rel_e[valid_e] = (
+                    100.0 * np.abs(d2d[valid_e] - ed_s[valid_e]) / ed_s[valid_e]
+                )
+                n_sub = len(v_sub)
+                v_sum = np.bincount(
+                    eu_s[valid_e], weights=rel_e[valid_e], minlength=n_sub
+                ) + np.bincount(ev_s[valid_e], weights=rel_e[valid_e], minlength=n_sub)
+                v_cnt = np.bincount(eu_s[valid_e], minlength=n_sub) + np.bincount(
+                    ev_s[valid_e], minlength=n_sub
+                )
+                v_dist_active = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
+                v_dist_full[sub_to_base] = v_dist_active
+
+        hist_max = 60.0
+        n_bins = 24
+        hist_counts, hist_edges = np.histogram(
+            np.clip(v_dist_active, 0.0, hist_max), bins=n_bins, range=(0.0, hist_max)
+        )
+        qc_stats = {
+            "median_pct": float(round(float(np.median(v_dist_active)), 2))
+            if len(v_dist_active) > 0
+            else 0.0,
+            "mean_pct": float(round(float(np.mean(v_dist_active)), 2))
+            if len(v_dist_active) > 0
+            else 0.0,
+            "p90_pct": float(round(float(np.percentile(v_dist_active, 90)), 2))
+            if len(v_dist_active) > 0
+            else 0.0,
+            "p95_pct": float(round(float(np.percentile(v_dist_active, 95)), 2))
+            if len(v_dist_active) > 0
+            else 0.0,
+            "p99_pct": float(round(float(np.percentile(v_dist_active, 99)), 2))
+            if len(v_dist_active) > 0
+            else 0.0,
+            "hist_counts": hist_counts.astype(int).tolist(),
+            "hist_edges": np.round(hist_edges, 2).tolist(),
+            "hist_max_pct": hist_max,
+        }
 
         timings["total_ms"] = float(round((time.perf_counter() - t_all) * 1000.0, 2))
         timings["active_verts"] = int(len(v_sub))
@@ -3879,12 +3660,14 @@ class RealtimeFlattenEngine:
         done_payload = {
             "type": "flatten_done",
             "hemi": self.hemi,
+            "solver": "riga",
             "timings": timings,
             "uv": np.round(uv_full_final, 3).tolist(),
             "vertex_distortion_pct": np.round(v_dist_full, 2).tolist(),
             "flipped_mask": flipped_mask.astype(int).tolist(),
             "flips": int(flips_final),
             "mean_pct_err": float(round(mean_pct_err, 3)),
+            "qc": qc_stats,
         }
         self._last_flatten_cache = {
             "active_faces": active_faces.astype(int).tolist(),
@@ -3895,11 +3678,206 @@ class RealtimeFlattenEngine:
             "flipped_mask": done_payload["flipped_mask"],
             "flips": done_payload["flips"],
             "mean_pct_err": done_payload["mean_pct_err"],
+            "qc": qc_stats,
             "timings": timings,
         }
         if on_event is not None:
             on_event(done_payload)
         return done_payload
+
+    def export_fullres_flatmap(
+        self,
+        out_dir: str,
+        fast: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Export native ``.patch.3d`` + cuts JSON and flatten full-res with RIGA."""
+        t_all = time.perf_counter()
+        exp = self.export_patch_and_cuts(out_dir)
+        patch_path = str(exp["patch_path"])
+        flat_path = (
+            patch_path[: -len(".patch.3d")] + ".flat.patch.3d"
+            if patch_path.endswith(".patch.3d")
+            else patch_path + ".flat.patch.3d"
+        )
+
+        patch_vertices, orig_idx, is_border = read_patch(patch_path)
+        patch_faces = extract_patch_faces(self.polys, orig_idx)
+        patch_vertices_clean, patch_faces_clean, used_after_clean = (
+            remove_small_components(
+                patch_vertices.astype(np.float64),
+                patch_faces,
+                max_small_component_size=20,
+                warn_medium_threshold=100,
+            )
+        )
+        orig_idx = orig_idx[used_after_clean]
+        is_border = is_border[used_after_clean]
+        v_ref_clean, f_clean, used = remove_isolated_vertices(
+            patch_vertices_clean, patch_faces_clean
+        )
+        v_fid_clean, _, _ = remove_isolated_vertices(
+            self.pts_fid[orig_idx].astype(np.float64), patch_faces_clean
+        )
+        orig_idx_clean = orig_idx[used]
+        is_border_clean = is_border[used]
+
+        if on_event is not None:
+            on_event(
+                {
+                    "type": "fullres_start",
+                    "hemi": self.hemi,
+                    "patch_path": patch_path,
+                    "flat_path": flat_path,
+                    "n_flat_verts": int(len(v_fid_clean)),
+                    "n_flat_faces": int(len(f_clean)),
+                }
+            )
+
+        cfg = RigaConfig.fast() if fast else RigaConfig()
+        cfg.verbose = False
+        flattener = RigaFlattener(cfg)
+        flattener.load_arrays(
+            v_fid_clean,
+            f_clean,
+            ref_vertices=v_ref_clean,
+            orig_indices=orig_idx_clean,
+            is_border=is_border_clean,
+            validate=True,
+        )
+
+        _FULLRES_PHASES = {
+            "initial": ("Full-Res Init", 0.05, 0.08),
+            "stage1a_coarse": ("Full-Res Coarse Unfold", 0.08, 0.35),
+            "stage1_global": ("Full-Res Global Unfold", 0.08, 0.45),
+            "stage1b_coarse": ("Full-Res Coarse Polish", 0.35, 0.50),
+            "stage2_prolong": ("Full-Res Prolongation", 0.52, 0.56),
+            "stage2_local": ("Full-Res Local ARAP", 0.56, 0.64),
+            "untangle": ("Full-Res Untangle", 0.64, 0.68),
+            "stage3_polish": ("Full-Res Sobolev Polish", 0.68, 0.96),
+            "final": ("Full-Res Saving", 0.98, 1.0),
+        }
+
+        def _on_fullres_snap(
+            uv_snap: np.ndarray, metadata: dict[str, Any] | None = None
+        ) -> None:
+            if on_event is None:
+                return
+            meta = metadata or {}
+            phase_key = str(meta.get("phase", "stage3_polish"))
+            label, p0, p1 = _FULLRES_PHASES.get(
+                phase_key, ("Full-Res Flattening", 0.2, 0.9)
+            )
+            it = int(meta.get("iteration", 0))
+            max_it = max(int(meta.get("max_iters", 1)), 1)
+            frac = min(1.0, max(0.0, it / max_it)) if it > 0 else 0.0
+            progress = p0 + (p1 - p0) * frac
+            phase_text = f"{label} ({it}/{max_it})" if it > 0 and max_it > 1 else label
+            on_event(
+                {
+                    "type": "fullres_progress",
+                    "hemi": self.hemi,
+                    "phase": phase_text,
+                    "progress": float(min(0.98, progress)),
+                    "elapsed_ms": float((time.perf_counter() - t_all) * 1000.0),
+                    "flips": int(meta["n_flipped"])
+                    if meta.get("n_flipped") is not None
+                    else None,
+                }
+            )
+
+        try:
+            uv_full = flattener.run(
+                snapshot_callback=_on_fullres_snap if on_event is not None else None,
+                should_cancel=should_cancel,
+                snapshot_min_interval_s=0.2,
+            )
+        except RigaCancelledError:
+            return {"cancelled": True}
+
+        flattener.save_result(uv_full, flat_path)
+        n_flips_final = count_flipped_triangles_np(uv_full, f_clean)
+        elapsed_s = time.perf_counter() - t_all
+
+        # Compute per-vertex native distortion % and QC histogram for live 2D preview
+        v_dist_full = np.zeros(len(uv_full), dtype=np.float64)
+        if flattener.last_kring is not None:
+            eu_s, ev_s, ed_s = flattener.last_kring
+            valid_e = ed_s > 1e-6
+            if np.any(valid_e):
+                d2d = np.hypot(
+                    uv_full[ev_s, 0] - uv_full[eu_s, 0],
+                    uv_full[ev_s, 1] - uv_full[eu_s, 1],
+                )
+                rel_e = np.zeros_like(ed_s, dtype=np.float64)
+                rel_e[valid_e] = (
+                    100.0 * np.abs(d2d[valid_e] - ed_s[valid_e]) / ed_s[valid_e]
+                )
+                n_v_clean = len(uv_full)
+                v_sum = np.bincount(
+                    eu_s[valid_e], weights=rel_e[valid_e], minlength=n_v_clean
+                ) + np.bincount(
+                    ev_s[valid_e], weights=rel_e[valid_e], minlength=n_v_clean
+                )
+                v_cnt = np.bincount(eu_s[valid_e], minlength=n_v_clean) + np.bincount(
+                    ev_s[valid_e], minlength=n_v_clean
+                )
+                v_dist_full = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
+
+        hist_max = 60.0
+        n_bins = 24
+        clipped = np.clip(v_dist_full, 0.0, hist_max)
+        hist_counts, hist_edges = np.histogram(
+            clipped, bins=n_bins, range=(0.0, hist_max)
+        )
+        qc_stats = {
+            "median_pct": float(round(float(np.median(v_dist_full)), 2))
+            if len(v_dist_full) > 0
+            else 0.0,
+            "mean_pct": float(round(float(np.mean(v_dist_full)), 2))
+            if len(v_dist_full) > 0
+            else 0.0,
+            "p90_pct": float(round(float(np.percentile(v_dist_full, 90)), 2))
+            if len(v_dist_full) > 0
+            else 0.0,
+            "p95_pct": float(round(float(np.percentile(v_dist_full, 95)), 2))
+            if len(v_dist_full) > 0
+            else 0.0,
+            "p99_pct": float(round(float(np.percentile(v_dist_full, 99)), 2))
+            if len(v_dist_full) > 0
+            else 0.0,
+            "hist_counts": hist_counts.astype(int).tolist(),
+            "hist_edges": np.round(hist_edges, 2).tolist(),
+            "hist_max_pct": hist_max,
+        }
+
+        uv_disp = self._align_uv_to_lateral_view_fine(uv_full, orig_idx_clean)
+        self._last_fullres_cache = {
+            "uv": uv_disp.astype(np.float32),
+            "faces": np.ascontiguousarray(f_clean, dtype=np.uint32),
+            "orig_indices": np.ascontiguousarray(orig_idx_clean, dtype=np.uint32),
+            "vertex_distortion_pct": v_dist_full.astype(np.float32),
+            "flips": int(n_flips_final),
+            "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
+            "qc": qc_stats,
+            "flat_path": flat_path,
+            "elapsed_s": float(round(elapsed_s, 2)),
+        }
+
+        return {
+            **exp,
+            "flat_path": flat_path,
+            "n_flat_vertices": int(len(uv_full)),
+            "n_flat_faces": int(len(f_clean)),
+            "flips": int(n_flips_final),
+            "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
+            "elapsed_s": float(round(elapsed_s, 2)),
+            "solver": "riga",
+            "fast": bool(fast),
+            "qc": qc_stats,
+            "has_fullres_preview": True,
+        }
 
     def export_patch_and_cuts(self, out_dir: str) -> dict[str, Any]:
         """Export native-resolution FreeSurfer ``.patch.3d`` and coarse cuts JSON."""
@@ -3970,9 +3948,7 @@ class RealtimeFlattenEngine:
             **(
                 {
                     "mwall_fine_indices": self.mwall.astype(int).tolist(),
-                    "mwall_waypoints_fine": [
-                        int(x) for x in self.mwall_waypoints_fine
-                    ],
+                    "mwall_waypoints_fine": [int(x) for x in self.mwall_waypoints_fine],
                 }
                 if self._mwall_edited
                 else {}

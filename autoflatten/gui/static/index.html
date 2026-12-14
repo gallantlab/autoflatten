@@ -209,6 +209,43 @@
       white-space: nowrap;
     }
 
+    .tour-trigger-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.38);
+      background: rgba(56, 189, 248, 0.11);
+      color: #bae6fd;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s, border-color 0.14s, color 0.14s, box-shadow 0.14s;
+    }
+
+    .tour-trigger-btn:hover {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.72);
+      color: #f0f9ff;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.22);
+    }
+
+    .tour-trigger-q {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: rgba(56, 189, 248, 0.28);
+      color: #e0f2fe;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
     .status-group {
       display: flex;
       align-items: center;
@@ -363,10 +400,10 @@
       background: var(--bg-panel);
       border-right: 1px solid var(--border);
       overflow-y: auto;
-      padding: 10px;
+      padding: 8px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
     }
 
     aside.sidebar::-webkit-scrollbar {
@@ -381,10 +418,10 @@
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px;
+      padding: 8px 9px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
     }
 
     .section-header {
@@ -630,8 +667,8 @@
     .cuts-list {
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      max-height: 215px;
+      gap: 4px;
+      max-height: 265px;
       overflow-y: auto;
       padding-right: 2px;
     }
@@ -928,8 +965,111 @@
       display: block;
     }
 
-    #hud3dCanvas {
+    #hud3dCanvas,
+    #flatGlCanvas {
       pointer-events: none;
+    }
+
+    .qc-card {
+      position: absolute;
+      right: 12px;
+      bottom: 36px;
+      z-index: 6;
+      width: 268px;
+      background: rgba(11, 15, 23, 0.9);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    .qc-card.live-mode {
+      border-color: rgba(56, 189, 248, 0.42);
+    }
+    .qc-card.live-mode .qc-card-head {
+      color: #7dd3fc;
+    }
+
+    .qc-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #6ee7b7;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+
+    .qc-card-close {
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--border-hi);
+      color: var(--text-dim);
+      border-radius: 4px;
+      width: 18px;
+      height: 18px;
+      line-height: 14px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .qc-card-close:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .qc-hist-canvas {
+      width: 100%;
+      height: 58px;
+      display: block;
+      position: static !important;
+      border-radius: 4px;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border);
+    }
+
+    .qc-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+    }
+
+    .qc-metric {
+      background: rgba(17, 24, 39, 0.78);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .qc-metric span {
+      font-size: 8.5px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+    }
+
+    .qc-metric strong {
+      color: #e2e8f0;
+      font-weight: 600;
+    }
+
+    .qc-card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10px;
+      color: var(--text-muted);
+      font-family: var(--mono);
     }
 
     .pane.pick-cursor #glCanvas {
@@ -1151,6 +1291,191 @@
         width: 256px;
       }
     }
+
+    /* ---------------- GUIDED TOUR OVERLAY ---------------- */
+    .tour-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 950;
+      display: none;
+    }
+
+    .tour-overlay.open {
+      display: block;
+    }
+
+    .tour-backdrop {
+      position: fixed;
+      inset: 0;
+      background: transparent;
+      z-index: 951;
+    }
+
+    .tour-spotlight {
+      position: fixed;
+      z-index: 952;
+      border-radius: 10px;
+      border: 2px solid var(--accent);
+      box-shadow:
+        0 0 0 9999px rgba(4, 7, 13, 0.74),
+        0 0 0 1px rgba(186, 230, 253, 0.35) inset,
+        0 0 26px rgba(56, 189, 248, 0.35);
+      pointer-events: none;
+      transition:
+        left 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+        top 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+        width 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+        height 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .tour-popover {
+      position: fixed;
+      z-index: 960;
+      width: 348px;
+      max-width: calc(100vw - 24px);
+      background: linear-gradient(180deg, #131d31 0%, #0e1626 100%);
+      border: 1px solid rgba(56, 189, 248, 0.48);
+      border-radius: 12px;
+      box-shadow: 0 20px 54px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+      padding: 14px 16px 13px;
+      color: var(--text);
+      transition:
+        left 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+        top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .tour-pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .tour-step-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+
+    .tour-close-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      font-size: 18px;
+      line-height: 1;
+      padding: 0 3px;
+      cursor: pointer;
+      border-radius: 4px;
+    }
+
+    .tour-close-btn:hover {
+      color: #f8fafc;
+      background: rgba(148, 163, 184, 0.14);
+    }
+
+    .tour-title {
+      font-size: 14px;
+      font-weight: 650;
+      color: #f8fafc;
+      margin-bottom: 6px;
+      line-height: 1.3;
+    }
+
+    .tour-body {
+      font-size: 12.2px;
+      color: #cbd5e1;
+      line-height: 1.5;
+      margin-bottom: 9px;
+    }
+
+    .tour-body b,
+    .tour-tip b {
+      color: #f1f5f9;
+      font-weight: 600;
+    }
+
+    .tour-body code,
+    .tour-tip code {
+      font-family: var(--mono);
+      font-size: 11px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0 4px;
+      color: #7dd3fc;
+    }
+
+    .tour-tip {
+      font-size: 11.4px;
+      color: #bae6fd;
+      line-height: 1.45;
+      background: rgba(56, 189, 248, 0.09);
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      border-radius: 8px;
+      padding: 7px 9px;
+      margin-bottom: 12px;
+    }
+
+    .tour-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tour-dots {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .tour-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      border: none;
+      padding: 0;
+      background: rgba(148, 163, 184, 0.35);
+      cursor: pointer;
+      transition: width 0.16s, background 0.16s;
+    }
+
+    .tour-dot:hover {
+      background: rgba(148, 163, 184, 0.7);
+    }
+
+    .tour-dot.active {
+      width: 18px;
+      background: var(--accent);
+    }
+
+    .tour-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tour-kbd-hint {
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 1px solid rgba(56, 74, 110, 0.38);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
   </style>
 </head>
 <body>
@@ -1165,6 +1490,10 @@
           <button type="button" class="hemi-pill-btn" data-hemi-view="lh">LH</button>
           <button type="button" class="hemi-pill-btn" data-hemi-view="rh">RH</button>
         </div>
+        <button type="button" class="tour-trigger-btn" id="btnStartTour" title="Quick guided tour of the Simple Mode flattening workflow">
+          <span class="tour-trigger-q">?</span>
+          <span>Tour</span>
+        </button>
       </div>
 
       <div class="status-group">
@@ -1181,7 +1510,7 @@
         <button class="btn btn-sm" id="btnReconnect" style="display:none;">Reconnect</button>
       </div>
 
-      <div class="telemetry-strip">
+      <div class="telemetry-strip" id="telemetryStrip">
         <div class="tele-badge" title="Backend startup & mesh decimation time">
           <span class="tele-label">Startup</span>
           <span class="tele-val" id="teleStartup">--</span>
@@ -1190,7 +1519,7 @@
           <span class="tele-label">Route</span>
           <span class="tele-val" id="teleRoute">--</span>
         </div>
-        <div class="tele-badge" id="teleSolveCard" title="Interactive flattening solve time">
+        <div class="tele-badge" id="teleSolveCard" title="Interactive RIGA flattening solve time">
           <span class="tele-label">Solve</span>
           <span class="tele-val" id="teleSolve">--</span>
         </div>
@@ -1230,7 +1559,7 @@
         </div>
 
         <!-- Workflow Actions -->
-        <section class="panel-section">
+        <section class="panel-section" id="actionsSection">
           <div class="section-header">
             <span class="simple-only">Actions</span>
             <span class="adv-only">Workflow Actions</span>
@@ -1238,8 +1567,11 @@
           <button class="btn btn-primary" id="btnFlattenNow">Flatten Now</button>
           <div class="btn-row">
             <button class="btn btn-sm" id="btnLoadTemplate" title="Load or reset the 5 default AutoFlatten template cuts">Reset Default Cuts</button>
-            <button class="btn btn-sm" id="btnExport">Export .patch.3d</button>
+            <button class="btn btn-sm" id="btnExport" title="Save native full-resolution 3D .patch.3d and cuts JSON">Export .patch.3d</button>
           </div>
+          <button class="btn btn-emerald btn-sm" id="btnExportFlat" title="Run native full-resolution RIGA flattening (~6-10s/hemi) and save .flat.patch.3d">
+            Flatten &amp; Export Full-Res (.flat.patch.3d)
+          </button>
           <label class="check-row adv-only">
             <input type="checkbox" id="chkAutoFlatten" checked />
             <span>Auto-Flatten on Edit</span>
@@ -1371,7 +1703,7 @@
         </section>
 
         <!-- Active Cuts List -->
-        <section class="panel-section">
+        <section class="panel-section" id="cutsSection">
           <div class="section-header">
             <span id="lblCutsSectionTitle">Cuts</span>
             <div style="display:flex;align-items:center;gap:5px;">
@@ -1418,7 +1750,7 @@
         </section>
 
         <!-- Display & Flattening Mesh Controls -->
-        <section class="panel-section">
+        <section class="panel-section" id="displaySection">
           <div class="section-header">
             <span class="simple-only">Display &amp; Solver</span>
             <span class="adv-only">2D Display &amp; Solver Mesh</span>
@@ -1430,11 +1762,11 @@
               <span class="count-chip" id="resVertsChip">8k</span>
             </div>
             <div class="segmented" id="resModeSeg">
-              <label class="active" id="lblRes8k" title="~8,000 solver vertices (sub-second live flattening; 3D view stays full-res)">
+              <label class="active" id="lblRes8k" title="~8,000 solver vertices (~250ms RIGA live flattening; 3D view stays full-res)">
                 <input type="radio" name="meshRes" value="8k" checked />
                 <span>8k (Default)</span>
               </label>
-              <label id="lblRes16k" title="~16,000 solver vertices (higher 2D flatmap precision; 3D view stays full-res)">
+              <label id="lblRes16k" title="~16,000 solver vertices (~430ms RIGA higher-precision flattening; 3D view stays full-res)">
                 <input type="radio" name="meshRes" value="16k" />
                 <span>16k (Precise)</span>
               </label>
@@ -1448,7 +1780,7 @@
             </label>
             <label id="lblModeDist">
               <input type="radio" name="colorMode" value="distortion" />
-              <span>Metric Distortion %</span>
+              <span>Distortion %</span>
             </label>
           </div>
 
@@ -1461,7 +1793,7 @@
             </div>
           </div>
 
-          <label class="check-row">
+          <label class="check-row adv-only">
             <input type="checkbox" id="chkShowFlips" checked />
             <span>Show Flips (Red)</span>
           </label>
@@ -1513,8 +1845,9 @@
           </div>
         </section>
 
-        <!-- RIGHT 50%: 2D LIVE FLATMAP (CANVAS2D) -->
+        <!-- RIGHT 50%: 2D LIVE FLATMAP (WEBGL FULL-RES LIFT + CANVAS2D HUD) -->
         <section class="pane" id="pane2d">
+          <canvas id="flatGlCanvas"></canvas>
           <canvas id="flatCanvas"></canvas>
           <div class="empty-2d" id="empty2d">
             <div style="font-weight:600;color:var(--text-dim);">2D Live Flatmap</div>
@@ -1524,15 +1857,37 @@
           <div class="pane-topbar">
             <div class="pane-topbar-row" id="pane2dTopbarRow">
               <div class="pane-title">
-                <span>2D Live Flatmap</span>
+                <span id="pane2dTitleText">2D Live Flatmap</span>
                 <span class="count-chip" id="flatStatsChip">0 tris</span>
               </div>
               <div class="pane-actions">
+                <button class="cam-btn" id="btnToggleQc" title="Toggle distortion QC histogram">QC</button>
                 <button class="cam-btn" id="btnActualSize2d" title="Match 2D flatmap scale 1:1 to 3D inflated surface">1:1 Inflated Size</button>
                 <button class="cam-btn" id="btnFit2d">Fit View</button>
               </div>
             </div>
             <div class="hover-readout" id="hoverReadout2d"></div>
+          </div>
+
+          <div class="qc-card" id="qcCard" style="display:none;">
+            <div class="qc-card-head">
+              <span id="qcCardTitle">Full-Res QC</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button type="button" class="btn btn-sm" id="btnQcBackLive" style="padding:1px 6px;font-size:9.5px;" title="Return 2D view to live lifted editing mesh">Live</button>
+                <button type="button" class="qc-card-close" id="btnQcClose" title="Hide QC histogram">&times;</button>
+              </div>
+            </div>
+            <canvas class="qc-hist-canvas" id="qcHistCanvas" width="246" height="58"></canvas>
+            <div class="qc-metrics-grid">
+              <div class="qc-metric"><span>Med</span><strong id="qcMed">--</strong></div>
+              <div class="qc-metric"><span>Mean</span><strong id="qcMean">--</strong></div>
+              <div class="qc-metric"><span>P90</span><strong id="qcP90">--</strong></div>
+              <div class="qc-metric"><span>P99</span><strong id="qcP99">--</strong></div>
+            </div>
+            <div class="qc-card-foot">
+              <span id="qcFootLeft">0% — 60%+ dist</span>
+              <span id="qcFootRight">0 flips</span>
+            </div>
           </div>
 
           <div class="pane-overlay-br">
@@ -1544,6 +1899,32 @@
   </div>
 
   <div class="toast-stack" id="toastStack"></div>
+
+  <!-- GUIDED TOUR OVERLAY (SIMPLE MODE WORKFLOW) -->
+  <div class="tour-overlay" id="tourOverlay" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+    <div class="tour-backdrop" id="tourBackdrop"></div>
+    <div class="tour-spotlight" id="tourSpotlight"></div>
+    <div class="tour-popover" id="tourPopover">
+      <div class="tour-pop-head">
+        <span class="tour-step-pill" id="tourStepPill">Simple Tour · 1 / 7</span>
+        <button type="button" class="tour-close-btn" id="btnTourClose" title="Close tour (Esc)" aria-label="Close tour">&times;</button>
+      </div>
+      <div class="tour-title" id="tourTitle"></div>
+      <div class="tour-body" id="tourBody"></div>
+      <div class="tour-tip" id="tourTip"></div>
+      <div class="tour-footer">
+        <div class="tour-dots" id="tourDots"></div>
+        <div class="tour-actions">
+          <button type="button" class="btn btn-sm" id="btnTourPrev">Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnTourNext">Next</button>
+        </div>
+      </div>
+      <div class="tour-kbd-hint">
+        <span>Simple Mode quickstart</span>
+        <span>← / → navigate · Esc close</span>
+      </div>
+    </div>
+  </div>
 
   <script>
     (() => {
@@ -1660,6 +2041,21 @@
           parcCache: new Map(),
           parcBorderPairsCoarse: null,
 
+          // Fine-to-coarse barycentric UV-lift map (fetched from /api/bary-map)
+          baryLoaded: false,
+          baryFetchSeq: 0,
+          baryFace: null,         // Uint32Array (Nf)
+          baryW0: null,           // Float32Array (Nf)
+          baryW1: null,           // Float32Array (Nf)
+          gl2dBufs: null,
+          is2DLifted: false,
+          nDisplay2DTris: 0,
+
+          // Native full-resolution flatmap preview (fetched after export_flatmap_done)
+          fullresMode: false,
+          fullres: null,          // { uv, faces, origIdx, dist, flips, meanPctErr, qc, elapsedS, flatPath }
+          liveQc: null,           // { median_pct, mean_pct, p90_pct, p99_pct, hist_counts, hist_max_pct }
+
           // 2D Flattening state (runs on coarse 8k/16k mesh)
           activeFaces: null,
           activeFaceBaseIdx: null,
@@ -1684,6 +2080,7 @@
         ws: null,
         connected: false,
         optimizing: false,
+        exportingFlat: false,
         subject: "",
         availableHemis: [],
         receivedInitHemis: new Set(),
@@ -1709,6 +2106,7 @@
 
         colorMode: "curv",
         showFlips: true,
+        qcVisible: true,
         link3dCameras: true,
         match3dScale: false,
 
@@ -1857,6 +2255,7 @@
         chkWarmStart: document.getElementById("chkWarmStart"),
         btnClearCuts: document.getElementById("btnClearCuts"),
         btnExport: document.getElementById("btnExport"),
+        btnExportFlat: document.getElementById("btnExportFlat"),
 
         btnDrawMode: document.getElementById("btnDrawMode"),
         chkInstantCut: document.getElementById("chkInstantCut"),
@@ -1938,9 +2337,23 @@
 
         pane2d: document.getElementById("pane2d"),
         pane2dTopbarRow: document.getElementById("pane2dTopbarRow"),
+        pane2dTitleText: document.getElementById("pane2dTitleText"),
+        flatGlCanvas: document.getElementById("flatGlCanvas"),
         flatCanvas: document.getElementById("flatCanvas"),
         empty2d: document.getElementById("empty2d"),
         flatStatsChip: document.getElementById("flatStatsChip"),
+        qcCard: document.getElementById("qcCard"),
+        qcCardTitle: document.getElementById("qcCardTitle"),
+        qcHistCanvas: document.getElementById("qcHistCanvas"),
+        qcMed: document.getElementById("qcMed"),
+        qcMean: document.getElementById("qcMean"),
+        qcP90: document.getElementById("qcP90"),
+        qcP99: document.getElementById("qcP99"),
+        qcFootLeft: document.getElementById("qcFootLeft"),
+        qcFootRight: document.getElementById("qcFootRight"),
+        btnQcClose: document.getElementById("btnQcClose"),
+        btnQcBackLive: document.getElementById("btnQcBackLive"),
+        btnToggleQc: document.getElementById("btnToggleQc"),
         hoverReadout2d: document.getElementById("hoverReadout2d"),
         btnActualSize2d: document.getElementById("btnActualSize2d"),
         btnFit2d: document.getElementById("btnFit2d"),
@@ -2042,17 +2455,27 @@
             `${h.toUpperCase()}: ${(H.nFineVerts || 0).toLocaleString()} native 3D verts | ` +
             `${(H.nCoarseVerts || 0).toLocaleString()} solver 2D verts (${(H.nCoarseFaces || 0).toLocaleString()} faces)`
           );
-          if (H.activeFaces && H.activeFaces.length > 0) {
+          const hasFlat =
+            (H.fullresMode && H.fullres && H.fullres.faces.length > 0) ||
+            (H.activeFaces && H.activeFaces.length > 0);
+          if (hasFlat) {
             hasAnyFlat = true;
-            totalFlips += H.flips || 0;
-            totalActiveTris += H.activeFaces.length / 3;
-            if (H.meanPctErr !== null && Number.isFinite(H.meanPctErr)) {
+            const fl = H.fullresMode && H.fullres ? H.fullres.flips : (H.flips || 0);
+            const me = H.fullresMode && H.fullres ? H.fullres.meanPctErr : H.meanPctErr;
+            totalFlips += fl;
+            totalActiveTris +=
+              H.nDisplay2DTris > 0
+                ? H.nDisplay2DTris
+                : H.activeFaces
+                  ? H.activeFaces.length / 3
+                  : 0;
+            if (me !== null && Number.isFinite(me)) {
               errParts.push(
                 vis.length > 1
-                  ? `${h.toUpperCase()} ${H.meanPctErr.toFixed(1)}%`
-                  : `${H.meanPctErr.toFixed(2)}%`
+                  ? `${h.toUpperCase()} ${me.toFixed(1)}%`
+                  : `${me.toFixed(2)}%`
               );
-              if (H.meanPctErr > worstErr) worstErr = H.meanPctErr;
+              if (me > worstErr) worstErr = me;
             }
           }
         }
@@ -2066,6 +2489,15 @@
           el.teleFlips.textContent = String(totalFlips);
           el.teleFlips.className = "tele-val " + (totalFlips === 0 ? "good" : "bad");
           el.flatStatsChip.textContent = `${totalActiveTris.toLocaleString()} tris`;
+          if (el.pane2dTitleText) {
+            const anyFull = vis.some((h) => hemis[h] && hemis[h].fullresMode && hemis[h].fullres);
+            const anyLifted = vis.some((h) => hemis[h] && hemis[h].is2DLifted);
+            el.pane2dTitleText.textContent = anyFull
+              ? "2D Flatmap (Full-Res Native)"
+              : anyLifted
+                ? "2D Live Flatmap (Full-Res Lift)"
+                : "2D Live Flatmap";
+          }
         }
         if (totalCoarseVerts > 0) {
           el.teleVerts.textContent = `${fmtCompactCount(totalRenderVerts)} / ${fmtCompactCount(totalCoarseVerts)}`;
@@ -2089,6 +2521,7 @@
           ui.pendingPatchWaypoints = [];
         }
         updateHeaderAndTelemetry();
+        updateQcCard();
         updatePendingUI();
         updatePatchUI();
         updateParcellationUI();
@@ -4509,8 +4942,543 @@
       }
 
       /* ================================================================
-       * 2D LIVE FLATMAP RENDERER (SIDE-BY-SIDE LH + RH CANVAS2D)
+       * 2D LIVE FLATMAP RENDERER (WEBGL FULL-RES LIFT + CANVAS2D HUD)
        * ================================================================ */
+      const gl2d = {
+        gl: null,
+        ready: false,
+        hasUint32: false,
+        meshProg: null,
+        lineProg: null,
+      };
+
+      function createHemiGL2DBuffers(gl) {
+        return {
+          uvBuf: gl.createBuffer(),
+          curvBuf: gl.createBuffer(),
+          distBuf: gl.createBuffer(),
+          parcColBuf: gl.createBuffer(),
+          parcMaskBuf: gl.createBuffer(),
+          idxBuf: gl.createBuffer(),
+          idxCount: 0,
+          idxType: gl.UNSIGNED_INT,
+          borderBuf: gl.createBuffer(),
+          borderVertCount: 0,
+          vertCount: 0,
+        };
+      }
+
+      function initWebGL2D() {
+        const canvas = el.flatGlCanvas;
+        if (!canvas) return;
+        const opts = { antialias: true, alpha: true };
+        const gl2 = canvas.getContext("webgl2", opts);
+        const gl = gl2 || canvas.getContext("webgl", opts) || canvas.getContext("experimental-webgl", opts);
+        if (!gl) return;
+        const hasUint32 = !!gl2 || !!gl.getExtension("OES_element_index_uint");
+
+        const vs2d = `
+          attribute vec2 aUV;
+          attribute float aCurv;
+          attribute float aDist;
+          attribute vec3 aParcCol;
+          attribute float aParcMask;
+          uniform vec2 uCenter;
+          uniform float uScale;
+          uniform vec2 uOffset;
+          uniform vec2 uViewport;
+          varying float vCurv;
+          varying float vDist;
+          varying vec3 vParcCol;
+          varying float vParcMask;
+          void main() {
+            vec2 px = vec2(
+              uOffset.x + (aUV.x - uCenter.x) * uScale,
+              uOffset.y - (aUV.y - uCenter.y) * uScale
+            );
+            vec2 ndc = vec2(
+              (px.x / uViewport.x) * 2.0 - 1.0,
+              1.0 - (px.y / uViewport.y) * 2.0
+            );
+            vCurv = aCurv;
+            vDist = aDist;
+            vParcCol = aParcCol;
+            vParcMask = aParcMask;
+            gl_Position = vec4(ndc, 0.0, 1.0);
+          }
+        `;
+        const fs2d = `
+          precision mediump float;
+          uniform float uUseDist;
+          uniform float uParcMix;
+          varying float vCurv;
+          varying float vDist;
+          varying vec3 vParcCol;
+          varying float vParcMask;
+          vec3 viridis(float t) {
+            float x = clamp(t, 0.0, 1.0) * 4.0;
+            vec3 c0 = vec3(0.267, 0.004, 0.329);
+            vec3 c1 = vec3(0.231, 0.322, 0.545);
+            vec3 c2 = vec3(0.129, 0.569, 0.549);
+            vec3 c3 = vec3(0.369, 0.788, 0.384);
+            vec3 c4 = vec3(0.992, 0.906, 0.145);
+            if (x < 1.0) return mix(c0, c1, x);
+            if (x < 2.0) return mix(c1, c2, x - 1.0);
+            if (x < 3.0) return mix(c2, c3, x - 2.0);
+            return mix(c3, c4, x - 3.0);
+          }
+          void main() {
+            if (uUseDist > 0.5) {
+              gl_FragColor = vec4(viridis(vDist / 35.0), 1.0);
+              return;
+            }
+            float s = 1.0 / (1.0 + exp(clamp(-vCurv * 12.0, -20.0, 20.0)));
+            vec3 gyrusCol = vec3(0.780, 0.804, 0.839);
+            vec3 sulcusCol = vec3(0.302, 0.325, 0.369);
+            vec3 curvColor = mix(gyrusCol, sulcusCol, s);
+            float pBlend = clamp(uParcMix * vParcMask, 0.0, 1.0);
+            gl_FragColor = vec4(mix(curvColor, vParcCol, pBlend), 1.0);
+          }
+        `;
+        const lineVS = `
+          attribute vec2 aUV;
+          uniform vec2 uCenter;
+          uniform float uScale;
+          uniform vec2 uOffset;
+          uniform vec2 uViewport;
+          void main() {
+            vec2 px = vec2(
+              uOffset.x + (aUV.x - uCenter.x) * uScale,
+              uOffset.y - (aUV.y - uCenter.y) * uScale
+            );
+            vec2 ndc = vec2(
+              (px.x / uViewport.x) * 2.0 - 1.0,
+              1.0 - (px.y / uViewport.y) * 2.0
+            );
+            gl_Position = vec4(ndc, 0.0, 1.0);
+          }
+        `;
+        const lineFS = `
+          precision mediump float;
+          uniform vec4 uColor;
+          void main() { gl_FragColor = uColor; }
+        `;
+
+        try {
+          gl2d.meshProg = createProgram(gl, vs2d, fs2d);
+          gl2d.lineProg = createProgram(gl, lineVS, lineFS);
+          gl2d.gl = gl;
+          gl2d.hasUint32 = hasUint32;
+          gl2d.ready = true;
+          hemis.lh.gl2dBufs = createHemiGL2DBuffers(gl);
+          hemis.rh.gl2dBufs = createHemiGL2DBuffers(gl);
+        } catch (err) {
+          console.warn("2D WebGL init failed; falling back to Canvas2D:", err);
+          gl2d.ready = false;
+        }
+      }
+
+      function buildParcVertexColors(parc, labelsArr, nVerts) {
+        const col = new Float32Array(nVerts * 3);
+        const mask = new Float32Array(nVerts);
+        if (!parc || !labelsArr || !parc.parcels) return { col, mask };
+        const parcels = parc.parcels;
+        const nP = parcels.length;
+        const n = Math.min(nVerts, labelsArr.length);
+        for (let i = 0; i < n; i++) {
+          const pId = labelsArr[i];
+          if (pId >= 0 && pId < nP) {
+            const rgb = parcels[pId].rgbNorm;
+            col[i * 3] = rgb[0];
+            col[i * 3 + 1] = rgb[1];
+            col[i * 3 + 2] = rgb[2];
+            mask[i] = 1.0;
+          }
+        }
+        return { col, mask };
+      }
+
+      function rebuild2DMeshForHemi(H) {
+        if (!gl2d.ready || !H || !H.gl2dBufs) return;
+        const gl = gl2d.gl;
+        const B = H.gl2dBufs;
+
+        // Mode 1: True Native Full-Resolution RIGA Flatmap Preview
+        if (H.fullresMode && H.fullres && H.fullres.uv && H.fullres.faces) {
+          const fr = H.fullres;
+          const nV = fr.uv.length / 2;
+          const curv = new Float32Array(nV);
+          const srcCurv = H.isFine3D && H.renderCurv ? H.renderCurv : null;
+          if (srcCurv) {
+            for (let i = 0; i < nV; i++) {
+              const oi = fr.origIdx[i];
+              curv[i] = oi < srcCurv.length ? srcCurv[oi] : 0;
+            }
+          }
+          let parcCol = new Float32Array(nV * 3);
+          let parcMask = new Float32Array(nV);
+          if (H.parcellation && H.parcellation.fineVertexLabels) {
+            const fl = H.parcellation.fineVertexLabels;
+            const parcels = H.parcellation.parcels;
+            const nP = parcels.length;
+            for (let i = 0; i < nV; i++) {
+              const oi = fr.origIdx[i];
+              const pId = oi < fl.length ? fl[oi] : -1;
+              if (pId >= 0 && pId < nP) {
+                const rgb = parcels[pId].rgbNorm;
+                parcCol[i * 3] = rgb[0];
+                parcCol[i * 3 + 1] = rgb[1];
+                parcCol[i * 3 + 2] = rgb[2];
+                parcMask[i] = 1.0;
+              }
+            }
+          }
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.uvBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, fr.uv, gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.curvBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, curv, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.distBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, fr.dist, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcColBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, parcCol, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcMaskBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, parcMask, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.idxBuf);
+          if (gl2d.hasUint32) {
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, fr.faces, gl.DYNAMIC_DRAW);
+            B.idxType = gl.UNSIGNED_INT;
+          } else {
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint16Array.from(fr.faces), gl.DYNAMIC_DRAW);
+            B.idxType = gl.UNSIGNED_SHORT;
+          }
+          B.idxCount = fr.faces.length;
+          B.vertCount = nV;
+          B.borderVertCount = 0;
+          H.is2DLifted = false;
+          H.nDisplay2DTris = fr.faces.length / 3;
+          return;
+        }
+
+        if (!H.uv || !H.activeFaces || H.activeFaces.length === 0) {
+          B.idxCount = 0;
+          B.borderVertCount = 0;
+          H.is2DLifted = false;
+          H.nDisplay2DTris = 0;
+          return;
+        }
+
+        // Mode 2: Real-Time Barycentric UV Lift (8k/16k RIGA UV -> Native 150k+ Fine Mesh)
+        if (
+          gl2d.hasUint32 &&
+          H.isFine3D &&
+          H.baryLoaded &&
+          H.renderFaces &&
+          H.renderCurv &&
+          H.baryFace &&
+          H.activeBaseFaceMask &&
+          H.coarseFaces &&
+          H.baryFace.length === H.nFineVerts
+        ) {
+          const nFine = H.nFineVerts;
+          const nFineFaces = H.nFineFaces;
+          const bFace = H.baryFace;
+          const bW0 = H.baryW0;
+          const bW1 = H.baryW1;
+          const cFaces = H.coarseFaces;
+          const actMask = H.activeBaseFaceMask;
+          const uvC = H.uv;
+          const distC = H.distortionPct;
+
+          const liftedUV = new Float32Array(nFine * 2);
+          const liftedDist = new Float32Array(nFine);
+          const valid = new Uint8Array(nFine);
+
+          const exclMwall = (!H.mwall || H.mwall.excluded) && !!H.fineMwallMask;
+          const mwMask = H.fineMwallMask;
+          const pFineMask = H.patchFineMask;
+          const nCF = H.nCoarseFaces;
+
+          for (let i = 0; i < nFine; i++) {
+            if (exclMwall && mwMask[i]) continue;
+            if (pFineMask && !pFineMask[i]) continue;
+            const cf = bFace[i];
+            if (cf >= nCF || !actMask[cf]) continue;
+            const cOff = cf * 3;
+            const a = cFaces[cOff];
+            const b = cFaces[cOff + 1];
+            const c = cFaces[cOff + 2];
+            const w0 = bW0[i];
+            const w1 = bW1[i];
+            const w2 = 1.0 - w0 - w1;
+            liftedUV[i * 2] = w0 * uvC[a * 2] + w1 * uvC[b * 2] + w2 * uvC[c * 2];
+            liftedUV[i * 2 + 1] = w0 * uvC[a * 2 + 1] + w1 * uvC[b * 2 + 1] + w2 * uvC[c * 2 + 1];
+            if (distC) {
+              liftedDist[i] = w0 * distC[a] + w1 * distC[b] + w2 * distC[c];
+            }
+            valid[i] = 1;
+          }
+
+          // Exclude native cut path vertices so lifted triangles stay razor-sharp along cuts
+          const applyCuts = !H.patch || !H.patch.is_subpatch || !!H.patch.apply_cuts;
+          if (applyCuts && H.cuts) {
+            for (let k = 0; k < H.cuts.length; k++) {
+              const cut = H.cuts[k];
+              if (!cut.enabled || !cut.fine_path) continue;
+              const fp = cut.fine_path;
+              for (let j = 0; j < fp.length; j++) {
+                const vi = fp[j];
+                if (vi >= 0 && vi < nFine) valid[vi] = 0;
+              }
+            }
+          }
+
+          const fFaces = H.renderFaces;
+          const activeIdx = new Uint32Array(nFineFaces * 3);
+          let outN = 0;
+          // Reject any triangle bridging across a cut seam (native edges are ~0.8mm; >15mm is a seam jump)
+          const maxEdgeSq = 225.0;
+          for (let f = 0; f < nFineFaces; f++) {
+            const o = f * 3;
+            const i0 = fFaces[o];
+            const i1 = fFaces[o + 1];
+            const i2 = fFaces[o + 2];
+            if (!valid[i0] || !valid[i1] || !valid[i2]) continue;
+            const x0 = liftedUV[i0 * 2], y0 = liftedUV[i0 * 2 + 1];
+            const x1 = liftedUV[i1 * 2], y1 = liftedUV[i1 * 2 + 1];
+            const x2 = liftedUV[i2 * 2], y2 = liftedUV[i2 * 2 + 1];
+            const d01 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
+            if (d01 > maxEdgeSq) continue;
+            const d12 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+            if (d12 > maxEdgeSq) continue;
+            const d20 = (x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2);
+            if (d20 > maxEdgeSq) continue;
+            activeIdx[outN++] = i0;
+            activeIdx[outN++] = i1;
+            activeIdx[outN++] = i2;
+          }
+
+          const { col: parcCol, mask: parcMask } = buildParcVertexColors(
+            H.parcellation,
+            H.parcellation ? H.parcellation.fineVertexLabels : null,
+            nFine
+          );
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.uvBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, liftedUV, gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.curvBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, H.renderCurv, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.distBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, liftedDist, gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcColBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, parcCol, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcMaskBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, parcMask, gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.idxBuf);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, activeIdx.subarray(0, outN), gl.DYNAMIC_DRAW);
+          B.idxType = gl.UNSIGNED_INT;
+          B.idxCount = outN;
+          B.vertCount = nFine;
+          B.borderVertCount = 0;
+          H.is2DLifted = true;
+          H.nDisplay2DTris = outN / 3;
+          return;
+        }
+
+        // Mode 3: Coarse WebGL fallback (while fine mesh or bary map is still loading)
+        const nV = H.nCoarseVerts;
+        const distArr = H.distortionPct || new Float32Array(nV);
+        const { col: parcCol, mask: parcMask } = buildParcVertexColors(
+          H.parcellation,
+          H.parcellation ? H.parcellation.vertexLabels : null,
+          nV
+        );
+        gl.bindBuffer(gl.ARRAY_BUFFER, B.uvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, H.uv, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, B.curvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, H.coarseCurv || new Float32Array(nV), gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, B.distBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, distArr, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, B.parcColBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, parcCol, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, B.parcMaskBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, parcMask, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.idxBuf);
+        if (gl2d.hasUint32) {
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint32Array.from(H.activeFaces), gl.DYNAMIC_DRAW);
+          B.idxType = gl.UNSIGNED_INT;
+        } else {
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint16Array.from(H.activeFaces), gl.DYNAMIC_DRAW);
+          B.idxType = gl.UNSIGNED_SHORT;
+        }
+        B.idxCount = H.activeFaces.length;
+        B.vertCount = nV;
+        B.borderVertCount = 0;
+        H.is2DLifted = false;
+        H.nDisplay2DTris = H.activeFaces.length / 3;
+      }
+
+      function draw2DWebGL(vps, cssW, cssH, dpr) {
+        if (!gl2d.ready || !el.flatGlCanvas) return false;
+        const canvas = el.flatGlCanvas;
+        const pixW = Math.round(cssW * dpr);
+        const pixH = Math.round(cssH * dpr);
+        if (canvas.width !== pixW || canvas.height !== pixH) {
+          canvas.width = pixW;
+          canvas.height = pixH;
+        }
+        const gl = gl2d.gl;
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, pixW, pixH);
+        gl.viewport(0, 0, pixW, pixH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        const mp = gl2d.meshProg;
+        gl.useProgram(mp);
+        const locUV = gl.getAttribLocation(mp, "aUV");
+        const locCurv = gl.getAttribLocation(mp, "aCurv");
+        const locDist = gl.getAttribLocation(mp, "aDist");
+        const locParcCol = gl.getAttribLocation(mp, "aParcCol");
+        const locParcMask = gl.getAttribLocation(mp, "aParcMask");
+        const uCenter = gl.getUniformLocation(mp, "uCenter");
+        const uScale = gl.getUniformLocation(mp, "uScale");
+        const uOffset = gl.getUniformLocation(mp, "uOffset");
+        const uViewport = gl.getUniformLocation(mp, "uViewport");
+        const uUseDist = gl.getUniformLocation(mp, "uUseDist");
+        const uParcMix = gl.getUniformLocation(mp, "uParcMix");
+
+        const effScale = view2d.scale * view2d.userZoom;
+        gl.uniform2f(uViewport, cssW, cssH);
+        gl.uniform1f(uScale, effScale);
+
+        for (const vp of vps) {
+          const H = hemis[vp.hemi];
+          if (!H || !H.gl2dBufs || H.gl2dBufs.idxCount === 0) continue;
+          const B = H.gl2dBufs;
+          const [cx, cy] = view2d.centers[vp.hemi] || [0, 0];
+          const { centerY } = get2DVerticalBounds(vp);
+          const ox = vp.x + vp.w * 0.5 + view2d.userPanX;
+          const oy = centerY + view2d.userPanY;
+
+          const sx = Math.round(vp.x * dpr);
+          const sw = Math.round(vp.w * dpr);
+          const sy = Math.round((cssH - (vp.y + vp.h)) * dpr);
+          const sh = Math.round(vp.h * dpr);
+          gl.scissor(sx, sy, sw, sh);
+
+          const hasDist = H.fullresMode && H.fullres ? true : !!H.distortionPct;
+          const useDist = ui.colorMode === "distortion" && hasDist;
+          const useParc = !!(ui.showParcellation && H.parcellation && !useDist);
+
+          gl.uniform2f(uCenter, cx, cy);
+          gl.uniform2f(uOffset, ox, oy);
+          gl.uniform1f(uUseDist, useDist ? 1.0 : 0.0);
+          gl.uniform1f(uParcMix, useParc ? ui.parcOpacity : 0.0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.uvBuf);
+          gl.enableVertexAttribArray(locUV);
+          gl.vertexAttribPointer(locUV, 2, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.curvBuf);
+          gl.enableVertexAttribArray(locCurv);
+          gl.vertexAttribPointer(locCurv, 1, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.distBuf);
+          gl.enableVertexAttribArray(locDist);
+          gl.vertexAttribPointer(locDist, 1, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcColBuf);
+          gl.enableVertexAttribArray(locParcCol);
+          gl.vertexAttribPointer(locParcCol, 3, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, B.parcMaskBuf);
+          gl.enableVertexAttribArray(locParcMask);
+          gl.vertexAttribPointer(locParcMask, 1, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.idxBuf);
+          gl.drawElements(gl.TRIANGLES, B.idxCount, B.idxType, 0);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        return true;
+      }
+
+      function updateQcCard() {
+        if (!el.qcCard) return;
+        if (el.btnToggleQc) {
+          el.btnToggleQc.style.borderColor = ui.qcVisible ? "var(--accent)" : "";
+          el.btnToggleQc.style.color = ui.qcVisible ? "#7dd3fc" : "";
+          el.btnToggleQc.style.background = ui.qcVisible ? "rgba(56, 189, 248, 0.22)" : "";
+        }
+        if (!ui.qcVisible) {
+          el.qcCard.style.display = "none";
+          return;
+        }
+        const vis = visibleHemis();
+        let targetH = hemis[ui.activeHemi];
+        const hasQc = (x) =>
+          x && ((x.fullresMode && x.fullres && x.fullres.qc) || x.liveQc);
+        if (!hasQc(targetH)) {
+          targetH = vis.map((h) => hemis[h]).find(hasQc) || null;
+        }
+        if (!targetH) {
+          el.qcCard.style.display = "none";
+          return;
+        }
+        const isFull = !!(targetH.fullresMode && targetH.fullres && targetH.fullres.qc);
+        const qc = isFull ? targetH.fullres.qc : targetH.liveQc;
+        const flips = isFull ? targetH.fullres.flips : (targetH.flips || 0);
+        el.qcCard.style.display = "flex";
+        el.qcCard.classList.toggle("live-mode", !isFull);
+        if (el.btnQcBackLive) {
+          el.btnQcBackLive.style.display = isFull ? "inline-flex" : "none";
+        }
+        if (isFull) {
+          const fr = targetH.fullres;
+          el.qcCardTitle.textContent = `${targetH.hemi.toUpperCase()} Full-Res QC (${(fr.uv.length / 2).toLocaleString()}v)`;
+          el.qcFootRight.textContent = `${flips} flips · ${fr.elapsedS.toFixed(1)}s`;
+        } else {
+          const resTag = targetH.nCoarseVerts >= 12000 ? "16k" : "8k";
+          const solveMs = targetH.timings && typeof targetH.timings.total_ms === "number"
+            ? `${Math.round(targetH.timings.total_ms)} ms`
+            : "";
+          el.qcCardTitle.textContent = `${targetH.hemi.toUpperCase()} Live QC (${resTag})`;
+          el.qcFootRight.textContent = solveMs ? `${flips} flips · ${solveMs}` : `${flips} flips`;
+        }
+        el.qcMed.textContent = `${qc.median_pct.toFixed(1)}%`;
+        el.qcMean.textContent = `${qc.mean_pct.toFixed(1)}%`;
+        el.qcP90.textContent = `${qc.p90_pct.toFixed(1)}%`;
+        el.qcP99.textContent = `${qc.p99_pct.toFixed(1)}%`;
+        el.qcFootLeft.textContent = `0% — ${Math.round(qc.hist_max_pct)}%+ dist`;
+
+        const c = el.qcHistCanvas;
+        if (!c) return;
+        const ctx = c.getContext("2d");
+        const w = c.width;
+        const h = c.height;
+        ctx.clearRect(0, 0, w, h);
+        const counts = qc.hist_counts || [];
+        const nB = counts.length;
+        if (nB === 0) return;
+        let maxC = 1;
+        for (let i = 0; i < nB; i++) {
+          if (counts[i] > maxC) maxC = counts[i];
+        }
+        const padX = 4;
+        const padTop = 6;
+        const padBot = 4;
+        const bw = (w - padX * 2) / nB;
+        const maxH = h - padTop - padBot;
+        for (let i = 0; i < nB; i++) {
+          const val = counts[i];
+          const bh = val > 0 ? Math.max(2, (Math.log1p(val) / Math.log1p(maxC)) * maxH) : 0;
+          const pctMid = ((i + 0.5) / nB) * (qc.hist_max_pct || 60);
+          ctx.fillStyle = DIST_PALETTE[distToBucket(pctMid)];
+          ctx.fillRect(padX + i * bw + 0.5, h - padBot - bh, Math.max(1, bw - 1), bh);
+        }
+      }
+
       const view2d = {
         scale: 1,
         userZoom: 1,
@@ -4524,6 +5492,30 @@
       };
 
       function computeHemiUVBounds(H) {
+        if (H.fullresMode && H.fullres && H.fullres.uv && H.fullres.uv.length >= 2) {
+          const uv = H.fullres.uv;
+          const n = uv.length / 2;
+          let minU = Infinity, maxU = -Infinity;
+          let minV = Infinity, maxV = -Infinity;
+          for (let i = 0; i < n; i++) {
+            const u = uv[i * 2];
+            const v = uv[i * 2 + 1];
+            if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+            if (u < minU) minU = u;
+            if (u > maxU) maxU = u;
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+          if (Number.isFinite(minU)) {
+            return {
+              minU, maxU, minV, maxV,
+              spanU: Math.max(maxU - minU, 1e-4),
+              spanV: Math.max(maxV - minV, 1e-4),
+              cx: 0.5 * (minU + maxU),
+              cy: 0.5 * (minV + maxV),
+            };
+          }
+        }
         const uv = H.uv;
         const active = H.activeVertList;
         if (!uv || !active || active.length === 0) return null;
@@ -4683,8 +5675,9 @@
         return [ox + (u - cx) * effScale, oy - (v - cy) * effScale];
       }
 
-      function drawHemi2DInViewport(ctx, H, vp, showBadge) {
-        if (!H || !H.activeFaces || !H.uv || H.activeFaces.length === 0) return;
+      function drawHemi2DInViewport(ctx, H, vp, showBadge, glMeshRendered) {
+        const hasFull = !!(H && H.fullresMode && H.fullres && H.fullres.uv);
+        if (!hasFull && (!H || !H.activeFaces || !H.uv || H.activeFaces.length === 0)) return;
 
         ctx.save();
         ctx.beginPath();
@@ -4693,11 +5686,11 @@
 
         const uv = H.uv;
         const faces = H.activeFaces;
-        const numFaces = faces.length / 3;
+        const numFaces = faces ? faces.length / 3 : 0;
         const curv = H.coarseCurv;
         const dist = H.distortionPct;
         const flips = H.flippedMask;
-        const showFlips = ui.showFlips && !!flips;
+        const showFlips = !hasFull && ui.showFlips && !!flips;
         const useDist = ui.colorMode === "distortion" && !!dist;
         const useParc2D = !!(ui.showParcellation && H.parcellation && !useDist);
         const palette = useDist ? DIST_PALETTE : CURV_PALETTE;
@@ -4708,9 +5701,10 @@
         const ox = vp.x + vp.w * 0.5 + view2d.userPanX;
         const oy = centerY + view2d.userPanY;
 
+        const flippedTris = [];
+        if (!glMeshRendered && !hasFull && faces && uv) {
         const bucketTris = new Array(BUCKETS);
         for (let b = 0; b < BUCKETS; b++) bucketTris[b] = [];
-        const flippedTris = [];
 
         if (useParc2D) {
           const parc = H.parcellation;
@@ -4856,13 +5850,23 @@
             ctx.fill();
           }
         }
+        } else if (showFlips && faces && uv) {
+          for (let f = 0; f < numFaces; f++) {
+            if (flips[f] === 1) {
+              const base = f * 3;
+              flippedTris.push(faces[base], faces[base + 1], faces[base + 2]);
+            }
+          }
+        }
 
         if (
+          !hasFull &&
           ui.showParcellation &&
           H.parcellation &&
           ui.showParcBorders &&
           H.parcBorderPairsCoarse &&
-          H.activeBaseFaceMask
+          H.activeBaseFaceMask &&
+          uv
         ) {
           const pairs = H.parcBorderPairsCoarse;
           const actBase = H.activeBaseFaceMask;
@@ -4897,7 +5901,7 @@
           ctx.stroke();
         }
 
-        if ((!H.mwall || H.mwall.excluded) && H.mwallBorderCoarse && H.mwallBorderCoarse.length > 0 && H.activeVertMask) {
+        if (!hasFull && uv && (!H.mwall || H.mwall.excluded) && H.mwallBorderCoarse && H.mwallBorderCoarse.length > 0 && H.activeVertMask) {
           const isMwSel = H.hemi === ui.activeHemi && H.selectedCutId === "mwall";
           ctx.fillStyle = "#fbbf24";
           const half = isMwSel ? 1.9 : 1.5;
@@ -4939,7 +5943,7 @@
           }
         }
 
-        for (const cut of H.cuts) {
+        if (!hasFull && uv) for (const cut of H.cuts) {
           if (!cut.enabled || !cut.coarse_indices) continue;
           const isSel = H.hemi === ui.activeHemi && cut.id === H.selectedCutId;
           ctx.fillStyle = cut.color || "#22d3ee";
@@ -4979,7 +5983,7 @@
           }
         }
 
-        if (ui.hover.hemi === H.hemi && ui.hover.coarseIdx >= 0 && ui.hover.coarseIdx < H.nCoarseVerts) {
+        if (!hasFull && uv && ui.hover.hemi === H.hemi && ui.hover.coarseIdx >= 0 && ui.hover.coarseIdx < H.nCoarseVerts) {
           const vc = ui.hover.coarseIdx;
           if (!H.activeVertMask || H.activeVertMask[vc]) {
             const sx = ox + (uv[vc * 2] - cx) * effScale;
@@ -5002,25 +6006,36 @@
           }
         }
 
-        if (showBadge) {
+        if (showBadge || hasFull) {
           const isAct = H.hemi === ui.activeHemi;
-          const errTxt = H.meanPctErr !== null && Number.isFinite(H.meanPctErr)
-            ? `${H.hemi.toUpperCase()} \u00b7 ${H.meanPctErr.toFixed(1)}% \u00b7 ${H.flips}f`
-            : H.hemi.toUpperCase();
+          const badgeErr = hasFull ? H.fullres.meanPctErr : H.meanPctErr;
+          const badgeFlips = hasFull ? H.fullres.flips : H.flips;
+          const fullTag = hasFull ? "FULL-RES \u00b7 " : "";
+          const errTxt = badgeErr !== null && Number.isFinite(badgeErr)
+            ? `${H.hemi.toUpperCase()} \u00b7 ${fullTag}${badgeErr.toFixed(1)}% \u00b7 ${badgeFlips}f`
+            : `${H.hemi.toUpperCase()}${hasFull ? " \u00b7 FULL-RES" : ""}`;
           const bw = Math.max(54, errTxt.length * 6.5 + 16);
           const bx = vp.x + vp.w * 0.5 - bw * 0.5;
           const rowH = el.pane2dTopbarRow ? el.pane2dTopbarRow.offsetHeight : 26;
           const by = 10 + rowH + 26;
           ctx.save();
-          ctx.fillStyle = isAct ? "rgba(56, 189, 248, 0.18)" : "rgba(11, 15, 23, 0.75)";
-          ctx.strokeStyle = isAct ? "rgba(56, 189, 248, 0.65)" : "rgba(56, 74, 110, 0.55)";
+          ctx.fillStyle = hasFull
+            ? "rgba(16, 185, 129, 0.22)"
+            : isAct
+              ? "rgba(56, 189, 248, 0.18)"
+              : "rgba(11, 15, 23, 0.75)";
+          ctx.strokeStyle = hasFull
+            ? "rgba(52, 211, 153, 0.75)"
+            : isAct
+              ? "rgba(56, 189, 248, 0.65)"
+              : "rgba(56, 74, 110, 0.55)";
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.roundRect(bx, by, bw, 19, 9);
           ctx.fill();
           ctx.stroke();
           ctx.font = "bold 10.5px ui-monospace, monospace";
-          ctx.fillStyle = isAct ? "#7dd3fc" : "#94a3b8";
+          ctx.fillStyle = hasFull ? "#6ee7b7" : isAct ? "#7dd3fc" : "#94a3b8";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillText(errTxt, bx + bw * 0.5, by + 9.5);
@@ -5053,12 +6068,22 @@
         const vps = getSubViewports(cssW, cssH);
         const hasData = vps.some((vp) => {
           const H = hemis[vp.hemi];
-          return H && H.activeFaces && H.uv && H.activeFaces.length > 0;
+          return (
+            (H && H.fullresMode && H.fullres && H.fullres.uv) ||
+            (H && H.activeFaces && H.uv && H.activeFaces.length > 0)
+          );
         });
         el.empty2d.style.display = hasData ? "none" : "flex";
-        if (!hasData) return;
+        if (!hasData) {
+          if (gl2d.ready && gl2d.gl) {
+            gl2d.gl.clearColor(0, 0, 0, 0);
+            gl2d.gl.clear(gl2d.gl.COLOR_BUFFER_BIT);
+          }
+          return;
+        }
 
         update2DFitForFrame(false);
+        const glMeshRendered = draw2DWebGL(vps, cssW, cssH, dpr);
 
         if (vps.length > 1) {
           const splitX = vps[1].x;
@@ -5073,7 +6098,7 @@
         }
 
         for (const vp of vps) {
-          drawHemi2DInViewport(ctx, hemis[vp.hemi], vp, vps.length > 1);
+          drawHemi2DInViewport(ctx, hemis[vp.hemi], vp, vps.length > 1, glMeshRendered);
         }
 
         // Physical millimeter scale bar (shared across side-by-side flatmaps)
@@ -5536,6 +6561,7 @@
           ui.selectedParcId = parsed.id;
           buildCoarseParcBorderPairs(H, parsed);
           uploadParcellationToGL(H);
+          rebuild2DMeshForHemi(H);
           if (H.hemi === ui.activeHemi) {
             renderParcellationLutList();
           }
@@ -6432,10 +7458,93 @@
           buildSpatialGrid3D(H);
           buildFineCsr(H);
           uploadMeshToGL(H);
+          rebuild2DMeshForHemi(H);
           updateHeaderAndTelemetry();
           request3DRender();
+          request2DRender();
         } catch (err) {
           console.warn(`Fine mesh fetch failed for ${H.hemi}:`, err);
+        }
+      }
+
+      async function fetchAndApplyBaryMap(H) {
+        const seq = ++H.baryFetchSeq;
+        H.baryLoaded = false;
+        try {
+          const resp = await fetch(`/api/bary-map?hemi=${encodeURIComponent(H.hemi)}`, {
+            cache: "no-store",
+          });
+          if (!resp.ok || seq !== H.baryFetchSeq) return;
+          const buf = await resp.arrayBuffer();
+          if (seq !== H.baryFetchSeq || buf.byteLength < 16) return;
+          const dv = new DataView(buf);
+          const magic =
+            String.fromCharCode(dv.getUint8(0)) +
+            String.fromCharCode(dv.getUint8(1)) +
+            String.fromCharCode(dv.getUint8(2)) +
+            String.fromCharCode(dv.getUint8(3));
+          if (magic !== "AFB1") return;
+          const nFine = dv.getUint32(4, true);
+          let off = 16;
+          H.baryFace = new Uint32Array(buf, off, nFine);
+          off += nFine * 4;
+          H.baryW0 = new Float32Array(buf, off, nFine);
+          off += nFine * 4;
+          H.baryW1 = new Float32Array(buf, off, nFine);
+          H.baryLoaded = true;
+          rebuild2DMeshForHemi(H);
+          updateHeaderAndTelemetry();
+          request2DRender();
+        } catch (err) {
+          console.warn(`Barycentric map fetch failed for ${H.hemi}:`, err);
+        }
+      }
+
+      async function fetchAndApplyFullresFlatmap(H, exportMeta) {
+        try {
+          const resp = await fetch(`/api/fullres-flatmap?hemi=${encodeURIComponent(H.hemi)}`, {
+            cache: "no-store",
+          });
+          if (!resp.ok) return;
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength < 20) return;
+          const dv = new DataView(buf);
+          const magic =
+            String.fromCharCode(dv.getUint8(0)) +
+            String.fromCharCode(dv.getUint8(1)) +
+            String.fromCharCode(dv.getUint8(2)) +
+            String.fromCharCode(dv.getUint8(3));
+          if (magic !== "AFF1") return;
+          const nV = dv.getUint32(4, true);
+          const nF = dv.getUint32(8, true);
+          let off = 20;
+          const uv = new Float32Array(buf, off, nV * 2);
+          off += nV * 8;
+          const faces = new Uint32Array(buf, off, nF * 3);
+          off += nF * 12;
+          const origIdx = new Uint32Array(buf, off, nV);
+          off += nV * 4;
+          const dist = new Float32Array(buf, off, nV);
+
+          H.fullres = {
+            uv,
+            faces,
+            origIdx,
+            dist,
+            flips: typeof exportMeta.flips === "number" ? exportMeta.flips : 0,
+            meanPctErr: typeof exportMeta.mean_pct_err === "number" ? exportMeta.mean_pct_err : 0,
+            qc: exportMeta.qc || null,
+            elapsedS: typeof exportMeta.elapsed_s === "number" ? exportMeta.elapsed_s : 0,
+            flatPath: exportMeta.flat_path || "",
+          };
+          H.fullresMode = true;
+          view2d.needsRunFit = true;
+          rebuild2DMeshForHemi(H);
+          updateQcCard();
+          updateHeaderAndTelemetry();
+          request2DRender();
+        } catch (err) {
+          console.warn(`Full-res flatmap preview fetch failed for ${H.hemi}:`, err);
         }
       }
 
@@ -6505,6 +7614,7 @@
         }
         if (typeof msg.flips === "number") H.flips = msg.flips;
         if (typeof msg.mean_pct_err === "number") H.meanPctErr = msg.mean_pct_err;
+        if (msg.qc && typeof msg.qc === "object") H.liveQc = msg.qc;
         if (msg.timings) {
           H.timings = msg.timings;
           const tot = msg.timings.total_ms ?? msg.timings.total_interactive_ms;
@@ -6680,6 +7790,7 @@
 
             uploadMeshToGL(H);
             fetchAndApplyFineMesh(H);
+            fetchAndApplyBaryMap(H);
 
             updateHeaderAndTelemetry();
             updateResolutionUI();
@@ -6857,9 +7968,11 @@
           case "flatten_start": {
             const H = resolveMsgHemi(msg);
             ui.optimizing = true;
+            H.fullresMode = false;
             H.distortionPct = null;
             H.flippedMask = null;
             ingestActiveFacesPayload(H, msg.active_faces || []);
+            updateQcCard();
 
             const hTag = ui.availableHemis.length > 1 ? ` (${H.hemi.toUpperCase()})` : "";
             setStatus("running", (msg.warm_start ? "Warm-Starting" : "Optimizing") + hTag, 2);
@@ -6876,6 +7989,7 @@
                 uvArr[i * 2 + 1] = msg.uv[i][1];
               }
               H.uv = uvArr;
+              rebuild2DMeshForHemi(H);
             }
             if (typeof msg.flips === "number") H.flips = msg.flips;
             if (typeof msg.mean_pct_err === "number") H.meanPctErr = msg.mean_pct_err;
@@ -6896,7 +8010,10 @@
           case "flatten_done": {
             const H = resolveMsgHemi(msg);
             ui.optimizing = false;
+            H.fullresMode = false;
             ingestFlattenDonePayload(H, msg);
+            rebuild2DMeshForHemi(H);
+            updateQcCard();
             setStatus("ready", "Ready", 100);
             updateHeaderAndTelemetry();
             updateHoverReadout();
@@ -6926,8 +8043,74 @@
             break;
           }
 
+          case "fullres_start": {
+            const H = resolveMsgHemi(msg);
+            ui.exportingFlat = true;
+            if (el.btnExportFlat) {
+              el.btnExportFlat.disabled = true;
+              el.btnExportFlat.textContent = "Flattening Full-Res...";
+            }
+            const hTag = ui.availableHemis.length > 1 ? `${H.hemi.toUpperCase()}: ` : "";
+            setStatus("running", `${hTag}Full-Res RIGA Init`, 5);
+            break;
+          }
+
+          case "fullres_progress": {
+            const H = resolveMsgHemi(msg);
+            const pct = typeof msg.progress === "number"
+              ? (msg.progress <= 1.0 ? msg.progress * 100 : msg.progress)
+              : 50;
+            const hTag = ui.availableHemis.length > 1 ? `${H.hemi.toUpperCase()}: ` : "";
+            setStatus("running", `${hTag}${msg.phase || "Full-Res Flattening"}`, pct);
+            break;
+          }
+
+          case "export_flatmap_done": {
+            ui.exportingFlat = false;
+            if (el.btnExportFlat) {
+              el.btnExportFlat.disabled = false;
+              el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+            }
+            setStatus("ready", "Ready", 100);
+            const exportsList = Array.isArray(msg.exports) && msg.exports.length > 0
+              ? msg.exports
+              : [msg];
+            const lines = [];
+            let totalVerts = 0;
+            for (const item of exportsList) {
+              const tag = item.hemi ? `[${String(item.hemi).toUpperCase()}] ` : "";
+              const stats = [
+                `${(item.n_flat_vertices || item.n_patch_vertices || 0).toLocaleString()} verts`,
+                `${item.flips ?? 0} flips`,
+                typeof item.mean_pct_err === "number" ? `${item.mean_pct_err.toFixed(2)}% err` : null,
+                typeof item.elapsed_s === "number" ? `${item.elapsed_s.toFixed(1)}s` : null,
+              ].filter(Boolean).join(", ");
+              lines.push(`${tag}Flatmap: ${item.flat_path} (${stats})`);
+              lines.push(`${tag}Patch: ${item.patch_path}`);
+              lines.push(`${tag}Cuts: ${item.cuts_json_path}`);
+              totalVerts += item.n_flat_vertices || item.n_patch_vertices || 0;
+              if (item.has_fullres_preview && item.hemi && hemis[String(item.hemi).toLowerCase()]) {
+                fetchAndApplyFullresFlatmap(hemis[String(item.hemi).toLowerCase()], item);
+              }
+            }
+            showToast(
+              `Flattened & exported ${exportsList.length > 1 ? "LH + RH full-res flatmaps" : "full-res flatmap"} (${totalVerts.toLocaleString()} native vertices)`,
+              lines,
+              "success",
+              10000
+            );
+            break;
+          }
+
           case "error": {
             ui.optimizing = false;
+            if (ui.exportingFlat) {
+              ui.exportingFlat = false;
+              if (el.btnExportFlat) {
+                el.btnExportFlat.disabled = false;
+                el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+              }
+            }
             if (ui.resolutionSwitching) {
               ui.resolutionSwitching = false;
               ui.resolutionId = activeH().nCoarseVerts >= 12000 ? "16k" : "8k";
@@ -6976,6 +8159,11 @@
         ws.onclose = () => {
           ui.connected = false;
           ui.optimizing = false;
+          ui.exportingFlat = false;
+          if (el.btnExportFlat) {
+            el.btnExportFlat.disabled = false;
+            el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+          }
           setStatus("error", "Disconnected", 0);
           el.btnReconnect.style.display = "inline-flex";
           updatePendingUI();
@@ -7048,6 +8236,20 @@
               : ui.activeHemi;
           sendAction({ action: "export", hemi: targetH });
         };
+        if (el.btnExportFlat) {
+          el.btnExportFlat.onclick = () => {
+            if (ui.exportingFlat) return;
+            const targetH =
+              ui.viewMode === "both" && ui.availableHemis.length > 1
+                ? "both"
+                : ui.activeHemi;
+            ui.exportingFlat = true;
+            el.btnExportFlat.disabled = true;
+            el.btnExportFlat.textContent = "Flattening Full-Res...";
+            setStatus("running", "Starting Full-Res RIGA...", 2);
+            sendAction({ action: "export_flatmap", hemi: targetH });
+          };
+        }
 
         // --- Patch Region controls ---
         el.selPatchPreset.onchange = () => {
@@ -7435,6 +8637,19 @@
 
         // Keyboard shortcuts
         window.addEventListener("keydown", (ev) => {
+          if (tourState.active) {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              endTour();
+            } else if (ev.key === "ArrowRight" || ev.key === "Enter") {
+              ev.preventDefault();
+              nextTourStep();
+            } else if (ev.key === "ArrowLeft") {
+              ev.preventDefault();
+              prevTourStep();
+            }
+            return;
+          }
           if (document.activeElement === el.inputCutName) {
             if (ev.key === "Enter" && ui.pendingWaypoints.length >= 2) {
               ev.preventDefault();
@@ -8020,14 +9235,316 @@
         window.addEventListener("resize", () => {
           request3DRender();
           request2DRender();
+          if (tourState.active) positionTourStep();
         });
+      }
+
+      /* ================================================================
+       * INTERACTIVE GUIDED TOUR (SIMPLE MODE WORKFLOW)
+       * ================================================================ */
+      const TOUR_STEPS = [
+        {
+          target: "#telemetryStrip",
+          placement: "bottom",
+          pad: 6,
+          title: "1. Auto-Loaded & Live Quality Metrics",
+          body:
+            "AutoFlatten automatically loads the 5 default medial cuts and unfolds both hemispheres in real time with RIGA.",
+          tip:
+            "Watch <b>Mean % Error</b> (typically 12–16%) and <b>Flipped Tris</b> (target: <b>0</b>) update after every change.",
+        },
+        {
+          target: "#pane3d",
+          placement: "right",
+          pad: -6,
+          title: "2. Inspect the 3D Inflated Surface",
+          body:
+            "Explore the full-resolution inflated cortex and colored cut paths. Left-drag to orbit, scroll to zoom, or use the <b>Medial / Lateral / Ventral / Occipital</b> camera presets.",
+          tip:
+            "Click either hemisphere to make it active, or switch between <b>Both / LH / RH</b> in the top bar.",
+        },
+        {
+          target: "#pane2d",
+          placement: "left",
+          pad: -6,
+          title: "3. Real-Time Full-Res 2D Flatmap & QC",
+          body:
+            "Your flattened surface updates live at full resolution. Hover anywhere in 3D or 2D to track the synced pink cursor across both views.",
+          tip:
+            "Drag to pan, scroll to zoom, double-click to fit, and click <b>QC</b> to toggle the live distortion histogram.",
+        },
+        {
+          target: "#cutsSection",
+          placement: "right",
+          pad: 6,
+          title: "4. Adjust or Add Cuts (Optional)",
+          body:
+            "Need less stretch in a region? Click any cut (including <b>Medial Wall</b>) to show numbered 3D handles—drag a handle on the brain and the flatmap re-solves in under a second.",
+          tip:
+            "Toggle cuts with checkboxes, click <b>+ Add Cut</b> to place a 2-point cut, or hit <b>Reset Default Cuts</b> anytime.",
+        },
+        {
+          target: "#parcellationSection",
+          placement: "right",
+          pad: 6,
+          title: "5. Optional Anatomical Landmarks",
+          body:
+            "Check <b>Show Parcellation (3D &amp; 2D)</b> to overlay FreeSurfer cortical labels (e.g. <code>aparc</code>) on both surfaces simultaneously.",
+          tip:
+            "Helpful for making sure cuts stay clear of regions of interest like visual or auditory cortex.",
+        },
+        {
+          target: "#displaySection",
+          placement: "right",
+          pad: 6,
+          title: "6. Check Distortion & Solver Precision",
+          body:
+            "Switch from <b>Curvature</b> to <b>Distortion %</b> to visualize stretch directly on the 2D map. Use <b>8k (Default)</b> for fast editing or <b>16k (Precise)</b> for a finer interactive preview.",
+          tip:
+            "8k and 16k are interactive editing previews—your final export runs on the full native mesh.",
+        },
+        {
+          target: "#btnExportFlat",
+          placement: "right",
+          pad: 6,
+          title: "7. Flatten & Export Full-Res",
+          body:
+            "When your cuts look good, click <b>Flatten &amp; Export Full-Res (.flat.patch.3d)</b> to run native full-resolution RIGA (~6–10 s/hemi, 0 flips), preview the native QC histogram, and save <code>.flat.patch.3d</code>, <code>.patch.3d</code>, and <code>cuts.json</code>.",
+          tip:
+            "Want regional sub-patches (e.g. ATL/VTC) or multi-point cuts later? Switch to <b>Advanced Mode</b> at the top of the sidebar.",
+        },
+      ];
+
+      const tourEl = {
+        btnStart: document.getElementById("btnStartTour"),
+        overlay: document.getElementById("tourOverlay"),
+        backdrop: document.getElementById("tourBackdrop"),
+        spotlight: document.getElementById("tourSpotlight"),
+        popover: document.getElementById("tourPopover"),
+        stepPill: document.getElementById("tourStepPill"),
+        title: document.getElementById("tourTitle"),
+        body: document.getElementById("tourBody"),
+        tip: document.getElementById("tourTip"),
+        dots: document.getElementById("tourDots"),
+        btnPrev: document.getElementById("btnTourPrev"),
+        btnNext: document.getElementById("btnTourNext"),
+        btnClose: document.getElementById("btnTourClose"),
+        sidebar: document.querySelector("aside.sidebar"),
+      };
+
+      const tourState = {
+        active: false,
+        stepIdx: 0,
+      };
+
+      function getTourTargetRect(step) {
+        const node = document.querySelector(step.target);
+        if (!node) return null;
+        const raw = node.getBoundingClientRect();
+        if (raw.width <= 0 || raw.height <= 0) return null;
+        const pad = step.pad ?? 6;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const left = Math.max(4, Math.min(vw - 8, raw.left - pad));
+        const top = Math.max(4, Math.min(vh - 8, raw.top - pad));
+        const right = Math.max(left + 12, Math.min(vw - 4, raw.right + pad));
+        const bottom = Math.max(top + 12, Math.min(vh - 4, raw.bottom + pad));
+        return {
+          left,
+          top,
+          right,
+          bottom,
+          width: right - left,
+          height: bottom - top,
+        };
+      }
+
+      function positionTourStep() {
+        if (!tourState.active) return;
+        const step = TOUR_STEPS[tourState.stepIdx];
+        if (!step) return;
+        const rect = getTourTargetRect(step);
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const margin = 14;
+        const gap = 14;
+
+        if (!rect) {
+          tourEl.spotlight.style.left = `${vw * 0.5}px`;
+          tourEl.spotlight.style.top = `${vh * 0.5}px`;
+          tourEl.spotlight.style.width = "0px";
+          tourEl.spotlight.style.height = "0px";
+        } else {
+          tourEl.spotlight.style.left = `${rect.left}px`;
+          tourEl.spotlight.style.top = `${rect.top}px`;
+          tourEl.spotlight.style.width = `${rect.width}px`;
+          tourEl.spotlight.style.height = `${rect.height}px`;
+        }
+
+        const popRect = tourEl.popover.getBoundingClientRect();
+        const pw = popRect.width || 348;
+        const ph = popRect.height || 230;
+
+        let px = Math.round((vw - pw) * 0.5);
+        let py = Math.round((vh - ph) * 0.5);
+
+        if (rect) {
+          const order = [step.placement || "right", "right", "left", "bottom", "top"];
+          const seen = new Set();
+          let placed = false;
+
+          for (const side of order) {
+            if (seen.has(side)) continue;
+            seen.add(side);
+            let cx = 0;
+            let cy = 0;
+            if (side === "right") {
+              if (rect.right + gap + pw > vw - margin) continue;
+              cx = rect.right + gap;
+              cy = rect.top + (rect.height - ph) * 0.5;
+            } else if (side === "left") {
+              if (rect.left - gap - pw < margin) continue;
+              cx = rect.left - gap - pw;
+              cy = rect.top + (rect.height - ph) * 0.5;
+            } else if (side === "bottom") {
+              if (rect.bottom + gap + ph > vh - margin) continue;
+              cx = rect.left + (rect.width - pw) * 0.5;
+              cy = rect.bottom + gap;
+            } else if (side === "top") {
+              if (rect.top - gap - ph < margin) continue;
+              cx = rect.left + (rect.width - pw) * 0.5;
+              cy = rect.top - gap - ph;
+            }
+            px = Math.max(margin, Math.min(vw - pw - margin, cx));
+            py = Math.max(margin, Math.min(vh - ph - margin, cy));
+            placed = true;
+            break;
+          }
+
+          if (!placed) {
+            px = Math.max(margin, Math.min(vw - pw - margin, vw - pw - 22));
+            py = Math.max(margin, Math.min(vh - ph - margin, vh - ph - 22));
+          }
+        }
+
+        tourEl.popover.style.left = `${Math.round(px)}px`;
+        tourEl.popover.style.top = `${Math.round(py)}px`;
+      }
+
+      function renderTourStep(idx) {
+        tourState.stepIdx = Math.max(0, Math.min(TOUR_STEPS.length - 1, idx));
+        const step = TOUR_STEPS[tourState.stepIdx];
+        const total = TOUR_STEPS.length;
+
+        const targetNode = document.querySelector(step.target);
+        if (targetNode && tourEl.sidebar && tourEl.sidebar.contains(targetNode)) {
+          targetNode.scrollIntoView({ block: "nearest", behavior: "auto" });
+        }
+
+        tourEl.stepPill.textContent = `Simple Tour · ${tourState.stepIdx + 1} / ${total}`;
+        tourEl.title.textContent = step.title;
+        tourEl.body.innerHTML = step.body;
+        if (step.tip) {
+          tourEl.tip.innerHTML = step.tip;
+          tourEl.tip.style.display = "";
+        } else {
+          tourEl.tip.style.display = "none";
+        }
+
+        tourEl.btnPrev.disabled = tourState.stepIdx === 0;
+        tourEl.btnPrev.style.opacity = tourState.stepIdx === 0 ? "0.45" : "1";
+        tourEl.btnNext.textContent = tourState.stepIdx === total - 1 ? "Done" : "Next";
+
+        tourEl.dots.innerHTML = "";
+        for (let i = 0; i < total; i++) {
+          const dot = document.createElement("button");
+          dot.type = "button";
+          dot.className = "tour-dot" + (i === tourState.stepIdx ? " active" : "");
+          dot.title = `Step ${i + 1}: ${TOUR_STEPS[i].title}`;
+          dot.setAttribute("aria-label", `Go to step ${i + 1}`);
+          dot.onclick = () => renderTourStep(i);
+          tourEl.dots.appendChild(dot);
+        }
+
+        requestAnimationFrame(() => positionTourStep());
+      }
+
+      function startTour() {
+        if (ui.advancedMode) {
+          setAdvancedMode(false);
+        }
+        if (ui.drawMode) {
+          setDrawMode(false);
+        }
+        tourState.active = true;
+        tourEl.overlay.classList.add("open");
+        renderTourStep(0);
+        tourEl.btnNext.focus();
+      }
+
+      function endTour() {
+        tourState.active = false;
+        tourEl.overlay.classList.remove("open");
+      }
+
+      function nextTourStep() {
+        if (tourState.stepIdx >= TOUR_STEPS.length - 1) {
+          endTour();
+        } else {
+          renderTourStep(tourState.stepIdx + 1);
+        }
+      }
+
+      function prevTourStep() {
+        if (tourState.stepIdx > 0) {
+          renderTourStep(tourState.stepIdx - 1);
+        }
+      }
+
+      function initTour() {
+        if (!tourEl.btnStart || !tourEl.overlay) return;
+        tourEl.btnStart.onclick = () => startTour();
+        tourEl.btnClose.onclick = () => endTour();
+        tourEl.backdrop.onclick = () => endTour();
+        tourEl.btnNext.onclick = () => nextTourStep();
+        tourEl.btnPrev.onclick = () => prevTourStep();
+        if (tourEl.sidebar) {
+          tourEl.sidebar.addEventListener("scroll", () => {
+            if (tourState.active) positionTourStep();
+          });
+        }
       }
 
       /* ================================================================
        * BOOTSTRAP
        * ================================================================ */
       initWebGL();
+      initWebGL2D();
+      if (el.btnQcClose) {
+        el.btnQcClose.onclick = () => {
+          ui.qcVisible = false;
+          updateQcCard();
+        };
+      }
+      if (el.btnToggleQc) {
+        el.btnToggleQc.onclick = () => {
+          ui.qcVisible = !ui.qcVisible;
+          updateQcCard();
+        };
+      }
+      if (el.btnQcBackLive) {
+        el.btnQcBackLive.onclick = () => {
+          for (const h of ui.availableHemis) {
+            hemis[h].fullresMode = false;
+            rebuild2DMeshForHemi(hemis[h]);
+          }
+          updateQcCard();
+          updateHeaderAndTelemetry();
+          request2DRender();
+        };
+      }
       initInteractions();
+      initTour();
       updatePendingUI();
       connectWebSocket();
     })();

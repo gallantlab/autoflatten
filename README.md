@@ -51,7 +51,7 @@ autoflatten edit /path/to/subjects/sub-01 --parcellation aparc
 - **Side-by-side LH + RH & full-resolution 3D**: Loads both hemispheres side-by-side (`Both | LH | RH` view switch) and renders the **full-resolution native 3D inflated surface** (~150k vertices/hemisphere) for crisp parcel borders and cuts while running sub-second live flattening on an **8k (Default)** or **16k (Precise)** solver mesh.
 - **Simple Mode (default)**: Automatically loads your saved edits or the 5 default AutoFlatten cuts and unfolds both flatmaps on startup. Toggle FreeSurfer `.annot` parcellations (`aparc`, `aparc.a2009s`, `aparc.DKTatlas`) on both 3D and 2D views, drag 3D cut handles to adjust cuts live, and click **Export .patch.3d**.
 - **Advanced Mode**: Switch to **Advanced Mode** at the top of the sidebar to author custom multi-waypoint cuts from scratch or extract regional sub-patches (*Anterior Temporal Lobe*, *Ventral Temporal (VTC)*, *Occipital*, geodesic seed + radius, or drawn borders).
-- **Full-resolution flattening**: Clicking **Export .patch.3d** writes a native full-resolution FreeSurfer patch (`surf/{hemi}.realtime.patch.3d`) and saved cut definitions (`surf/{hemi}.realtime_cuts.json`). Run `autoflatten flatten` to produce the final full-resolution flatmap:
+- **Full-resolution flattening**: Click **Flatten & Export Full-Res (.flat.patch.3d)** to flatten the native full-resolution surface directly in the editor with RIGA (~6–10 s/hemisphere, 0 flips), or click **Export .patch.3d** to save only `surf/{hemi}.realtime.patch.3d` and `surf/{hemi}.realtime_cuts.json` for offline flattening with `autoflatten flatten`:
 
 ```bash
 autoflatten flatten /path/to/subjects/sub-01/surf/lh.realtime.patch.3d
