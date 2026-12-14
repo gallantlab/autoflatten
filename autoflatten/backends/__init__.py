@@ -5,11 +5,12 @@ allowing users to choose between FreeSurfer's mris_flatten and pyflatten.
 
 Available backends:
     - pyflatten: JAX-accelerated flattening (default, recommended)
+    - riga: Rapid Injective Geodesic-ARAP second-order flattening
     - freesurfer: FreeSurfer mris_flatten wrapper
 
 Example:
     >>> from autoflatten.backends import get_backend, available_backends
-    >>> print(available_backends())  # ['pyflatten', 'freesurfer']
+    >>> print(available_backends())  # ['pyflatten', 'riga', 'freesurfer']
     >>> backend = get_backend('pyflatten')
     >>> backend.flatten(patch_path, surface_path, output_path)
 """
@@ -18,12 +19,14 @@ from typing import Optional
 
 from .base import FlattenBackend, find_base_surface
 from .pyflatten import PyflattenBackend
+from .riga import RigaBackend
 from .freesurfer import FreeSurferBackend
 
 
 # Registry of available backends
 _BACKENDS = {
     "pyflatten": PyflattenBackend,
+    "riga": RigaBackend,
     "freesurfer": FreeSurferBackend,
 }
 
@@ -53,7 +56,7 @@ def get_backend(name: Optional[str] = None) -> FlattenBackend:
     Parameters
     ----------
     name : str, optional
-        Backend name ('pyflatten' or 'freesurfer').
+        Backend name ('pyflatten', 'riga', or 'freesurfer').
         If None, returns the default backend (pyflatten).
 
     Returns
@@ -90,7 +93,7 @@ def get_backend(name: Optional[str] = None) -> FlattenBackend:
 def get_default_backend() -> FlattenBackend:
     """Get the default flattening backend.
 
-    Returns pyflatten if available, otherwise falls back to freesurfer.
+    Returns pyflatten if available, otherwise falls back to riga, then freesurfer.
 
     Returns
     -------
@@ -107,11 +110,20 @@ def get_default_backend() -> FlattenBackend:
     if pyflatten.is_available():
         return pyflatten
 
+    # Fall back to RIGA (pure CPU, no JAX or FreeSurfer required)
+    riga = RigaBackend()
+    if riga.is_available():
+        print(
+            "Warning: pyflatten backend not available, falling back to RIGA.\n"
+            f"{pyflatten.get_install_instructions()}"
+        )
+        return riga
+
     # Fall back to FreeSurfer
     freesurfer = FreeSurferBackend()
     if freesurfer.is_available():
         print(
-            "Warning: pyflatten backend not available, falling back to FreeSurfer.\n"
+            "Warning: pyflatten and RIGA backends not available, falling back to FreeSurfer.\n"
             f"{pyflatten.get_install_instructions()}"
         )
         return freesurfer
@@ -127,6 +139,7 @@ def get_default_backend() -> FlattenBackend:
 __all__ = [
     "FlattenBackend",
     "PyflattenBackend",
+    "RigaBackend",
     "FreeSurferBackend",
     "get_backend",
     "get_default_backend",

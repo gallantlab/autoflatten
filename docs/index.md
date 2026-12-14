@@ -13,8 +13,9 @@
 ## Features
 
 - **Automatic cut mapping** from a template to individual subjects
-- **Two backends for the flattening process**:
+- **Three backends for the flattening process**:
     - **pyflatten** (default): JAX-accelerated Python implementation - fast and reliable
+    - **riga**: Multiscale second-order Geodesic-ARAP CPU solver (`--backend riga`)
     - **freesurfer**: FreeSurfer `mris_flatten` wrapper
 - **Visualization** of 3D projections and 2D flatmaps with distortion metrics
 - **Animation** of the flattening process — capture optimization snapshots and render videos

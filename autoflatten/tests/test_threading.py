@@ -124,7 +124,7 @@ class TestConfigureThreading:
 
         import numba
 
-        max_threads = numba.get_num_threads()
+        max_threads = int(numba.config.NUMBA_NUM_THREADS)
         requested = 4
 
         configure_threading(requested)
@@ -139,13 +139,27 @@ class TestConfigureThreading:
 
         import numba
 
-        max_threads = numba.get_num_threads()
+        max_threads = int(numba.config.NUMBA_NUM_THREADS)
 
         # Request more than available
         configure_threading(1000)
 
         # Should not exceed available
         assert numba.get_num_threads() <= max_threads
+
+    def test_numba_threads_can_scale_back_up(self):
+        """Test that lowering numba threads does not permanently ratchet them down."""
+        from autoflatten.flatten.threading import configure_threading
+
+        import numba
+
+        max_threads = int(numba.config.NUMBA_NUM_THREADS)
+        configure_threading(1)
+        assert numba.get_num_threads() == 1
+        configure_threading(min(4, max_threads))
+        assert numba.get_num_threads() == min(4, max_threads)
+        configure_threading(-1)
+        assert numba.get_num_threads() == max_threads
 
     def test_none_does_not_set_limits(self, monkeypatch):
         """Test that None means no limit (don't set env vars)."""

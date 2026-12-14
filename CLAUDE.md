@@ -10,8 +10,9 @@ Benchmarks, autoresearch experiments, and paper figures live in the separate
 `gallantlab/autoflatten-paper` repository, not here. Keep this repository limited to the
 public package, its tests, docs, and user-facing scripts.
 
-**Key feature**: AutoFlatten supports two flattening backends:
+**Key feature**: AutoFlatten supports three flattening backends:
 - **pyflatten** (default): JAX-accelerated Python implementation with vectorized optimization
+- **riga**: Multiscale second-order Geodesic-ARAP CPU solver (zero flips, JAX-free)
 - **freesurfer**: Traditional FreeSurfer mris_flatten wrapper
 
 ## Development Commands
@@ -64,6 +65,9 @@ autoflatten project /path/to/subjects/sub-01
 # Flatten an existing patch file:
 autoflatten flatten lh.autoflatten.patch.3d
 
+# Use RIGA multiscale second-order backend:
+autoflatten /path/to/subjects/sub-01 --backend riga
+
 # Use FreeSurfer backend instead of pyflatten:
 autoflatten /path/to/subjects/sub-01 --backend freesurfer
 
@@ -115,11 +119,16 @@ autoflatten/
     distance.py         # K-ring geodesic distance computation
     energy.py           # Energy functions and gradients
 
+    init.py             # Tutte/LSCM flip-free initialization & prolongation
+    mesh_utils.py       # JAX-free topology, projection, and snapshot helpers
+    riga.py             # RIGA multiscale second-order solver (RigaFlattener, RigaConfig)
+
   backends/             # Backend abstraction
     __init__.py         # get_backend(), available_backends()
     base.py             # Abstract FlattenBackend class
     freesurfer.py       # FreeSurfer mris_flatten wrapper
     pyflatten.py        # pyflatten wrapper
+    riga.py             # RIGA wrapper
 ```
 
 ### Pipeline Flow
@@ -164,6 +173,11 @@ The CLI supports three modes:
 - Final spring smoothing for visual quality
 - Output: `{hemi}.autoflatten.flat.patch.3d` + log file
 
+**riga backend** (`--backend riga`):
+- Pure-CPU multiscale second-order solver (`RigaFlattener`, `RigaConfig`) with no JAX dependency
+- Coarse exact-fine-geodesic Anderson-accelerated SMACOF + ARAP -> guarded coarse equiareal Sobolev L-BFGS -> positive-cotangent harmonic lift & Garanzha untangling -> untethered fine equiareal Sobolev L-BFGS (`--riga-config`, `--fast`)
+- Output: `{hemi}.autoflatten.flat.patch.3d` + log file
+
 **freesurfer backend**:
 - Wraps FreeSurfer's `mris_flatten` command
 - Uses temporary directory isolation
@@ -189,6 +203,7 @@ The CLI supports three modes:
 - **[backends/](autoflatten/backends/)**: Backend abstraction
   - `FlattenBackend`: Abstract base class
   - `PyflattenBackend`: JAX-accelerated implementation
+  - `RigaBackend`: Multiscale second-order CPU implementation
   - `FreeSurferBackend`: mris_flatten wrapper
   - `get_backend()`, `available_backends()`: Registry functions
 

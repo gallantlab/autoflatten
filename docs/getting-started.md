@@ -7,7 +7,7 @@
 - **FreeSurfer 7.0+** (only needed if using `--backend freesurfer`)
 
 !!! note "No FreeSurfer binaries required for the default pipeline"
-    The default `pyflatten` pipeline (cut projection and surface flattening) runs in pure Python/JAX/Numba without calling `mri_label2label` or `mris_flatten`. FreeSurfer binaries and `FREESURFER_HOME` are only needed if you pass `--backend freesurfer`.
+    The default `pyflatten` pipeline (and `--backend riga`, which runs in pure NumPy/SciPy/Numba/libigl without JAX) runs without calling `mri_label2label` or `mris_flatten`. FreeSurfer binaries and `FREESURFER_HOME` are only needed if you pass `--backend freesurfer`.
 
 ## Installation
 

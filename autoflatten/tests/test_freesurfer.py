@@ -277,9 +277,9 @@ def test_create_patch_file_uint32_faces(mock_surface_data_uint32):
                 if stored_idx < 0:
                     # Verify the stored index decodes correctly back to original
                     decoded_idx = -(stored_idx + 1)
-                    assert decoded_idx >= 0, (
-                        f"Decoded index should be non-negative, got {decoded_idx}"
-                    )
+                    assert (
+                        decoded_idx >= 0
+                    ), f"Decoded index should be non-negative, got {decoded_idx}"
 
 
 def test_write_patch_uint32_indices():
@@ -307,9 +307,9 @@ def test_write_patch_uint32_indices():
         # Verify file size is correct
         expected_size = 8 + n_vertices * 16
         actual_size = os.path.getsize(patch_file)
-        assert actual_size == expected_size, (
-            f"File size mismatch: expected {expected_size}, got {actual_size}"
-        )
+        assert (
+            actual_size == expected_size
+        ), f"File size mismatch: expected {expected_size}, got {actual_size}"
 
         # Read back and verify
         read_vertices, read_indices, read_is_border = read_patch(patch_file)
@@ -358,19 +358,19 @@ def test_patch_follows_freesurfer_convention():
                 if is_border[i]:
                     # Border vertices should have NEGATIVE index -(vno+1)
                     expected_raw = -(expected_vno + 1)
-                    assert raw_idx < 0, (
-                        f"Border vertex {i} should have negative index, got {raw_idx}"
-                    )
+                    assert (
+                        raw_idx < 0
+                    ), f"Border vertex {i} should have negative index, got {raw_idx}"
                 else:
                     # Interior vertices should have POSITIVE index (vno+1)
                     expected_raw = expected_vno + 1
-                    assert raw_idx > 0, (
-                        f"Interior vertex {i} should have positive index, got {raw_idx}"
-                    )
+                    assert (
+                        raw_idx > 0
+                    ), f"Interior vertex {i} should have positive index, got {raw_idx}"
 
-                assert raw_idx == expected_raw, (
-                    f"Vertex {i}: expected raw index {expected_raw}, got {raw_idx}"
-                )
+                assert (
+                    raw_idx == expected_raw
+                ), f"Vertex {i}: expected raw index {expected_raw}, got {raw_idx}"
 
 
 def test_read_freesurfer_label():
@@ -720,9 +720,9 @@ class TestRunMrisFlatten:
         for filename in initial_files:
             original_mtime = initial_mtimes[filename]
             current_mtime = os.path.getmtime(surf_dir / filename)
-            assert original_mtime == current_mtime, (
-                f"File {filename} was modified (mtime changed)"
-            )
+            assert (
+                original_mtime == current_mtime
+            ), f"File {filename} was modified (mtime changed)"
 
         # Verify output files exist in output_dir (not surf_dir)
         assert os.path.exists(result)
@@ -788,9 +788,9 @@ class TestRunMrisFlatten:
         # The temp directory should still exist
         # Extract temp root from the temp_surf_dir path
         temp_root = os.path.dirname(os.path.dirname(temp_dir))
-        assert os.path.exists(temp_root), (
-            "Temporary directory should be preserved in debug mode"
-        )
+        assert os.path.exists(
+            temp_root
+        ), "Temporary directory should be preserved in debug mode"
         assert "autoflatten_" in temp_root
 
         # Clean up manually (since debug mode doesn't clean up)

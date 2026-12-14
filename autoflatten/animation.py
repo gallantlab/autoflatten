@@ -25,12 +25,21 @@ import numpy as np
 # Human-readable phase labels for display
 _PHASE_LABELS = {
     "initial": "Initial Projection",
+    "init": "Initial Projection",
     "nar": "Neg. Area Removal",
     "epoch_1": "Epoch 1",
     "epoch_2": "Epoch 2",
     "epoch_3": "Epoch 3",
     "final_nar": "Final NAR",
     "smoothing": "Spring Smoothing",
+    "stage1a_coarse": "Stage 1a: Coarse SMACOF",
+    "stage1b_coarse": "Stage 1b: Coarse Equiareal",
+    "stage1_global": "Stage 1: Global SMACOF",
+    "stage2_prolong": "Stage 2: Harmonic Lift",
+    "stage2_local": "Stage 2: Soft ARAP",
+    "untangle": "Garanzha Untangle",
+    "stage3_polish": "Stage 3: Fine Equiareal",
+    "final": "Final Aligned",
 }
 
 
@@ -59,9 +68,13 @@ class SnapshotCollector:
         self._snapshots = []
         self._metadata = []
         self._call_count = 0
+        self._last_phase = None
 
     def __call__(self, uv: np.ndarray, metadata: dict | None = None) -> None:
         """Record a snapshot if the call count is a multiple of *every_n*.
+
+        Always captures the first invocation and the first invocation of each
+        new ``phase`` so phase transitions are never skipped.
 
         Parameters
         ----------
@@ -71,9 +84,18 @@ class SnapshotCollector:
             Per-snapshot metadata (e.g., phase name, energy values).
         """
         self._call_count += 1
-        if self._call_count % self.every_n == 0 or self._call_count == 1:
+        meta = metadata or {}
+        phase = meta.get("phase")
+        phase_changed = phase is not None and phase != self._last_phase
+        if (
+            self._call_count % self.every_n == 0
+            or self._call_count == 1
+            or phase_changed
+        ):
             self._snapshots.append(uv.astype(np.float32).copy())
-            self._metadata.append(metadata or {})
+            self._metadata.append(meta)
+        if phase is not None:
+            self._last_phase = phase
 
     def save(
         self,
@@ -514,6 +536,10 @@ def _draw_label(ax, meta: dict) -> None:
         lines.append(f"J_d = {meta['J_d']:.4f}")
     if "J_a" in meta:
         lines.append(f"J_a = {meta['J_a']:.4f}")
+    if "energy" in meta and "J_d" not in meta:
+        if "iteration" in meta and int(meta["iteration"]) > 0:
+            lines.append(f"Iter {int(meta['iteration'])}")
+        lines.append(f"E = {meta['energy']:.4f}")
     if "n_flipped" in meta:
         lines.append(f"Flipped: {meta['n_flipped']}")
 

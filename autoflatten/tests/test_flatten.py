@@ -3160,9 +3160,7 @@ class TestCoarseToFine:
         verts_s, faces_s = _grid_patch(6)
         area_s = compute_3d_surface_area(verts_s, faces_s)
         c2f_small = CoarseToFineConfig(enabled=True, target_faces=100)
-        uv_s, used_s = coarse_to_fine_init(
-            verts_s, verts_s, faces_s, area_s, c2f_small
-        )
+        uv_s, used_s = coarse_to_fine_init(verts_s, verts_s, faces_s, area_s, c2f_small)
         assert used_s is False
         assert uv_s.shape == (len(verts_s), 2)
         assert np.all(np.isfinite(uv_s))
@@ -3180,9 +3178,7 @@ class TestCoarseToFine:
             coarse_iters_per_level=5,
             prolongation_jacobi_iters=10,
         )
-        uv_l, used_l = coarse_to_fine_init(
-            verts_l, verts_l, faces_l, area_l, c2f_run
-        )
+        uv_l, used_l = coarse_to_fine_init(verts_l, verts_l, faces_l, area_l, c2f_run)
         assert used_l is True
         assert uv_l.shape == (len(verts_l), 2)
         assert np.all(np.isfinite(uv_l))
@@ -3224,9 +3220,7 @@ class TestCoarseToFine:
         # scale_to_area ignores NaN target area cleanly
         verts_s, faces_s = _grid_patch(4)
         uv_raw = verts_s[:, :2].copy()
-        np.testing.assert_allclose(
-            scale_to_area(uv_raw, faces_s, float("nan")), uv_raw
-        )
+        np.testing.assert_allclose(scale_to_area(uv_raw, faces_s, float("nan")), uv_raw)
 
         # distance_optimal_scale guards degenerate meshes (<2 verts or empty faces)
         from autoflatten.flatten.distance import distance_optimal_scale
