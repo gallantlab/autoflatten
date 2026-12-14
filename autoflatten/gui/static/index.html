@@ -1672,6 +1672,66 @@
       border-radius: 6px;
       border: 1px solid var(--border);
     }
+    .history-btn-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .history-icon-btn {
+      appearance: none;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-elev);
+      color: #e2e8f0;
+      border-radius: 5px;
+      padding: 1px 7px;
+      font-size: 12.5px;
+      line-height: 1.25;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .history-icon-btn:hover:not(:disabled) {
+      background: #25334d;
+      color: #ffffff;
+      border-color: #60a5fa;
+    }
+    .history-icon-btn:disabled {
+      opacity: 0.28;
+      border-color: var(--border);
+      color: var(--text-muted);
+      cursor: not-allowed;
+    }
+    .btn-count-pill {
+      display: none;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.18);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      color: #7dd3fc;
+      line-height: 1.4;
+    }
+    .conflict-file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      background: rgba(11, 16, 27, 0.78);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      border-radius: 7px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #fcd34d;
+    }
+    .modal-footer-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 6px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(11, 16, 27, 0.5);
+    }
   </style>
 </head>
 <body>
@@ -1759,11 +1819,18 @@
           <div class="section-header">
             <span class="simple-only">Actions</span>
             <span class="adv-only">Workflow Actions</span>
+            <div class="history-btn-group">
+              <button type="button" class="history-icon-btn" id="btnUndoEdit" disabled title="Undo cut/patch edit (⌘Z / Ctrl+Z)" aria-label="Undo">&#8630;</button>
+              <button type="button" class="history-icon-btn" id="btnRedoEdit" disabled title="Redo edit (⌘Y / ⇧⌘Z / Ctrl+Y)" aria-label="Redo">&#8631;</button>
+            </div>
           </div>
           <button class="btn btn-primary" id="btnFlattenNow">Flatten Now</button>
           <div class="btn-row">
             <button class="btn btn-sm" id="btnLoadTemplate" title="Load or reset the 5 default AutoFlatten template cuts">Reset Cuts</button>
-            <button class="btn btn-sm" id="btnLoadPatch" title="Load an existing FreeSurfer .patch.3d or _cuts.json file">Load Patch…</button>
+            <button class="btn btn-sm" id="btnLoadPatch" title="Load an existing FreeSurfer .patch.3d or _cuts.json file">
+              <span>Load Patch…</span>
+              <span class="btn-count-pill" id="loadPatchCountBadge"></span>
+            </button>
           </div>
           <div class="loaded-patch-badge" id="loadedPatchBadge" title="Currently loaded patch file">
             <span id="lblLoadedPatchName"></span>
@@ -1771,14 +1838,18 @@
           <div class="export-suffix-box">
             <div class="export-suffix-row">
               <label class="export-suffix-lbl" for="inputExportSuffix">Suffix</label>
-              <input type="text" class="input-text input-text-sm" id="inputExportSuffix" placeholder="optional (e.g. v2)" maxlength="64" autocomplete="off" spellcheck="false" title="Optional filename suffix added to exported .patch.3d, .flat.patch.3d, and _cuts.json files" />
+              <input type="text" class="input-text input-text-sm" id="inputExportSuffix" placeholder="optional (e.g. v2)" maxlength="64" autocomplete="off" spellcheck="false" title="Optional filename suffix added to exported .patch.3d and .flat.patch.3d files" />
             </div>
-            <div class="export-preview-line" id="exportPreviewLine" title="Output filename preview">lh.realtime.patch.3d</div>
+            <div class="export-preview-line" id="exportPreviewLine" title="Output filename preview">lh.autoflatten.flat.patch.3d</div>
           </div>
-          <button class="btn btn-sm" id="btnExport" title="Save native full-resolution 3D .patch.3d and cuts JSON">Export .patch.3d</button>
+          <button class="btn btn-sm" id="btnExport" title="Save native full-resolution 3D .patch.3d">Export .patch.3d</button>
           <button class="btn btn-emerald btn-sm" id="btnExportFlat" title="Run native full-resolution RIGA flattening (~6-10s/hemi) and save .flat.patch.3d">
             Flatten &amp; Export Full-Res (.flat.patch.3d)
           </button>
+          <label class="check-row adv-only" title="Also write a sidecar *_cuts.json file preserving exact waypoint handles and custom cut names">
+            <input type="checkbox" id="chkSaveCutsJson" />
+            <span>Save Cuts Metadata (_cuts.json)</span>
+          </label>
           <label class="check-row adv-only">
             <input type="checkbox" id="chkAutoFlatten" checked />
             <span>Auto-Flatten on Edit</span>
@@ -2142,6 +2213,30 @@
     </div>
   </div>
 
+  <!-- EXPORT OVERWRITE CONFIRMATION MODAL -->
+  <div class="modal-overlay" id="exportConflictModal" role="dialog" aria-modal="true" aria-labelledby="exportConflictTitle">
+    <div class="modal-card" style="width:420px;">
+      <div class="modal-head">
+        <span class="modal-title" id="exportConflictTitle">File Already Exists</span>
+        <button type="button" class="tour-close-btn" id="btnCloseConflictModal" title="Cancel (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:12px;color:var(--text-dim);line-height:1.45;">
+          The following file(s) already exist in the output directory:
+        </div>
+        <div class="conflict-file-list" id="conflictFileList"></div>
+        <div style="font-size:11.5px;color:var(--text-dim);">
+          Choose a new version suffix to keep existing files intact, or overwrite them.
+        </div>
+      </div>
+      <div class="modal-footer-actions">
+        <button type="button" class="btn btn-sm" id="btnConflictCancel">Cancel</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btnConflictOverwrite">Overwrite</button>
+        <button type="button" class="btn btn-emerald btn-sm" id="btnConflictUseSuggested">Use "v2"</button>
+      </div>
+    </div>
+  </div>
+
   <!-- GUIDED TOUR OVERLAY (SIMPLE MODE WORKFLOW) -->
   <div class="tour-overlay" id="tourOverlay" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
     <div class="tour-backdrop" id="tourBackdrop"></div>
@@ -2240,6 +2335,9 @@
           cuts: [],
           patchLoaded: false,
           loadedPatchName: null,
+          availablePatchesCount: 0,
+          canUndo: false,
+          canRedo: false,
           mwallBorderCoarse: [],
           mwall: { available: false, excluded: true, edited: false, closed: true, n_fine: 0, n_coarse: 0, coarse_indices: [], border_fine: [], fine_path: [], coarse_path: [], waypoints_fine: [], waypoints_coarse: [] },
           mwallCut: null,
@@ -2362,6 +2460,7 @@
           source: null,
         },
         patchPresets: [],
+        hasUnsavedEdits: false,
       };
 
       function activeH() {
@@ -2493,13 +2592,17 @@
         teleVerts: document.getElementById("teleVerts"),
         teleVertsCard: document.getElementById("teleVertsCard"),
 
+        btnUndoEdit: document.getElementById("btnUndoEdit"),
+        btnRedoEdit: document.getElementById("btnRedoEdit"),
         btnLoadTemplate: document.getElementById("btnLoadTemplate"),
         btnLoadPatch: document.getElementById("btnLoadPatch"),
+        loadPatchCountBadge: document.getElementById("loadPatchCountBadge"),
         loadedPatchBadge: document.getElementById("loadedPatchBadge"),
         lblLoadedPatchName: document.getElementById("lblLoadedPatchName"),
         inputExportSuffix: document.getElementById("inputExportSuffix"),
         exportPreviewLine: document.getElementById("exportPreviewLine"),
         btnFlattenNow: document.getElementById("btnFlattenNow"),
+        chkSaveCutsJson: document.getElementById("chkSaveCutsJson"),
         chkAutoFlatten: document.getElementById("chkAutoFlatten"),
         chkWarmStart: document.getElementById("chkWarmStart"),
         btnClearCuts: document.getElementById("btnClearCuts"),
@@ -2514,6 +2617,13 @@
         lblDiscoveredPatchesTitle: document.getElementById("lblDiscoveredPatchesTitle"),
         btnRefreshPatches: document.getElementById("btnRefreshPatches"),
         discoveredPatchList: document.getElementById("discoveredPatchList"),
+
+        exportConflictModal: document.getElementById("exportConflictModal"),
+        btnCloseConflictModal: document.getElementById("btnCloseConflictModal"),
+        conflictFileList: document.getElementById("conflictFileList"),
+        btnConflictCancel: document.getElementById("btnConflictCancel"),
+        btnConflictOverwrite: document.getElementById("btnConflictOverwrite"),
+        btnConflictUseSuggested: document.getElementById("btnConflictUseSuggested"),
 
         btnDrawMode: document.getElementById("btnDrawMode"),
         chkInstantCut: document.getElementById("chkInstantCut"),
@@ -2781,6 +2891,8 @@
         updateHeaderAndTelemetry();
         updateExportPreview();
         updateLoadedPatchBadge();
+        updateLoadPatchCountBadge();
+        updateHistoryUI();
         updateQcCard();
         updatePendingUI();
         updatePatchUI();
@@ -7983,6 +8095,11 @@
             H.cuts = msg.cuts || [];
             H.patchLoaded = !!msg.patch_loaded;
             H.loadedPatchName = msg.loaded_patch_name || null;
+            if (Array.isArray(msg.available_patches)) {
+              H.availablePatchesCount = msg.available_patches.length;
+            }
+            if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+            if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
             ingestPatchPayload(H, msg.patch || H.patch);
             if (
               !isReload &&
@@ -8067,6 +8184,8 @@
             updateResolutionUI();
             updateExportPreview();
             updateLoadedPatchBadge();
+            updateLoadPatchCountBadge();
+            updateHistoryUI();
             if (H.hemi === ui.activeHemi) {
               updatePendingUI();
               updatePatchUI();
@@ -8179,12 +8298,25 @@
           case "cuts_updated": {
             const H = resolveMsgHemi(msg);
             H.cuts = msg.cuts || [];
+            if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+            if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
             if (msg.cuts_source === "template") {
               H.loadedPatchName = null;
               H.patchLoaded = false;
             } else if (typeof msg.loaded_patch_name === "string" && msg.loaded_patch_name) {
               H.loadedPatchName = msg.loaded_patch_name;
               H.patchLoaded = true;
+            } else if (msg.history_op) {
+              H.loadedPatchName = msg.loaded_patch_name || null;
+              H.patchLoaded = !!H.loadedPatchName;
+            }
+            if (
+              msg.added_cut_id ||
+              msg.updated_cut_id ||
+              msg.history_op ||
+              (!msg.cuts_source && ui.didInitialAutoload)
+            ) {
+              ui.hasUnsavedEdits = true;
             }
             if (msg.mwall) {
               ingestMwallPayload(H, msg.mwall);
@@ -8232,6 +8364,7 @@
               updatePatchUI();
               updateExportPreview();
               updateLoadedPatchBadge();
+              updateHistoryUI();
               renderCutsList();
               updateSelectedCutEditorUI();
             }
@@ -8241,12 +8374,24 @@
             break;
           }
 
+          case "history_updated": {
+            const H = resolveMsgHemi(msg);
+            if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+            if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
+            if (H.hemi === ui.activeHemi) updateHistoryUI();
+            break;
+          }
+
           case "patch_updated": {
             const H = resolveMsgHemi(msg);
+            if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+            if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
+            ui.hasUnsavedEdits = true;
             ingestPatchPayload(H, msg.patch || H.patch);
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
               updateExportPreview();
+              updateHistoryUI();
             }
             uploadPatchToGL(H);
             request3DRender();
@@ -8256,6 +8401,9 @@
 
           case "mwall_updated": {
             const H = resolveMsgHemi(msg);
+            if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+            if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
+            ui.hasUnsavedEdits = true;
             ingestMwallPayload(H, msg.mwall || H.mwall);
             if (Array.isArray(msg.cuts)) H.cuts = msg.cuts;
             if (msg.patch) ingestPatchPayload(H, msg.patch);
@@ -8266,6 +8414,7 @@
             uploadCutsToGL(H);
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
+              updateHistoryUI();
               renderCutsList();
               updateSelectedCutEditorUI();
             }
@@ -8339,8 +8488,28 @@
             break;
           }
 
+          case "export_conflict": {
+            if (ui.exportingFlat) {
+              ui.exportingFlat = false;
+              if (el.btnExportFlat) {
+                el.btnExportFlat.disabled = false;
+                el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+              }
+            }
+            setStatus("ready", "Ready", 100);
+            openExportConflictModal(msg);
+            break;
+          }
+
           case "export_done":
           case "exported": {
+            ui.hasUnsavedEdits = false;
+            if (msg.available_patch_counts && typeof msg.available_patch_counts === "object") {
+              for (const [hk, cnt] of Object.entries(msg.available_patch_counts)) {
+                if (hemis[hk] && typeof cnt === "number") hemis[hk].availablePatchesCount = cnt;
+              }
+              updateLoadPatchCountBadge();
+            }
             const exportsList = Array.isArray(msg.exports) && msg.exports.length > 0
               ? msg.exports
               : [msg];
@@ -8349,7 +8518,9 @@
             for (const item of exportsList) {
               const tag = item.hemi ? `[${String(item.hemi).toUpperCase()}] ` : "";
               lines.push(`${tag}Patch: ${item.patch_path}`);
-              lines.push(`${tag}Cuts: ${item.cuts_json_path}`);
+              if (item.cuts_json_path) {
+                lines.push(`${tag}Cuts: ${item.cuts_json_path}`);
+              }
               totalVerts += item.n_patch_vertices || 0;
             }
             showToast(
@@ -8385,9 +8556,16 @@
 
           case "export_flatmap_done": {
             ui.exportingFlat = false;
+            ui.hasUnsavedEdits = false;
             if (el.btnExportFlat) {
               el.btnExportFlat.disabled = false;
               el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+            }
+            if (msg.available_patch_counts && typeof msg.available_patch_counts === "object") {
+              for (const [hk, cnt] of Object.entries(msg.available_patch_counts)) {
+                if (hemis[hk] && typeof cnt === "number") hemis[hk].availablePatchesCount = cnt;
+              }
+              updateLoadPatchCountBadge();
             }
             setStatus("ready", "Ready", 100);
             const exportsList = Array.isArray(msg.exports) && msg.exports.length > 0
@@ -8405,7 +8583,9 @@
               ].filter(Boolean).join(", ");
               lines.push(`${tag}Flatmap: ${item.flat_path} (${stats})`);
               lines.push(`${tag}Patch: ${item.patch_path}`);
-              lines.push(`${tag}Cuts: ${item.cuts_json_path}`);
+              if (item.cuts_json_path) {
+                lines.push(`${tag}Cuts: ${item.cuts_json_path}`);
+              }
               totalVerts += item.n_flat_vertices || item.n_patch_vertices || 0;
               if (item.has_fullres_preview && item.hemi && hemis[String(item.hemi).toLowerCase()]) {
                 fetchAndApplyFullresFlatmap(hemis[String(item.hemi).toLowerCase()], item);
@@ -8558,7 +8738,13 @@
             ui.viewMode === "both" && ui.availableHemis.length > 1
               ? "both"
               : ui.activeHemi;
-          sendAction({ action: "export", hemi: targetH, suffix: sCheck.cleaned });
+          sendAction({
+            action: "export",
+            hemi: targetH,
+            suffix: sCheck.cleaned,
+            save_cuts_json: !!(el.chkSaveCutsJson && el.chkSaveCutsJson.checked),
+            overwrite: false,
+          });
         };
         if (el.btnExportFlat) {
           el.btnExportFlat.onclick = () => {
@@ -8577,9 +8763,36 @@
             el.btnExportFlat.disabled = true;
             el.btnExportFlat.textContent = "Flattening Full-Res...";
             setStatus("running", "Starting Full-Res RIGA...", 2);
-            sendAction({ action: "export_flatmap", hemi: targetH, suffix: sCheck.cleaned });
+            sendAction({
+              action: "export_flatmap",
+              hemi: targetH,
+              suffix: sCheck.cleaned,
+              save_cuts_json: !!(el.chkSaveCutsJson && el.chkSaveCutsJson.checked),
+              overwrite: false,
+            });
           };
         }
+        if (el.btnUndoEdit) el.btnUndoEdit.onclick = () => triggerUndo();
+        if (el.btnRedoEdit) el.btnRedoEdit.onclick = () => triggerRedo();
+        if (el.btnCloseConflictModal) el.btnCloseConflictModal.onclick = () => closeExportConflictModal();
+        if (el.btnConflictCancel) el.btnConflictCancel.onclick = () => closeExportConflictModal();
+        if (el.exportConflictModal) {
+          el.exportConflictModal.addEventListener("click", (ev) => {
+            if (ev.target === el.exportConflictModal) closeExportConflictModal();
+          });
+        }
+        if (el.btnConflictOverwrite) {
+          el.btnConflictOverwrite.onclick = () => confirmExportConflict(true);
+        }
+        if (el.btnConflictUseSuggested) {
+          el.btnConflictUseSuggested.onclick = () => confirmExportConflict(false);
+        }
+        window.addEventListener("beforeunload", (ev) => {
+          if (ui.hasUnsavedEdits) {
+            ev.preventDefault();
+            ev.returnValue = "";
+          }
+        });
         if (el.inputExportSuffix) {
           el.inputExportSuffix.addEventListener("input", () => updateExportPreview());
         }
@@ -9024,6 +9237,13 @@
 
         // Keyboard shortcuts
         window.addEventListener("keydown", (ev) => {
+          if (conflictModalState.open) {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              closeExportConflictModal();
+            }
+            return;
+          }
           if (patchModalState.open) {
             if (ev.key === "Escape") {
               ev.preventDefault();
@@ -9058,6 +9278,19 @@
               el.inputCutName.blur();
             }
             return;
+          }
+          if ((ev.metaKey || ev.ctrlKey) && !ev.altKey) {
+            const k = ev.key.toLowerCase();
+            if (k === "z" && !ev.shiftKey) {
+              ev.preventDefault();
+              triggerUndo();
+              return;
+            }
+            if ((k === "z" && ev.shiftKey) || k === "y") {
+              ev.preventDefault();
+              triggerRedo();
+              return;
+            }
           }
           if (document.activeElement && document.activeElement.tagName === "INPUT" && document.activeElement.type === "range") {
             return;
@@ -9704,17 +9937,116 @@
         el.exportPreviewLine.classList.remove("invalid");
         const H = activeH();
         const hemiTag = (H && H.hemi) || "lh";
-        let prefix = `${hemiTag}.realtime`;
+        let prefix = `${hemiTag}.autoflatten`;
         if (H && H.patch && H.patch.is_subpatch) {
           const pTag = (H.patch.preset_id && H.patch.preset_id !== "full")
             ? H.patch.preset_id
             : String(H.patch.mode || "patch").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32) || "patch";
-          prefix = `${hemiTag}.realtime.${pTag}`;
+          prefix = `${hemiTag}.autoflatten.${pTag}`;
         }
         if (check.cleaned) {
           prefix = `${prefix}.${check.cleaned}`;
         }
         el.exportPreviewLine.textContent = `${prefix}.flat.patch.3d`;
+      }
+
+      function updateHistoryUI() {
+        const H = activeH();
+        if (el.btnUndoEdit) el.btnUndoEdit.disabled = !(H && H.canUndo);
+        if (el.btnRedoEdit) el.btnRedoEdit.disabled = !(H && H.canRedo);
+      }
+
+      function updateLoadPatchCountBadge() {
+        if (!el.loadPatchCountBadge) return;
+        const H = activeH();
+        const cnt = (H && H.availablePatchesCount) || 0;
+        if (cnt > 0) {
+          el.loadPatchCountBadge.style.display = "inline-block";
+          el.loadPatchCountBadge.textContent = String(cnt);
+        } else {
+          el.loadPatchCountBadge.style.display = "none";
+          el.loadPatchCountBadge.textContent = "";
+        }
+      }
+
+      function triggerUndo() {
+        const H = activeH();
+        if (!H || !H.canUndo || !ui.connected) return;
+        sendAction({
+          action: "undo",
+          hemi: H.hemi,
+          auto_flatten: el.chkAutoFlatten.checked,
+        });
+      }
+
+      function triggerRedo() {
+        const H = activeH();
+        if (!H || !H.canRedo || !ui.connected) return;
+        sendAction({
+          action: "redo",
+          hemi: H.hemi,
+          auto_flatten: el.chkAutoFlatten.checked,
+        });
+      }
+
+      const conflictModalState = {
+        open: false,
+        payload: null,
+      };
+
+      function openExportConflictModal(msg) {
+        if (!el.exportConflictModal) return;
+        conflictModalState.open = true;
+        conflictModalState.payload = msg;
+        if (el.conflictFileList) {
+          el.conflictFileList.textContent = "";
+          const files = Array.isArray(msg.existing_files) ? msg.existing_files : [];
+          for (const fname of files) {
+            const row = document.createElement("div");
+            row.textContent = fname;
+            el.conflictFileList.appendChild(row);
+          }
+        }
+        if (el.btnConflictUseSuggested) {
+          const sug = msg.suggested_suffix || "v2";
+          el.btnConflictUseSuggested.textContent = `Use "${sug}"`;
+        }
+        el.exportConflictModal.classList.add("open");
+      }
+
+      function closeExportConflictModal() {
+        if (!el.exportConflictModal) return;
+        conflictModalState.open = false;
+        conflictModalState.payload = null;
+        el.exportConflictModal.classList.remove("open");
+      }
+
+      function confirmExportConflict(doOverwrite) {
+        const p = conflictModalState.payload;
+        closeExportConflictModal();
+        if (!p) return;
+        const chosenSuffix = doOverwrite ? (p.suffix || "") : (p.suggested_suffix || "v2");
+        if (!doOverwrite && el.inputExportSuffix) {
+          el.inputExportSuffix.value = chosenSuffix;
+          updateExportPreview();
+        }
+        const act = p.export_action === "export_flatmap" ? "export_flatmap" : "export";
+        if (act === "export_flatmap") {
+          ui.exportingFlat = true;
+          if (el.btnExportFlat) {
+            el.btnExportFlat.disabled = true;
+            el.btnExportFlat.textContent = "Flattening Full-Res...";
+          }
+          setStatus("running", "Starting Full-Res RIGA...", 2);
+        }
+        sendAction({
+          action: act,
+          hemi: p.hemi,
+          suffix: chosenSuffix,
+          save_cuts_json: !!p.save_cuts_json,
+          fast: !!p.fast,
+          overwrite: doOverwrite,
+        });
       }
 
       function updateLoadedPatchBadge() {
@@ -9766,6 +10098,10 @@
             throw new Error(data.error || `HTTP ${resp.status}`);
           }
           const items = Array.isArray(data.patches) ? data.patches : [];
+          if (hemis[patchModalState.targetHemi]) {
+            hemis[patchModalState.targetHemi].availablePatchesCount = items.length;
+            updateLoadPatchCountBadge();
+          }
           el.discoveredPatchList.textContent = "";
           if (items.length === 0) {
             const empty = document.createElement("div");
@@ -9889,6 +10225,8 @@
             patch: data.patch,
             cuts_source: data.cuts_source,
             loaded_patch_name: data.loaded_patch_name,
+            can_undo: data.can_undo,
+            can_redo: data.can_redo,
           });
           if (el.chkAutoFlatten.checked) {
             sendAction({ action: "flatten", hemi: targetH, warm_start: false });
@@ -9945,7 +10283,7 @@
           body:
             "Need less stretch in a region? Click any cut (including <b>Medial Wall</b>) to show numbered 3D handles—drag a handle on the brain and the flatmap re-solves in under a second.",
           tip:
-            "Toggle cuts with checkboxes, click <b>+ Add Cut</b> to place a 2-point cut, or hit <b>Reset Default Cuts</b> anytime.",
+            "Use <code>⌘Z</code> / <code>Ctrl+Z</code> to Undo and <code>⌘Y</code> / <code>⇧⌘Z</code> / <code>Ctrl+Y</code> to Redo (or the <b>↶ / ↷</b> buttons in Actions). You can also toggle cuts, click <b>+ Add Cut</b>, or hit <b>Reset Cuts</b>.",
         },
         {
           target: "#parcellationSection",
@@ -9973,9 +10311,9 @@
           pad: 6,
           title: "7. Flatten & Export Full-Res",
           body:
-            "When your cuts look good, click <b>Flatten &amp; Export Full-Res (.flat.patch.3d)</b> to run native full-resolution RIGA (~6–10 s/hemi, 0 flips), preview the native QC histogram, and save <code>.flat.patch.3d</code>, <code>.patch.3d</code>, and <code>cuts.json</code>.",
+            "When your cuts look good, optionally add a version <b>Suffix</b> (e.g. <code>v2</code>) and click <b>Flatten &amp; Export Full-Res (.flat.patch.3d)</b> to run native full-resolution RIGA (~6–10 s/hemi, 0 flips), preview the native QC histogram, and save <code>.flat.patch.3d</code> and <code>.patch.3d</code>.",
           tip:
-            "Want regional sub-patches (e.g. ATL/VTC) or multi-point cuts later? Switch to <b>Advanced Mode</b> at the top of the sidebar.",
+            "Use <b>Load Patch…</b> to resume an existing <code>.patch.3d</code> file, or switch to <b>Advanced Mode</b> for regional sub-patches (ATL/VTC) and optional <code>_cuts.json</code> export.",
         },
       ];
 

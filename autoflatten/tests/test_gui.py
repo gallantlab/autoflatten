@@ -549,12 +549,16 @@ def test_gui_resolution_switch_and_default_cuts(tmp_path):
     assert len(reloaded_back["cuts"]) == 6
     assert len(reloaded_back["parcellation"]["vertex_labels"]) == v_low
 
-    # Export saved cuts and confirm load_default_cuts prefers saved_json
+    # Export saved cuts and confirm load_default_cuts still starts clean from template,
+    # while explicit load_patch_file restores the saved cuts JSON
     exp_dir = tmp_path / "saved_out"
-    eng.export_patch_and_cuts(str(exp_dir))
+    exp_saved = eng.export_patch_and_cuts(str(exp_dir), save_cuts_json=True)
     eng.clear_cuts()
     assert len(eng.cuts) == 0
-    saved_res = eng.load_default_cuts([exp_dir])
+    clean_res = eng.load_default_cuts([exp_dir])
+    assert clean_res["cuts_source"] == "template"
+    assert len(clean_res["cuts"]) == 5
+    saved_res = eng.load_patch_file(exp_saved["cuts_json_path"])
     assert saved_res["cuts_source"] == "saved_json"
     assert len(saved_res["cuts"]) == 6
 
@@ -1110,10 +1114,19 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
             assert rst["mwall"]["edited"] is False
             assert rst["mwall"]["n_fine"] == orig_mw_n
 
-            # Reload saved default cuts -> edited medial wall restores from realtime_cuts.json
+            # Explicitly reload saved cuts JSON via load_discovered_patch -> edited medial wall restores
+            lh_patches = eng_lh.list_available_patches([export_dir])
+            lh_cuts_entry = next(
+                p for p in lh_patches if p["name"] == "lh.autoflatten_cuts.json"
+            )
             await ws.write_message(
                 json.dumps(
-                    {"action": "load_default_cuts", "hemi": "lh", "auto_flatten": False}
+                    {
+                        "action": "load_discovered_patch",
+                        "hemi": "lh",
+                        "patch_id": lh_cuts_entry["id"],
+                        "auto_flatten": False,
+                    }
                 )
             )
             reloaded = await _recv()
@@ -1224,20 +1237,27 @@ def test_gui_load_existing_patch_and_export_suffix(tmp_path):
     # 2. Export template cuts with suffix -> creates .v2.patch.3d & .v2.flat.patch.3d
     eng.load_template_cuts()
     out_dir = tmp_path / "out_suffix"
-    exp = eng.export_patch_and_cuts(str(out_dir), suffix="v2")
-    assert Path(exp["patch_path"]).name == "lh.realtime.v2.patch.3d"
-    assert Path(exp["cuts_json_path"]).name == "lh.realtime.v2_cuts.json"
+    exp = eng.export_patch_and_cuts(str(out_dir), suffix="v2", save_cuts_json=True)
+    assert Path(exp["patch_path"]).name == "lh.autoflatten.v2.patch.3d"
+    assert Path(exp["cuts_json_path"]).name == "lh.autoflatten.v2_cuts.json"
     assert Path(exp["patch_path"]).is_file()
 
-    exp_flat = eng.export_fullres_flatmap(str(out_dir), fast=True, suffix="v2")
-    assert Path(exp_flat["flat_path"]).name == "lh.realtime.v2.flat.patch.3d"
+    exp_flat = eng.export_fullres_flatmap(
+        str(out_dir), fast=True, suffix="v2", save_cuts_json=False
+    )
+    assert Path(exp_flat["flat_path"]).name == "lh.autoflatten.v2.flat.patch.3d"
+    assert exp_flat["cuts_json_path"] is None
     assert Path(exp_flat["flat_path"]).is_file()
     assert exp_flat["flips"] == 0
 
-    # 3. Export a regional sub-patch (.patch.3d) as well
+    # 3. Export a regional sub-patch (.patch.3d) without sidecar JSON
     eng.set_subpatch_preset("atl", radius_mm=45.0)
-    exp_sub = eng.export_patch_and_cuts(str(out_dir), suffix="atltest")
-    assert Path(exp_sub["patch_path"]).name == "lh.realtime.atl.atltest.patch.3d"
+    exp_sub = eng.export_patch_and_cuts(
+        str(out_dir), suffix="atltest", save_cuts_json=False
+    )
+    assert Path(exp_sub["patch_path"]).name == "lh.autoflatten.atl.atltest.patch.3d"
+    assert exp_sub["cuts_json_path"] is None
+    assert not (out_dir / "lh.autoflatten.atl.atltest_cuts.json").exists()
 
     # 4. Preload full-hemi cut patch into a fresh engine (like CLI --patch)
     eng_loaded = RealtimeFlattenEngine(
@@ -1249,7 +1269,7 @@ def test_gui_load_existing_patch_and_export_suffix(tmp_path):
         patch_path=exp["patch_path"],
     )
     assert eng_loaded.initial_patch_loaded is True
-    assert eng_loaded.loaded_patch_name == "lh.realtime.v2.patch.3d"
+    assert eng_loaded.loaded_patch_name == "lh.autoflatten.v2.patch.3d"
     assert len(eng_loaded.cuts) >= 1
     assert eng_loaded.patch_coarse_mask is None
     assert eng_loaded.get_init_payload()["patch_loaded"] is True
@@ -1267,9 +1287,9 @@ def test_gui_load_existing_patch_and_export_suffix(tmp_path):
     # 6. Discovered patches list & CLI --patch resolution
     avail = eng_loaded.list_available_patches([out_dir])
     avail_names = [a["name"] for a in avail]
-    assert "lh.realtime.v2.patch.3d" in avail_names
-    assert "lh.realtime.v2.flat.patch.3d" in avail_names
-    assert "lh.realtime.v2_cuts.json" in avail_names
+    assert "lh.autoflatten.v2.patch.3d" in avail_names
+    assert "lh.autoflatten.v2.flat.patch.3d" in avail_names
+    assert "lh.autoflatten.v2_cuts.json" in avail_names
 
     resolved = _resolve_patches_for_hemis([exp["patch_path"]], ["lh", "rh"])
     assert resolved == {"lh": str(Path(exp["patch_path"]).resolve())}
@@ -1472,7 +1492,7 @@ def test_gui_security_hardening(tmp_path):
             assert exp_msg["type"] == "export_done"
             assert not rogue_dir.exists()
             assert Path(exp_msg["patch_path"]).parent == export_dir.resolve()
-            assert Path(exp_msg["patch_path"]).name == "lh.realtime.safe1.patch.3d"
+            assert Path(exp_msg["patch_path"]).name == "lh.autoflatten.safe1.patch.3d"
 
             # GET /api/patches discovers the newly exported patch
             plist_resp = await http_client.fetch(
@@ -1481,7 +1501,7 @@ def test_gui_security_hardening(tmp_path):
             assert plist_resp.code == 200
             plist = json.loads(plist_resp.body)["patches"]
             target_patch = next(
-                p for p in plist if p["name"] == "lh.realtime.safe1.patch.3d"
+                p for p in plist if p["name"] == "lh.autoflatten.safe1.patch.3d"
             )
 
             # WS load_discovered_patch loads allowlisted patch cleanly
@@ -1497,7 +1517,7 @@ def test_gui_security_hardening(tmp_path):
             )
             ld_msg = await _recv()
             assert ld_msg["type"] == "cuts_updated"
-            assert ld_msg["loaded_patch_name"] == "lh.realtime.safe1.patch.3d"
+            assert ld_msg["loaded_patch_name"] == "lh.autoflatten.safe1.patch.3d"
 
             # M2: Non-object JSON and invalid UTF-8 frame return clean error without crash
             await ws.write_message("[1, 2, 3]")
@@ -1545,3 +1565,162 @@ def test_gui_security_hardening(tmp_path):
             state.shutdown()
 
     asyncio.run(_run_token())
+
+
+def test_gui_undo_redo_conflict_guard_and_auto_port(tmp_path):
+    """Test in-memory undo/redo, overwrite conflict modal protocol, optional JSON, and auto-port."""
+    import socket
+
+    tornado_hc = pytest.importorskip("tornado.httpclient")
+    tornado_hs = pytest.importorskip("tornado.httpserver")
+    tornado_nu = pytest.importorskip("tornado.netutil")
+    tornado_ws = pytest.importorskip("tornado.websocket")
+
+    from autoflatten.gui.server import _bind_server_sockets
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+
+    # Clean default startup starts with empty undo/redo stacks
+    eng.load_default_cuts()
+    assert len(eng.cuts) == 5
+    assert eng.get_history_payload() == {"can_undo": False, "can_redo": False}
+
+    # Add a cut, delete a cut, undo twice, redo once
+    lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
+    nb_v = int(eng.coarse_inf_csr[lat_v].indices[0])
+    added, _ = eng.add_geodesic_cut([nb_v, lat_v], snap_to_mwall=True, name="UndoTest")
+    assert len(eng.cuts) == 6
+    assert eng.get_history_payload() == {"can_undo": True, "can_redo": False}
+
+    eng.delete_cut(added["id"])
+    assert len(eng.cuts) == 5
+    u1 = eng.undo()
+    assert u1["changed"] is True
+    assert len(eng.cuts) == 6
+    assert u1["can_redo"] is True
+
+    u2 = eng.undo()
+    assert u2["changed"] is True
+    assert len(eng.cuts) == 5
+    assert u2["can_undo"] is False
+
+    r1 = eng.redo()
+    assert r1["changed"] is True
+    assert len(eng.cuts) == 6
+
+    # Auto-port increments cleanly when target port is busy
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    busy_port = blocker.getsockname()[1]
+    try:
+        with pytest.raises(OSError):
+            _bind_server_sockets(busy_port, "127.0.0.1", auto_port=False)
+        socks, actual_port = _bind_server_sockets(
+            busy_port, "127.0.0.1", auto_port=True
+        )
+        try:
+            assert actual_port > busy_port
+        finally:
+            for s in socks:
+                s.close()
+    finally:
+        blocker.close()
+
+    # WebSocket undo/redo + overwrite conflict guard + save_cuts_json=False
+    async def _run():
+        export_dir = tmp_path / "ux_export"
+        app, state = make_app(engine=eng, export_dir=str(export_dir))
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+
+        ws = None
+        try:
+            ws = await tornado_ws.websocket_connect(
+                tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws"),
+                max_message_size=16 * 1024 * 1024,
+            )
+
+            async def _recv():
+                raw = await asyncio.wait_for(ws.read_message(), timeout=15.0)
+                return json.loads(raw)
+
+            init_msg = await _recv()
+            assert init_msg["can_undo"] is True
+
+            # Undo via WebSocket
+            await ws.write_message(
+                json.dumps({"action": "undo", "hemi": "lh", "auto_flatten": False})
+            )
+            u_msg = await _recv()
+            assert u_msg["type"] == "cuts_updated"
+            assert u_msg["history_op"] == "undo"
+            assert len(u_msg["cuts"]) == 5
+            assert u_msg["can_redo"] is True
+
+            # Export with save_cuts_json=False and overwrite=False -> writes only .patch.3d
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "export",
+                        "hemi": "lh",
+                        "suffix": "",
+                        "save_cuts_json": False,
+                        "overwrite": False,
+                    }
+                )
+            )
+            e1 = await _recv()
+            assert e1["type"] == "export_done"
+            assert Path(e1["patch_path"]).name == "lh.autoflatten.patch.3d"
+            assert e1["cuts_json_path"] is None
+            assert not (export_dir / "lh.autoflatten_cuts.json").exists()
+
+            # Second export with overwrite=False -> emits export_conflict suggesting "v2"
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "export",
+                        "hemi": "lh",
+                        "suffix": "",
+                        "save_cuts_json": False,
+                        "overwrite": False,
+                    }
+                )
+            )
+            conf = await _recv()
+            assert conf["type"] == "export_conflict"
+            assert conf["suggested_suffix"] == "v2"
+            assert "lh.autoflatten.patch.3d" in conf["existing_files"]
+
+            # Export using suggested suffix "v2" succeeds cleanly
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "export",
+                        "hemi": "lh",
+                        "suffix": conf["suggested_suffix"],
+                        "save_cuts_json": False,
+                        "overwrite": False,
+                    }
+                )
+            )
+            e2 = await _recv()
+            assert e2["type"] == "export_done"
+            assert Path(e2["patch_path"]).name == "lh.autoflatten.v2.patch.3d"
+        finally:
+            if ws is not None:
+                ws.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run())

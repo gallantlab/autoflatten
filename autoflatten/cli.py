@@ -1104,7 +1104,7 @@ def cmd_edit(args):
             hemi=args.hemi,
             subjects_dir=args.subjects_dir,
             host=args.host,
-            port=args.port,
+            port=args.port if args.port is not None else 8765,
             target_faces=args.target_faces,
             export_dir=args.output_dir,
             open_browser=not args.no_browser,
@@ -1112,6 +1112,7 @@ def cmd_edit(args):
             parcellation=getattr(args, "parcellation", None),
             patches=getattr(args, "patches", None),
             export_suffix=getattr(args, "export_suffix", "") or "",
+            auto_port=args.port is None,
         )
     except Exception as e:
         print(f"Error starting interactive editor server: {e}")
@@ -1616,8 +1617,8 @@ Examples:
     parser_edit.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="HTTP/WebSocket server port (default: 8765)",
+        default=None,
+        help="HTTP/WebSocket server port (default: 8765; auto-increments if busy)",
     )
     parser_edit.add_argument(
         "--target-faces",

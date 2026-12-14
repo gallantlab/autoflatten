@@ -177,6 +177,7 @@ PATCH_PRESETS: list[dict[str, Any]] = [
 
 
 _MAX_RESOLUTION_CACHE: int = 2
+_MAX_UNDO_HISTORY: int = 30
 _MAX_PATCH_UPLOAD_BYTES: int = 32 * 1024 * 1024
 _MAX_CUTS_JSON_BYTES: int = 32 * 1024 * 1024
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -242,6 +243,51 @@ def _safe_export_target(base_dir: Path, filename: str) -> Path:
     if resolved.parent != base_resolved:
         raise ValueError(f"Export path escapes output directory: {filename}")
     return resolved
+
+
+def suggest_next_suffix(
+    out_dir: str,
+    engines: list[RealtimeFlattenEngine],
+    suffix: str | None = None,
+    *,
+    include_flatmap: bool = False,
+    save_cuts_json: bool = False,
+) -> str:
+    """Return the first non-conflicting export suffix (e.g. ``''`` -> ``'v2'``, ``'v2'`` -> ``'v3'``)."""
+    clean = sanitize_export_suffix(suffix)
+    out_path = Path(out_dir).resolve()
+    if not clean:
+        base, start_n = "v", 2
+    else:
+        m = re.match(r"^(.*?)(\d+)$", clean)
+        if m and m.group(1):
+            base, start_n = m.group(1), int(m.group(2)) + 1
+        elif m:
+            base, start_n = f"{clean}_v", 2
+        else:
+            base, start_n = f"{clean}_v", 2
+
+    for n in range(start_n, start_n + 500):
+        cand = f"{base}{n}"
+        if len(cand) > 64:
+            cand = f"v{n}"
+        try:
+            cand = sanitize_export_suffix(cand)
+        except ValueError:
+            cand = f"v{n}"
+        has_conflict = False
+        for eng in engines:
+            for fname in eng.list_export_filenames(
+                cand, include_flatmap=include_flatmap, save_cuts_json=save_cuts_json
+            ):
+                if (out_path / fname).exists():
+                    has_conflict = True
+                    break
+            if has_conflict:
+                break
+        if not has_conflict:
+            return cand
+    return f"v{start_n + 500}"
 
 
 @njit(cache=True)
@@ -601,6 +647,9 @@ class RealtimeFlattenEngine:
         self._cut_removed_since_flatten = False
         self.loaded_patch_name: str | None = None
         self.initial_patch_loaded: bool = False
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._suppress_undo: bool = False
 
         # Active sub-patch selection state (None = full hemisphere)
         self.patch_mode: str = "full"
@@ -632,8 +681,12 @@ class RealtimeFlattenEngine:
         if parcellation:
             self.load_parcellation(parcellation, allow_file_path=True)
         if patch_path:
-            self.load_patch_file(patch_path)
-            self.initial_patch_loaded = True
+            self._suppress_undo = True
+            try:
+                self.load_patch_file(patch_path)
+                self.initial_patch_loaded = True
+            finally:
+                self._suppress_undo = False
 
         self.startup_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -2181,6 +2234,7 @@ class RealtimeFlattenEngine:
         if not np.any(new_mwall_mask):
             raise ValueError("Medial wall boundary loop enclosed zero vertices.")
 
+        self._push_undo_snapshot()
         self.exclude_mwall = True
         self._apply_mwall_mask(
             new_mwall_mask,
@@ -2191,6 +2245,239 @@ class RealtimeFlattenEngine:
         self._last_flatten_cache = None
         route_ms = (time.perf_counter() - t0) * 1000.0
         return {"id": "mwall", "mwall": self.get_mwall_payload()}, route_ms
+
+    def _snapshot_edit_state(self) -> dict[str, Any]:
+        """Capture an in-memory snapshot of cuts, medial wall, and sub-patch state."""
+        cuts_copy: list[dict[str, Any]] = []
+        for c in self.cuts:
+            cc: dict[str, Any] = {
+                "id": c["id"],
+                "name": c["name"],
+                "color": c["color"],
+                "enabled": bool(c["enabled"]),
+                "source": c["source"],
+                "fine_indices": np.asarray(c["fine_indices"], dtype=np.int64).copy(),
+                "fine_path": np.asarray(
+                    c.get("fine_path", c["fine_indices"]), dtype=np.int64
+                ).copy(),
+                "coarse_indices": np.asarray(c["coarse_indices"], dtype=np.int64).copy(),
+                "waypoints_coarse": [int(x) for x in c.get("waypoints_coarse", [])],
+                "waypoints_fine": [int(x) for x in c.get("waypoints_fine", [])],
+                "snap_to_mwall": bool(c.get("snap_to_mwall", False)),
+                "edited": bool(c.get("edited", False)),
+            }
+            if "_orig_fine_path" in c:
+                cc["_orig_fine_path"] = np.asarray(
+                    c["_orig_fine_path"], dtype=np.int64
+                ).copy()
+            cuts_copy.append(cc)
+
+        return {
+            "target_coarse_faces": int(self.target_coarse_faces),
+            "cuts": cuts_copy,
+            "custom_cut_counter": int(self._custom_cut_counter),
+            "loaded_patch_name": self.loaded_patch_name,
+            "exclude_mwall": bool(self.exclude_mwall),
+            "mwall_edited": bool(self._mwall_edited),
+            "mwall_mask": self._mwall_mask.copy(),
+            "mwall_waypoints_fine": list(self.mwall_waypoints_fine),
+            "mwall_loop_fine": self.mwall_loop_fine.copy(),
+            "patch_mode": self.patch_mode,
+            "patch_preset_id": self.patch_preset_id,
+            "patch_name": self.patch_name,
+            "patch_seed_coarse": self.patch_seed_coarse,
+            "patch_seed_fine": self.patch_seed_fine,
+            "patch_radius_mm": self.patch_radius_mm,
+            "patch_boundary_waypoints": list(self.patch_boundary_waypoints),
+            "patch_boundary_waypoints_fine": list(self.patch_boundary_waypoints_fine),
+            "patch_boundary_path_coarse": self.patch_boundary_path_coarse.copy(),
+            "patch_boundary_path_fine": self.patch_boundary_path_fine.copy(),
+            "patch_fence_to_mwall": bool(self.patch_fence_to_mwall),
+            "patch_invert": bool(self.patch_invert),
+            "apply_cuts_in_subpatch": bool(self.apply_cuts_in_subpatch),
+            "patch_fine_mask": (
+                self.patch_fine_mask.copy()
+                if self.patch_fine_mask is not None
+                else None
+            ),
+            "patch_coarse_mask": (
+                self.patch_coarse_mask.copy()
+                if self.patch_coarse_mask is not None
+                else None
+            ),
+            "patch_border_coarse": self.patch_border_coarse.copy(),
+            "patch_border_fine": self.patch_border_fine.copy(),
+        }
+
+    def _push_undo_snapshot(self) -> None:
+        """Record the current state on the undo stack and clear redo."""
+        if self._suppress_undo:
+            return
+        self._undo_stack.append(self._snapshot_edit_state())
+        if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _restore_edit_state(self, snap: dict[str, Any]) -> None:
+        """Restore cuts, medial wall, and sub-patch state from a snapshot."""
+        same_res = int(snap["target_coarse_faces"]) == int(self.target_coarse_faces)
+
+        # 1. Medial wall state
+        self.exclude_mwall = bool(snap["exclude_mwall"])
+        if not np.array_equal(self._mwall_mask, snap["mwall_mask"]) or (
+            bool(self._mwall_edited) != bool(snap["mwall_edited"])
+        ):
+            self._apply_mwall_mask(
+                snap["mwall_mask"].copy(),
+                waypoints_fine=list(snap["mwall_waypoints_fine"]) or None,
+                loop_fine=(
+                    snap["mwall_loop_fine"].copy()
+                    if len(snap["mwall_loop_fine"]) >= 3
+                    else None
+                ),
+                edited=bool(snap["mwall_edited"]),
+            )
+
+        # 2. Sub-patch state
+        self.patch_mode = snap["patch_mode"]
+        self.patch_preset_id = snap["patch_preset_id"]
+        self.patch_name = snap["patch_name"]
+        self.patch_seed_fine = snap["patch_seed_fine"]
+        self.patch_radius_mm = snap["patch_radius_mm"]
+        self.patch_boundary_waypoints_fine = list(snap["patch_boundary_waypoints_fine"])
+        self.patch_boundary_path_fine = snap["patch_boundary_path_fine"].copy()
+        self.patch_fence_to_mwall = bool(snap["patch_fence_to_mwall"])
+        self.patch_invert = bool(snap["patch_invert"])
+        self.apply_cuts_in_subpatch = bool(snap["apply_cuts_in_subpatch"])
+        if snap["patch_fine_mask"] is None:
+            self.patch_fine_mask = None
+            self.patch_coarse_mask = None
+            self.patch_border_coarse = np.array([], dtype=np.int64)
+            self.patch_border_fine = np.array([], dtype=np.int64)
+            self.patch_seed_coarse = None
+            self.patch_boundary_waypoints = []
+            self.patch_boundary_path_coarse = np.array([], dtype=np.int64)
+        elif same_res and snap["patch_coarse_mask"] is not None:
+            self.patch_fine_mask = snap["patch_fine_mask"].copy()
+            self.patch_coarse_mask = snap["patch_coarse_mask"].copy()
+            self.patch_border_coarse = snap["patch_border_coarse"].copy()
+            self.patch_border_fine = snap["patch_border_fine"].copy()
+            self.patch_seed_coarse = snap["patch_seed_coarse"]
+            self.patch_boundary_waypoints = list(snap["patch_boundary_waypoints"])
+            self.patch_boundary_path_coarse = snap["patch_boundary_path_coarse"].copy()
+        else:
+            seed_c = (
+                int(self.fine_to_coarse_idx[self.patch_seed_fine])
+                if self.patch_seed_fine is not None
+                else None
+            )
+            self.patch_seed_coarse = seed_c
+            self.patch_boundary_waypoints = [
+                int(self.fine_to_coarse_idx[f])
+                for f in self.patch_boundary_waypoints_fine
+            ]
+            fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
+                snap["patch_fine_mask"],
+                seed_fine=self.patch_seed_fine,
+                seed_coarse=seed_c,
+            )
+            self.patch_fine_mask = fine_m
+            self.patch_coarse_mask = coarse_m
+            self.patch_border_coarse = border_c
+            self.patch_border_fine = border_f
+            self.patch_boundary_path_coarse = (
+                border_c.copy() if len(self.patch_boundary_path_fine) > 0 else np.array([], dtype=np.int64)
+            )
+
+        # 3. Cuts list
+        restored_cuts: list[dict[str, Any]] = []
+        for c in snap["cuts"]:
+            cc = {
+                "id": c["id"],
+                "name": c["name"],
+                "color": c["color"],
+                "enabled": bool(c["enabled"]),
+                "source": c["source"],
+                "fine_indices": c["fine_indices"].copy(),
+                "fine_path": c["fine_path"].copy(),
+                "waypoints_fine": list(c["waypoints_fine"]),
+                "snap_to_mwall": bool(c["snap_to_mwall"]),
+                "edited": bool(c.get("edited", False)),
+            }
+            if "_orig_fine_path" in c:
+                cc["_orig_fine_path"] = c["_orig_fine_path"].copy()
+            if same_res:
+                cc["coarse_indices"] = c["coarse_indices"].copy()
+                cc["waypoints_coarse"] = list(c["waypoints_coarse"])
+            else:
+                coarse_raw = self._project_unordered_cut_to_coarse(cc["fine_indices"])
+                coarse_verts, wps_c, _ = (
+                    self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+                )
+                cc["coarse_indices"] = coarse_verts
+                cc["waypoints_coarse"] = wps_c
+            restored_cuts.append(cc)
+
+        self.cuts = restored_cuts
+        self._custom_cut_counter = int(snap["custom_cut_counter"])
+        self.loaded_patch_name = snap["loaded_patch_name"]
+        self._last_flatten_cache = None
+        self._last_fullres_cache = None
+        self._cut_removed_since_flatten = True
+
+    def get_history_payload(self) -> dict[str, bool]:
+        return {
+            "can_undo": len(self._undo_stack) > 0,
+            "can_redo": len(self._redo_stack) > 0,
+        }
+
+    def undo(self) -> dict[str, Any]:
+        """Undo the most recent cut, medial-wall, or sub-patch edit."""
+        if not self._undo_stack:
+            return {
+                "changed": False,
+                "cuts": self.get_cuts_payload(),
+                "mwall": self.get_mwall_payload(),
+                "patch": self.get_patch_payload(),
+                **self.get_history_payload(),
+            }
+        self._redo_stack.append(self._snapshot_edit_state())
+        if len(self._redo_stack) > _MAX_UNDO_HISTORY:
+            self._redo_stack.pop(0)
+        prev = self._undo_stack.pop()
+        self._restore_edit_state(prev)
+        return {
+            "changed": True,
+            "cuts": self.get_cuts_payload(),
+            "mwall": self.get_mwall_payload(),
+            "patch": self.get_patch_payload(),
+            "loaded_patch_name": self.loaded_patch_name,
+            **self.get_history_payload(),
+        }
+
+    def redo(self) -> dict[str, Any]:
+        """Redo the most recently undone edit."""
+        if not self._redo_stack:
+            return {
+                "changed": False,
+                "cuts": self.get_cuts_payload(),
+                "mwall": self.get_mwall_payload(),
+                "patch": self.get_patch_payload(),
+                **self.get_history_payload(),
+            }
+        self._undo_stack.append(self._snapshot_edit_state())
+        if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+            self._undo_stack.pop(0)
+        nxt = self._redo_stack.pop()
+        self._restore_edit_state(nxt)
+        return {
+            "changed": True,
+            "cuts": self.get_cuts_payload(),
+            "mwall": self.get_mwall_payload(),
+            "patch": self.get_patch_payload(),
+            "loaded_patch_name": self.loaded_patch_name,
+            **self.get_history_payload(),
+        }
 
     def get_mwall_payload(self) -> dict[str, Any]:
         """Serialize medial wall status, editable boundary loop, and vertex counts."""
@@ -2231,32 +2518,38 @@ class RealtimeFlattenEngine:
         """Toggle whether the FreeSurfer medial wall is excluded or included."""
         new_val = bool(excluded)
         if self.exclude_mwall != new_val:
-            self.exclude_mwall = new_val
-            self._last_flatten_cache = None
-            self._cut_removed_since_flatten = True
-            # Re-evaluate active sub-patch mask under updated medial-wall exclusion
-            if self.patch_mode == "preset" and self.patch_preset_id:
-                self.set_subpatch_preset(
-                    self.patch_preset_id,
-                    radius_mm=self.patch_radius_mm,
-                )
-            elif self.patch_mode == "radius" and self.patch_seed_coarse is not None:
-                self.set_subpatch_geodesic(
-                    seed_coarse=self.patch_seed_coarse,
-                    radius_mm=self.patch_radius_mm or 55.0,
-                    preset_id=self.patch_preset_id,
-                    name=self.patch_name,
-                )
-            elif (
-                self.patch_mode == "boundary"
-                and len(self.patch_boundary_waypoints) >= 3
-            ):
-                self.set_subpatch_boundary(
-                    waypoints_coarse=self.patch_boundary_waypoints,
-                    fence_to_mwall=self.patch_fence_to_mwall,
-                    invert=self.patch_invert,
-                    name=self.patch_name,
-                )
+            self._push_undo_snapshot()
+            prev_sup = self._suppress_undo
+            self._suppress_undo = True
+            try:
+                self.exclude_mwall = new_val
+                self._last_flatten_cache = None
+                self._cut_removed_since_flatten = True
+                # Re-evaluate active sub-patch mask under updated medial-wall exclusion
+                if self.patch_mode == "preset" and self.patch_preset_id:
+                    self.set_subpatch_preset(
+                        self.patch_preset_id,
+                        radius_mm=self.patch_radius_mm,
+                    )
+                elif self.patch_mode == "radius" and self.patch_seed_coarse is not None:
+                    self.set_subpatch_geodesic(
+                        seed_coarse=self.patch_seed_coarse,
+                        radius_mm=self.patch_radius_mm or 55.0,
+                        preset_id=self.patch_preset_id,
+                        name=self.patch_name,
+                    )
+                elif (
+                    self.patch_mode == "boundary"
+                    and len(self.patch_boundary_waypoints) >= 3
+                ):
+                    self.set_subpatch_boundary(
+                        waypoints_coarse=self.patch_boundary_waypoints,
+                        fence_to_mwall=self.patch_fence_to_mwall,
+                        invert=self.patch_invert,
+                        name=self.patch_name,
+                    )
+            finally:
+                self._suppress_undo = prev_sup
         return {"mwall": self.get_mwall_payload(), "patch": self.get_patch_payload()}
 
     def get_patch_payload(self) -> dict[str, Any]:
@@ -2355,6 +2648,8 @@ class RealtimeFlattenEngine:
             "parcellation": self.get_parcellation_payload(),
             "patch_loaded": bool(self.initial_patch_loaded),
             "loaded_patch_name": self.loaded_patch_name,
+            "can_undo": len(self._undo_stack) > 0,
+            "can_redo": len(self._redo_stack) > 0,
             "last_flatten": self._last_flatten_cache,
         }
 
@@ -2646,81 +2941,87 @@ class RealtimeFlattenEngine:
                 f"{self.subject} or fsaverage."
             )
 
-        if self._mwall_edited:
-            default_mask = np.zeros(len(self.pts_inf), dtype=bool)
-            if len(self._default_mwall) > 0:
-                default_mask[self._default_mwall] = True
-            self.exclude_mwall = True
-            self._apply_mwall_mask(default_mask, edited=False)
-            self._cut_removed_since_flatten = True
+        self._push_undo_snapshot()
+        prev_sup = self._suppress_undo
+        self._suppress_undo = True
+        try:
+            if self._mwall_edited:
+                default_mask = np.zeros(len(self.pts_inf), dtype=bool)
+                if len(self._default_mwall) > 0:
+                    default_mask[self._default_mwall] = True
+                self.exclude_mwall = True
+                self._apply_mwall_mask(default_mask, edited=False)
+                self._cut_removed_since_flatten = True
 
-        tpl = load_json(self.template_path)
-        prefix = f"{self.hemi}_"
-        vdict = {
-            key: np.asarray(tpl[f"{prefix}{key}"], dtype=np.int64)
-            for key, _, _ in TEMPLATE_CUT_SPECS
-            if f"{prefix}{key}" in tpl
-        }
+            tpl = load_json(self.template_path)
+            prefix = f"{self.hemi}_"
+            vdict = {
+                key: np.asarray(tpl[f"{prefix}{key}"], dtype=np.int64)
+                for key, _, _ in TEMPLATE_CUT_SPECS
+                if f"{prefix}{key}" in tpl
+            }
 
-        mapped = map_cuts_to_subject(
-            vdict,
-            self.subject,
-            self.hemi,
-            subjects_dir=str(self.subjects_dir),
-            src_sphere=self._src_sphere,
-            trg_sphere=self._trg_sphere,
-        )
-        fixed = ensure_continuous_cuts(
-            mapped,
-            self.subject,
-            self.hemi,
-            solid_keys={"mwall", "excluded"},
-            subjects_dir=str(self.subjects_dir),
-            pts_inflated=self.pts_inf,
-            polys=self.polys,
-            pts_fiducial=self.pts_fid,
-        )
-
-        had_enabled_template = any(
-            c["source"] == "template" and c["enabled"] for c in self.cuts
-        )
-        if had_enabled_template:
-            self._cut_removed_since_flatten = True
-
-        custom_cuts = [c for c in self.cuts if c["source"] != "template"]
-        template_cuts: list[dict[str, Any]] = []
-        for key, display_name, color in TEMPLATE_CUT_SPECS:
-            fine_verts = np.asarray(fixed.get(key, []), dtype=np.int64)
-            coarse_raw = self._project_unordered_cut_to_coarse(fine_verts)
-            coarse_verts, waypoints, snap_mw = (
-                self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+            mapped = map_cuts_to_subject(
+                vdict,
+                self.subject,
+                self.hemi,
+                subjects_dir=str(self.subjects_dir),
+                src_sphere=self._src_sphere,
+                trg_sphere=self._trg_sphere,
             )
-            fine_spine, waypoints_fine, _ = (
-                self._extract_ordered_fine_spine_and_waypoints(fine_verts)
-            )
-            template_cuts.append(
-                {
-                    "id": f"template_{key}",
-                    "name": display_name,
-                    "color": color,
-                    "enabled": True,
-                    "source": "template",
-                    "fine_indices": fine_verts,
-                    "fine_path": fine_spine,
-                    "_orig_fine_path": fine_spine.copy(),
-                    "coarse_indices": coarse_verts,
-                    "waypoints_coarse": waypoints,
-                    "waypoints_fine": waypoints_fine,
-                    "snap_to_mwall": snap_mw,
-                }
+            fixed = ensure_continuous_cuts(
+                mapped,
+                self.subject,
+                self.hemi,
+                solid_keys={"mwall", "excluded"},
+                subjects_dir=str(self.subjects_dir),
+                pts_inflated=self.pts_inf,
+                polys=self.polys,
+                pts_fiducial=self.pts_fid,
             )
 
-        if self.patch_mode == "loaded":
-            self.clear_subpatch()
-        self.cuts = template_cuts + custom_cuts
-        self.loaded_patch_name = None
-        self._last_flatten_cache = None
-        self._last_fullres_cache = None
+            had_enabled_template = any(
+                c["source"] == "template" and c["enabled"] for c in self.cuts
+            )
+            if had_enabled_template:
+                self._cut_removed_since_flatten = True
+
+            custom_cuts = [c for c in self.cuts if c["source"] != "template"]
+            template_cuts: list[dict[str, Any]] = []
+            for key, display_name, color in TEMPLATE_CUT_SPECS:
+                fine_verts = np.asarray(fixed.get(key, []), dtype=np.int64)
+                coarse_raw = self._project_unordered_cut_to_coarse(fine_verts)
+                coarse_verts, waypoints, snap_mw = (
+                    self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+                )
+                fine_spine, waypoints_fine, _ = (
+                    self._extract_ordered_fine_spine_and_waypoints(fine_verts)
+                )
+                template_cuts.append(
+                    {
+                        "id": f"template_{key}",
+                        "name": display_name,
+                        "color": color,
+                        "enabled": True,
+                        "source": "template",
+                        "fine_indices": fine_verts,
+                        "fine_path": fine_spine,
+                        "_orig_fine_path": fine_spine.copy(),
+                        "coarse_indices": coarse_verts,
+                        "waypoints_coarse": waypoints,
+                        "waypoints_fine": waypoints_fine,
+                        "snap_to_mwall": snap_mw,
+                    }
+                )
+
+            if self.patch_mode == "loaded":
+                self.clear_subpatch()
+            self.cuts = template_cuts + custom_cuts
+            self.loaded_patch_name = None
+            self._last_flatten_cache = None
+            self._last_fullres_cache = None
+        finally:
+            self._suppress_undo = prev_sup
         return self.get_cuts_payload()
 
     def _discover_patch_sources(
@@ -2983,34 +3284,40 @@ class RealtimeFlattenEngine:
         if not restored and len(raw_cuts) > 0:
             raise ValueError("Cuts JSON contained no valid cuts for this hemisphere.")
 
-        if (
-            saved.get("mwall_edited")
-            and isinstance(saved.get("mwall_fine_indices"), list)
-            and len(saved["mwall_fine_indices"]) > 0
-        ):
-            mw_idx = np.asarray(saved["mwall_fine_indices"], dtype=np.int64)
-            valid_mw = mw_idx[(mw_idx >= 0) & (mw_idx < n_fine)]
-            if len(valid_mw) > 0:
-                mw_mask = np.zeros(n_fine, dtype=bool)
-                mw_mask[valid_mw] = True
-                raw_mw_wps = saved.get("mwall_waypoints_fine")
-                mw_wps = (
-                    [int(x) for x in raw_mw_wps[:256] if 0 <= int(x) < n_fine]
-                    if isinstance(raw_mw_wps, list) and len(raw_mw_wps) >= 3
-                    else None
-                )
-                self._apply_mwall_mask(mw_mask, waypoints_fine=mw_wps, edited=True)
-        else:
-            self._reset_mwall_to_default()
+        self._push_undo_snapshot()
+        prev_sup = self._suppress_undo
+        self._suppress_undo = True
+        try:
+            if (
+                saved.get("mwall_edited")
+                and isinstance(saved.get("mwall_fine_indices"), list)
+                and len(saved["mwall_fine_indices"]) > 0
+            ):
+                mw_idx = np.asarray(saved["mwall_fine_indices"], dtype=np.int64)
+                valid_mw = mw_idx[(mw_idx >= 0) & (mw_idx < n_fine)]
+                if len(valid_mw) > 0:
+                    mw_mask = np.zeros(n_fine, dtype=bool)
+                    mw_mask[valid_mw] = True
+                    raw_mw_wps = saved.get("mwall_waypoints_fine")
+                    mw_wps = (
+                        [int(x) for x in raw_mw_wps[:256] if 0 <= int(x) < n_fine]
+                        if isinstance(raw_mw_wps, list) and len(raw_mw_wps) >= 3
+                        else None
+                    )
+                    self._apply_mwall_mask(mw_mask, waypoints_fine=mw_wps, edited=True)
+            else:
+                self._reset_mwall_to_default()
 
-        if "mwall_excluded" in saved:
-            self.exclude_mwall = bool(saved["mwall_excluded"])
-        self.clear_subpatch()
-        self.cuts = restored
-        self.loaded_patch_name = clean_label
-        self._last_flatten_cache = None
-        self._last_fullres_cache = None
-        self._cut_removed_since_flatten = True
+            if "mwall_excluded" in saved:
+                self.exclude_mwall = bool(saved["mwall_excluded"])
+            self.clear_subpatch()
+            self.cuts = restored
+            self.loaded_patch_name = clean_label
+            self._last_flatten_cache = None
+            self._last_fullres_cache = None
+            self._cut_removed_since_flatten = True
+        finally:
+            self._suppress_undo = prev_sup
         return {
             "cuts": self.get_cuts_payload(),
             "mwall": self.get_mwall_payload(),
@@ -3054,63 +3361,69 @@ class RealtimeFlattenEngine:
         n_cortex = max(int(np.sum(cortex_mask)), 1)
         kept_cortex_frac = float(np.sum(keep_mask & cortex_mask)) / n_cortex
 
-        self._reset_mwall_to_default()
+        self._push_undo_snapshot()
+        prev_sup = self._suppress_undo
+        self._suppress_undo = True
+        try:
+            self._reset_mwall_to_default()
 
-        if kept_cortex_frac < 0.65:
-            # Regional / sub-patch file
-            include_mw = n_def_mw > 0 and mw_kept > 0.2 * n_def_mw
-            self.exclude_mwall = not include_mw
-            fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
-                keep_mask
+            if kept_cortex_frac < 0.65:
+                # Regional / sub-patch file
+                include_mw = n_def_mw > 0 and mw_kept > 0.2 * n_def_mw
+                self.exclude_mwall = not include_mw
+                fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
+                    keep_mask
+                )
+                self.cuts = []
+                self.patch_mode = "loaded"
+                self.patch_preset_id = None
+                self.patch_name = clean_label
+                self.patch_seed_coarse = None
+                self.patch_seed_fine = None
+                self.patch_radius_mm = None
+                self.patch_boundary_waypoints = []
+                self.patch_boundary_waypoints_fine = []
+                self.patch_boundary_path_coarse = border_c.copy()
+                self.patch_boundary_path_fine = border_f.copy()
+                self.patch_fence_to_mwall = False
+                self.patch_invert = False
+                self.apply_cuts_in_subpatch = False
+                self.patch_fine_mask = fine_m
+                self.patch_coarse_mask = coarse_m
+                self.patch_border_coarse = border_c
+                self.patch_border_fine = border_f
+                self.loaded_patch_name = clean_label
+                self._last_flatten_cache = None
+                self._last_fullres_cache = None
+                self._cut_removed_since_flatten = True
+                return {
+                    "cuts": self.get_cuts_payload(),
+                    "mwall": self.get_mwall_payload(),
+                    "patch": self.get_patch_payload(),
+                    "cuts_source": "patch_subpatch",
+                    "loaded_patch_name": clean_label,
+                    "n_patch_vertices": int(len(orig_idx)),
+                }
+
+            # Full-hemisphere cut patch
+            self.clear_subpatch()
+            if n_def_mw > 0 and mw_kept > 0.85 * n_def_mw:
+                self.exclude_mwall = False
+                cut_mask = ~keep_mask
+            else:
+                self.exclude_mwall = True
+                cut_mask = (~keep_mask) & (~self._mwall_mask)
+
+            patch_cuts = self._extract_cuts_from_mask(
+                cut_mask, id_prefix="patch_cut", name_prefix="Patch Cut"
             )
-            self.cuts = []
-            self.patch_mode = "loaded"
-            self.patch_preset_id = None
-            self.patch_name = clean_label
-            self.patch_seed_coarse = None
-            self.patch_seed_fine = None
-            self.patch_radius_mm = None
-            self.patch_boundary_waypoints = []
-            self.patch_boundary_waypoints_fine = []
-            self.patch_boundary_path_coarse = border_c.copy()
-            self.patch_boundary_path_fine = border_f.copy()
-            self.patch_fence_to_mwall = False
-            self.patch_invert = False
-            self.apply_cuts_in_subpatch = False
-            self.patch_fine_mask = fine_m
-            self.patch_coarse_mask = coarse_m
-            self.patch_border_coarse = border_c
-            self.patch_border_fine = border_f
+            self.cuts = patch_cuts
             self.loaded_patch_name = clean_label
             self._last_flatten_cache = None
             self._last_fullres_cache = None
             self._cut_removed_since_flatten = True
-            return {
-                "cuts": self.get_cuts_payload(),
-                "mwall": self.get_mwall_payload(),
-                "patch": self.get_patch_payload(),
-                "cuts_source": "patch_subpatch",
-                "loaded_patch_name": clean_label,
-                "n_patch_vertices": int(len(orig_idx)),
-            }
-
-        # Full-hemisphere cut patch
-        self.clear_subpatch()
-        if n_def_mw > 0 and mw_kept > 0.85 * n_def_mw:
-            self.exclude_mwall = False
-            cut_mask = ~keep_mask
-        else:
-            self.exclude_mwall = True
-            cut_mask = (~keep_mask) & (~self._mwall_mask)
-
-        patch_cuts = self._extract_cuts_from_mask(
-            cut_mask, id_prefix="patch_cut", name_prefix="Patch Cut"
-        )
-        self.cuts = patch_cuts
-        self.loaded_patch_name = clean_label
-        self._last_flatten_cache = None
-        self._last_fullres_cache = None
-        self._cut_removed_since_flatten = True
+        finally:
+            self._suppress_undo = prev_sup
         return {
             "cuts": self.get_cuts_payload(),
             "mwall": self.get_mwall_payload(),
@@ -3171,58 +3484,69 @@ class RealtimeFlattenEngine:
         return False
 
     def load_default_cuts(
-        self, extra_dirs: list[str | Path] | None = None
+        self,
+        extra_dirs: list[str | Path] | None = None,
+        *,
+        record_undo: bool = False,
     ) -> dict[str, Any]:
-        """Load saved cuts JSON if available, else AutoFlatten template or patch cuts."""
+        """Start clean with AutoFlatten template cuts; fall back to existing patch/JSON only if sphere.reg is absent."""
         dirs = self._candidate_cut_search_dirs(extra_dirs)
+        prev_sup = self._suppress_undo
+        if not record_undo:
+            self._suppress_undo = True
+        try:
+            # 1. Standard AutoFlatten 5 template cuts via sphere.reg (clean ephemeral start)
+            if self._src_sphere is not None and self._trg_sphere is not None:
+                return {
+                    "cuts": self.load_template_cuts(),
+                    "cuts_source": "template",
+                }
 
-        # 1. Previously exported GUI cuts JSON
-        for d in dirs:
-            for jname in (
-                f"{self.hemi}.realtime_cuts.json",
-                f"{self.hemi}.autoflatten_cuts.json",
-            ):
-                jpath = d / jname
-                if not jpath.is_file():
+            # 2. Fallback when sphere.reg is absent: existing {hemi}.autoflatten.patch.3d
+            for d in dirs:
+                ppath = d / f"{self.hemi}.autoflatten.patch.3d"
+                if not ppath.is_file():
                     continue
                 try:
-                    st = jpath.stat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CUTS_JSON_BYTES:
-                        continue
-                    res = self.load_cuts_json_bytes(jpath.read_bytes(), label=jname)
+                    res = self.load_patch_file(ppath, label=ppath.name)
                 except Exception:
                     continue
                 if res.get("cuts"):
                     return {
                         "cuts": res["cuts"],
-                        "cuts_source": "saved_json",
+                        "cuts_source": "patch_file",
                     }
 
-        # 2. Standard AutoFlatten 5 template cuts via sphere.reg
-        if self._src_sphere is not None and self._trg_sphere is not None:
-            return {
-                "cuts": self.load_template_cuts(),
-                "cuts_source": "template",
-            }
-
-        # 3. Fallback: extract cut components from existing {hemi}.autoflatten.patch.3d
-        for d in dirs:
-            ppath = d / f"{self.hemi}.autoflatten.patch.3d"
-            if not ppath.is_file():
-                continue
-            try:
-                res = self.load_patch_file(ppath, label=ppath.name)
-            except Exception:
-                continue
-            if res.get("cuts"):
-                return {
-                    "cuts": res["cuts"],
-                    "cuts_source": "patch_file",
-                }
+            # 3. Final fallback: saved cuts JSON when neither sphere.reg nor patch exists
+            for d in dirs:
+                for jname in (
+                    f"{self.hemi}.autoflatten_cuts.json",
+                    f"{self.hemi}.realtime_cuts.json",
+                ):
+                    jpath = d / jname
+                    if not jpath.is_file():
+                        continue
+                    try:
+                        st = jpath.stat()
+                        if (
+                            not stat.S_ISREG(st.st_mode)
+                            or st.st_size > _MAX_CUTS_JSON_BYTES
+                        ):
+                            continue
+                        res = self.load_cuts_json_bytes(jpath.read_bytes(), label=jname)
+                    except Exception:
+                        continue
+                    if res.get("cuts"):
+                        return {
+                            "cuts": res["cuts"],
+                            "cuts_source": "saved_json",
+                        }
+        finally:
+            self._suppress_undo = prev_sup
 
         raise RuntimeError(
-            f"No saved cuts, {self.hemi}.autoflatten.patch.3d, or sphere.reg "
-            f"template cuts available for {self.subject}."
+            f"No sphere.reg template cuts, {self.hemi}.autoflatten.patch.3d, or saved "
+            f"cuts available for {self.subject}."
         )
 
     def add_geodesic_cut(
@@ -3245,6 +3569,7 @@ class RealtimeFlattenEngine:
             waypoints_fine=waypoints_fine,
         )
 
+        self._push_undo_snapshot()
         self._custom_cut_counter += 1
         cut_id = f"custom_{self._custom_cut_counter}"
         cut_name = name or f"Custom Cut {self._custom_cut_counter}"
@@ -3310,6 +3635,7 @@ class RealtimeFlattenEngine:
                     waypoints_fine=waypoints_fine,
                     prev_segments=prev_cut_segs,
                 )
+                self._push_undo_snapshot()
                 cut["fine_indices"] = fine_indices
                 cut["fine_path"] = fine_indices
                 cut["coarse_indices"] = coarse_indices
@@ -3337,6 +3663,7 @@ class RealtimeFlattenEngine:
             if cut["id"] == cut_id:
                 new_enabled = bool(enabled)
                 if cut["enabled"] != new_enabled:
+                    self._push_undo_snapshot()
                     self._last_flatten_cache = None
                 if cut["enabled"] and not new_enabled:
                     self._cut_removed_since_flatten = True
@@ -3354,6 +3681,7 @@ class RealtimeFlattenEngine:
     def delete_cut(self, cut_id: str) -> None:
         for idx, cut in enumerate(self.cuts):
             if cut["id"] == cut_id:
+                self._push_undo_snapshot()
                 if cut["enabled"]:
                     self._last_flatten_cache = None
                     self._cut_removed_since_flatten = True
@@ -3362,6 +3690,9 @@ class RealtimeFlattenEngine:
         raise KeyError(f"Cut not found: {cut_id!r}")
 
     def clear_cuts(self) -> None:
+        if not self.cuts:
+            return
+        self._push_undo_snapshot()
         if any(c["enabled"] for c in self.cuts):
             self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
@@ -3370,6 +3701,8 @@ class RealtimeFlattenEngine:
     def clear_subpatch(self) -> dict[str, Any]:
         """Reset active patch selection back to the full cortical hemisphere."""
         was_subpatch = self.patch_coarse_mask is not None
+        if was_subpatch:
+            self._push_undo_snapshot()
         self.patch_mode = "full"
         self.patch_preset_id = "full"
         self.patch_name = "Full Hemisphere"
@@ -3574,6 +3907,7 @@ class RealtimeFlattenEngine:
             )
         )
 
+        self._push_undo_snapshot()
         self.patch_mode = "preset" if validated_preset_id else "radius"
         self.patch_preset_id = validated_preset_id
         clean_name = str(name).strip()[:128] if name else ""
@@ -3749,6 +4083,7 @@ class RealtimeFlattenEngine:
             self._finalize_subpatch_masks(raw_keep)
         )
 
+        self._push_undo_snapshot()
         path_coarse = self._project_ordered_path_to_coarse(fence_arr)
         self.patch_mode = "boundary"
         self.patch_preset_id = None
@@ -3776,6 +4111,7 @@ class RealtimeFlattenEngine:
         """Toggle whether enabled cuts apply inside an active sub-patch."""
         new_val = bool(apply_cuts)
         if self.apply_cuts_in_subpatch != new_val:
+            self._push_undo_snapshot()
             self.apply_cuts_in_subpatch = new_val
             self._last_flatten_cache = None
             self._cut_removed_since_flatten = True
@@ -4092,18 +4428,77 @@ class RealtimeFlattenEngine:
             on_event(done_payload)
         return done_payload
 
+    def _export_prefix(self, suffix: str | None = None) -> tuple[str, str]:
+        """Return ``(prefix, clean_suffix)`` matching FreeSurfer/AutoFlatten naming."""
+        clean_suffix = sanitize_export_suffix(suffix)
+        if self.patch_coarse_mask is None:
+            prefix = f"{self.hemi}.autoflatten"
+        else:
+            if (
+                self.patch_preset_id
+                and str(self.patch_preset_id).lower() in _VALID_PATCH_PRESET_IDS
+            ):
+                patch_tag = str(self.patch_preset_id).lower()
+            else:
+                patch_tag = (
+                    re.sub(r"[^A-Za-z0-9_-]", "", str(self.patch_mode or "patch"))[:32]
+                    or "patch"
+                )
+            prefix = f"{self.hemi}.autoflatten.{patch_tag}"
+        if clean_suffix:
+            prefix = f"{prefix}.{clean_suffix}"
+        return prefix, clean_suffix
+
+    def list_export_filenames(
+        self,
+        suffix: str | None = None,
+        *,
+        include_flatmap: bool = False,
+        save_cuts_json: bool = False,
+    ) -> list[str]:
+        """Return basenames that an export call would write."""
+        prefix, _ = self._export_prefix(suffix)
+        names = [f"{prefix}.patch.3d"]
+        if include_flatmap:
+            names.append(f"{prefix}.flat.patch.3d")
+        if save_cuts_json:
+            names.append(f"{prefix}_cuts.json")
+        return names
+
+    def check_export_conflicts(
+        self,
+        out_dir: str,
+        suffix: str | None = None,
+        *,
+        include_flatmap: bool = False,
+        save_cuts_json: bool = False,
+    ) -> list[str]:
+        """Return list of target export basenames that already exist in ``out_dir``."""
+        out_path = Path(out_dir).resolve()
+        existing: list[str] = []
+        for fname in self.list_export_filenames(
+            suffix, include_flatmap=include_flatmap, save_cuts_json=save_cuts_json
+        ):
+            target = _safe_export_target(out_path, fname)
+            if target.exists():
+                existing.append(fname)
+        return existing
+
     def export_fullres_flatmap(
         self,
         out_dir: str,
         fast: bool = False,
         suffix: str | None = None,
+        save_cuts_json: bool = True,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        """Export native ``.patch.3d`` + cuts JSON and flatten full-res with RIGA."""
+        """Export native ``.patch.3d`` (+ optional cuts JSON) and flatten full-res with RIGA."""
         t_all = time.perf_counter()
         clean_suffix = sanitize_export_suffix(suffix)
-        exp = self.export_patch_and_cuts(out_dir, suffix=clean_suffix)
+        exp = self.export_patch_and_cuts(
+            out_dir, suffix=clean_suffix, save_cuts_json=save_cuts_json
+        )
         patch_path = str(exp["patch_path"])
         out_path = Path(out_dir).resolve()
         flat_name = (
@@ -4304,36 +4699,25 @@ class RealtimeFlattenEngine:
         }
 
     def export_patch_and_cuts(
-        self, out_dir: str, suffix: str | None = None
+        self,
+        out_dir: str,
+        suffix: str | None = None,
+        save_cuts_json: bool = True,
     ) -> dict[str, Any]:
-        """Export native-resolution FreeSurfer ``.patch.3d`` and coarse cuts JSON."""
-        clean_suffix = sanitize_export_suffix(suffix)
+        """Export native-resolution FreeSurfer ``.patch.3d`` and optional cuts JSON."""
+        prefix, clean_suffix = self._export_prefix(suffix)
         out_path = Path(out_dir).resolve()
         out_path.mkdir(parents=True, exist_ok=True)
 
-        if self.patch_coarse_mask is None:
-            prefix = f"{self.hemi}.realtime"
-        else:
-            if (
-                self.patch_preset_id
-                and str(self.patch_preset_id).lower() in _VALID_PATCH_PRESET_IDS
-            ):
-                patch_tag = str(self.patch_preset_id).lower()
-            else:
-                patch_tag = (
-                    re.sub(r"[^A-Za-z0-9_-]", "", str(self.patch_mode or "patch"))[:32]
-                    or "patch"
-                )
-            prefix = f"{self.hemi}.realtime.{patch_tag}"
-        if clean_suffix:
-            prefix = f"{prefix}.{clean_suffix}"
-
-        cuts_json_name = f"{prefix}_cuts.json"
         patch_name = f"{prefix}.patch.3d"
-        cuts_json_target = _safe_export_target(out_path, cuts_json_name)
         patch_target = _safe_export_target(out_path, patch_name)
-        cuts_json_path = str(cuts_json_target)
         patch_path = str(patch_target)
+        cuts_json_name: str | None = f"{prefix}_cuts.json" if save_cuts_json else None
+        cuts_json_path: str | None = (
+            str(_safe_export_target(out_path, cuts_json_name))
+            if cuts_json_name is not None
+            else None
+        )
 
         vertex_dict: dict[str, np.ndarray] = {}
         if self.exclude_mwall and len(self.mwall) > 0:
@@ -4390,52 +4774,55 @@ class RealtimeFlattenEngine:
                 os.unlink(tmp_patch_name)
             raise
 
-        cuts_export = {
-            "subject": self.subject,
-            "hemi": self.hemi,
-            "n_fine_verts": int(len(self.pts_inf)),
-            "n_coarse_verts": int(self.v_max),
-            "n_coarse_faces": int(self.f_max),
-            "mwall_excluded": bool(self.exclude_mwall),
-            "mwall_edited": bool(self._mwall_edited),
-            **(
-                {
-                    "mwall_fine_indices": self.mwall.astype(int).tolist(),
-                    "mwall_waypoints_fine": [int(x) for x in self.mwall_waypoints_fine],
-                }
-                if self._mwall_edited
-                else {}
-            ),
-            "patch": {
-                k: v
-                for k, v in self.get_patch_payload().items()
-                if k
-                not in (
-                    "coarse_mask",
-                    "border_coarse",
-                    "border_fine",
-                    "fine_mask_b64",
-                )
-            },
-            "cuts": [
-                {
-                    **self._serialize_cut(c),
-                    "fine_indices": [int(x) for x in c["fine_indices"]],
-                }
-                for c in self.cuts
-            ],
-        }
-        tmp_json_fd, tmp_json_name = tempfile.mkstemp(
-            dir=str(out_path), prefix=".af_tmp_", suffix=".json"
-        )
-        os.close(tmp_json_fd)
-        try:
-            save_json(tmp_json_name, cuts_export, indent=2)
-            os.replace(tmp_json_name, cuts_json_path)
-        except Exception:
-            if os.path.exists(tmp_json_name):
-                os.unlink(tmp_json_name)
-            raise
+        if save_cuts_json and cuts_json_path is not None:
+            cuts_export = {
+                "subject": self.subject,
+                "hemi": self.hemi,
+                "n_fine_verts": int(len(self.pts_inf)),
+                "n_coarse_verts": int(self.v_max),
+                "n_coarse_faces": int(self.f_max),
+                "mwall_excluded": bool(self.exclude_mwall),
+                "mwall_edited": bool(self._mwall_edited),
+                **(
+                    {
+                        "mwall_fine_indices": self.mwall.astype(int).tolist(),
+                        "mwall_waypoints_fine": [
+                            int(x) for x in self.mwall_waypoints_fine
+                        ],
+                    }
+                    if self._mwall_edited
+                    else {}
+                ),
+                "patch": {
+                    k: v
+                    for k, v in self.get_patch_payload().items()
+                    if k
+                    not in (
+                        "coarse_mask",
+                        "border_coarse",
+                        "border_fine",
+                        "fine_mask_b64",
+                    )
+                },
+                "cuts": [
+                    {
+                        **self._serialize_cut(c),
+                        "fine_indices": [int(x) for x in c["fine_indices"]],
+                    }
+                    for c in self.cuts
+                ],
+            }
+            tmp_json_fd, tmp_json_name = tempfile.mkstemp(
+                dir=str(out_path), prefix=".af_tmp_", suffix=".json"
+            )
+            os.close(tmp_json_fd)
+            try:
+                save_json(tmp_json_name, cuts_export, indent=2)
+                os.replace(tmp_json_name, cuts_json_path)
+            except Exception:
+                if os.path.exists(tmp_json_name):
+                    os.unlink(tmp_json_name)
+                raise
 
         return {
             "patch_path": patch_path,
