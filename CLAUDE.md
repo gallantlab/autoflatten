@@ -116,11 +116,11 @@ autoflatten/
   utils.py              # JSON I/O with NumPy handling
   viz.py                # Matplotlib-based visualization
 
-  gui/                  # Real-time interactive cut-and-flatten web GUI
+  gui/                  # Real-time interactive cut-and-flatten web GUI (JAX-free)
     __init__.py         # Exports: RealtimeFlattenEngine, make_app, run_gui_server
-    engine.py           # Coarse 8k/16k decimation, fixed-shape XLA solver, cuts, sub-patches, parcellations
+    engine.py           # Coarse 8k/16k decimation, RIGA solver, cuts, sub-patches, parcellations
     server.py           # Tornado HTTP + WebSocket streaming server (autoflatten edit / autoflatten gui)
-    static/index.html   # Dual WebGL1 3D + Canvas2D studio (Simple & Advanced modes)
+    static/index.html   # WebGL2 (with WebGL1 fallback) 3D + 2D full-res UV lift studio (Simple & Advanced modes)
 
   flatten/              # JAX-accelerated flattening algorithm
     __init__.py         # Exports: SurfaceFlattener, FlattenConfig, etc.
@@ -143,11 +143,12 @@ autoflatten/
 
 ### Pipeline Flow
 
-The CLI supports three modes:
+The CLI supports four main modes:
 
 1. **Full Pipeline** (`autoflatten /path/to/subject`): Projection + Flattening
 2. **Projection Only** (`autoflatten project /path/to/subject`): Creates patch file
 3. **Flatten Only** (`autoflatten flatten PATCH_FILE`): Flattens existing patch
+4. **Interactive Editor** (`autoflatten edit /path/to/subject` / `cmd_edit()`): Browser-based real-time RIGA cut editor and flattener
 
 #### Projection Phase
 

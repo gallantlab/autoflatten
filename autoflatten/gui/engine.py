@@ -21,6 +21,7 @@ import re
 import stat
 import struct
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -193,6 +194,31 @@ _WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
     }
 )
 _VALID_PATCH_PRESET_IDS: frozenset[str] = frozenset(p["id"] for p in PATCH_PRESETS)
+_RESERVED_CUT_IDS: frozenset[str] = frozenset(
+    {"mwall", "subpatch_excluded", "_hole_fill", "_disconnected_trim"}
+)
+_CUSTOM_CUT_ID_RE = re.compile(r"^custom_(\d+)$")
+_UMASK_LOCK = threading.Lock()
+
+
+def _apply_export_permissions(tmp_path: str | Path, target_path: str | Path) -> None:
+    """Apply umask-respecting or existing-target permissions to an atomic temp file."""
+    target = Path(target_path)
+    mode: int | None = None
+    try:
+        if target.exists() and not target.is_symlink():
+            mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = None
+    if mode is None:
+        with _UMASK_LOCK:
+            cur_umask = os.umask(0o022)
+            os.umask(cur_umask)
+        mode = 0o666 & ~cur_umask
+    try:
+        os.chmod(tmp_path, mode)
+    except OSError:
+        pass
 
 
 def sanitize_export_suffix(raw_suffix: str | None) -> str:
@@ -497,7 +523,30 @@ def _compute_flip_stats(
 
 
 class RealtimeFlattenEngine:
-    """Stateful real-time cortical flattening engine powered by RIGA."""
+    """Stateful real-time cortical flattening engine powered by RIGA.
+
+    Parameters
+    ----------
+    subject_dir : str
+        Path to the FreeSurfer subject directory containing ``surf/``.
+    hemi : {'lh', 'rh'}, default='lh'
+        Hemisphere to load.
+    subjects_dir : str, optional
+        FreeSurfer ``SUBJECTS_DIR`` containing ``fsaverage`` (defaults to
+        ``Path(subject_dir).parent``).
+    target_coarse_faces : int, default=16000
+        Target face count for the interactive coarse solver mesh (e.g. ``16000``
+        for 8k vertices or ``32000`` for 16k vertices).
+    template_path : str, optional
+        Path to a custom JSON cut template file (defaults to built-in
+        ``fsaverage`` template).
+    parcellation : str, optional
+        FreeSurfer parcellation name (e.g. ``'aparc'``) or ``.annot`` file path
+        to preload at startup.
+    patch_path : str, optional
+        Existing ``.patch.3d`` or ``_cuts.json`` file to preload instead of
+        default template cuts.
+    """
 
     def __init__(
         self,
@@ -513,6 +562,7 @@ class RealtimeFlattenEngine:
             raise ValueError(f"hemi must be 'lh' or 'rh', got {hemi!r}")
 
         t0 = time.perf_counter()
+        self._read_lock = threading.Lock()
         self.subject_dir = Path(subject_dir).resolve()
         if not self.subject_dir.exists():
             raise FileNotFoundError(f"Subject directory not found: {self.subject_dir}")
@@ -957,86 +1007,102 @@ class RealtimeFlattenEngine:
         )
         old_parc_id = self.active_parcellation_id
         old_parc_enabled = self.parcellation_enabled
+        old_tf = self.target_coarse_faces
+        rollback_snap = self._snapshot_edit_state()
 
-        self._activate_coarse_level(tf)
-        self.last_uv = None
-        self._last_sub_to_base = None
-        self._last_flatten_cache = None
-        self._cut_removed_since_flatten = True
-        self._parcellation_cache.clear()
-        self._refresh_mwall_loop_and_waypoints(
-            waypoints_fine=(
-                list(self.mwall_waypoints_fine)
-                if len(self.mwall_waypoints_fine) >= 3
-                else None
-            ),
-            loop_fine=(
-                self.mwall_loop_fine if len(self.mwall_loop_fine) >= 3 else None
-            ),
-        )
-
-        if self.patch_fine_mask is not None:
-            if old_seed_fine is not None:
-                self.patch_seed_fine = old_seed_fine
-                self.patch_seed_coarse = int(self.fine_to_coarse_idx[old_seed_fine])
-            if old_bnd_fine:
-                self.patch_boundary_waypoints_fine = list(old_bnd_fine)
-                self.patch_boundary_waypoints = [
-                    int(self.fine_to_coarse_idx[f]) for f in old_bnd_fine
-                ]
-            fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
-                self.patch_fine_mask,
-                seed_fine=old_seed_fine,
-                seed_coarse=self.patch_seed_coarse,
-            )
-            self.patch_fine_mask = fine_m
-            self.patch_coarse_mask = coarse_m
-            self.patch_border_coarse = border_c
-            self.patch_border_fine = border_f
-            if self.patch_boundary_path_coarse.size > 0 and len(border_f) > 0:
-                self.patch_boundary_path_coarse = border_c.copy()
-
-        for cut, fine_wps in zip(self.cuts, saved_cut_wps_fine):
-            rerouted = False
-            if (cut["source"] == "custom" or cut.get("edited")) and len(fine_wps) >= 2:
-                try:
-                    (
-                        wp_clean,
-                        wp_fine_clean,
-                        fine_idx,
-                        coarse_idx,
-                        _,
-                    ) = self._route_fine_waypoints(
-                        waypoints_fine=fine_wps,
-                        snap_to_mwall=bool(cut.get("snap_to_mwall", False)),
-                    )
-                    cut["waypoints_coarse"] = wp_clean
-                    cut["waypoints_fine"] = wp_fine_clean
-                    cut["fine_indices"] = fine_idx
-                    cut["fine_path"] = fine_idx
-                    cut["coarse_indices"] = coarse_idx
-                    rerouted = True
-                except ValueError:
-                    rerouted = False
-            if not rerouted:
-                coarse_raw = self._project_unordered_cut_to_coarse(cut["fine_indices"])
-                coarse_verts, wps, snap_mw = (
-                    self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+        try:
+            with self._read_lock:
+                self._activate_coarse_level(tf)
+                self.last_uv = None
+                self._last_sub_to_base = None
+                self._last_flatten_cache = None
+                self._cut_removed_since_flatten = True
+                self._parcellation_cache.clear()
+                self._refresh_mwall_loop_and_waypoints(
+                    waypoints_fine=(
+                        list(self.mwall_waypoints_fine)
+                        if len(self.mwall_waypoints_fine) >= 3
+                        else None
+                    ),
+                    loop_fine=(
+                        self.mwall_loop_fine if len(self.mwall_loop_fine) >= 3 else None
+                    ),
                 )
-                cut["coarse_indices"] = coarse_verts
-                cut["waypoints_coarse"] = wps
-                if "fine_path" not in cut or "waypoints_fine" not in cut:
-                    f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
-                        cut["fine_indices"]
-                    )
-                    cut["fine_path"] = f_spine
-                    cut["waypoints_fine"] = f_wps
-                if not cut.get("edited") and cut["source"] != "custom":
-                    cut["snap_to_mwall"] = snap_mw
 
-        if old_parc_id is not None:
-            self.load_parcellation(old_parc_id)
-            self.parcellation_enabled = old_parc_enabled
+            if self.patch_fine_mask is not None:
+                if old_seed_fine is not None:
+                    self.patch_seed_fine = old_seed_fine
+                    self.patch_seed_coarse = int(self.fine_to_coarse_idx[old_seed_fine])
+                if old_bnd_fine:
+                    self.patch_boundary_waypoints_fine = list(old_bnd_fine)
+                    self.patch_boundary_waypoints = [
+                        int(self.fine_to_coarse_idx[f]) for f in old_bnd_fine
+                    ]
+                fine_m, coarse_m, border_c, border_f = self._finalize_subpatch_masks(
+                    self.patch_fine_mask,
+                    seed_fine=old_seed_fine,
+                    seed_coarse=self.patch_seed_coarse,
+                )
+                self.patch_fine_mask = fine_m
+                self.patch_coarse_mask = coarse_m
+                self.patch_border_coarse = border_c
+                self.patch_border_fine = border_f
+                if self.patch_boundary_path_coarse.size > 0 and len(border_f) > 0:
+                    self.patch_boundary_path_coarse = border_c.copy()
+
+            for cut, fine_wps in zip(self.cuts, saved_cut_wps_fine):
+                rerouted = False
+                if (cut["source"] == "custom" or cut.get("edited")) and len(fine_wps) >= 2:
+                    try:
+                        (
+                            wp_clean,
+                            wp_fine_clean,
+                            fine_idx,
+                            coarse_idx,
+                            _,
+                        ) = self._route_fine_waypoints(
+                            waypoints_fine=fine_wps,
+                            snap_to_mwall=bool(cut.get("snap_to_mwall", False)),
+                        )
+                        cut["waypoints_coarse"] = wp_clean
+                        cut["waypoints_fine"] = wp_fine_clean
+                        cut["fine_indices"] = fine_idx
+                        cut["fine_path"] = fine_idx
+                        cut["coarse_indices"] = coarse_idx
+                        rerouted = True
+                    except ValueError:
+                        rerouted = False
+                if not rerouted:
+                    coarse_raw = self._project_unordered_cut_to_coarse(cut["fine_indices"])
+                    coarse_verts, wps, snap_mw = (
+                        self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+                    )
+                    cut["coarse_indices"] = coarse_verts
+                    cut["waypoints_coarse"] = wps
+                    if "fine_path" not in cut or "waypoints_fine" not in cut:
+                        f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
+                            cut["fine_indices"]
+                        )
+                        cut["fine_path"] = f_spine
+                        cut["waypoints_fine"] = f_wps
+                    if not cut.get("edited") and cut["source"] != "custom":
+                        cut["snap_to_mwall"] = snap_mw
+
+            if old_parc_id is not None:
+                self.load_parcellation(old_parc_id)
+                self.parcellation_enabled = old_parc_enabled
+        except Exception:
+            with self._read_lock:
+                self._activate_coarse_level(old_tf)
+                self._parcellation_cache.clear()
+            self._restore_edit_state(rollback_snap)
+            if old_parc_id is not None:
+                try:
+                    self.load_parcellation(old_parc_id)
+                    self.parcellation_enabled = old_parc_enabled
+                except Exception:
+                    pass
+            raise
 
         switch_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -1072,16 +1138,22 @@ class RealtimeFlattenEngine:
             self._trg_sphere = np.asarray(trg_s, dtype=np.float64)
 
             tpl = load_json(self.template_path)
-            mwall_key = f"{self.hemi}_mwall"
-            mapped = map_cuts_to_subject(
-                {"mwall": tpl[mwall_key]},
-                self.subject,
-                self.hemi,
-                subjects_dir=str(self.subjects_dir),
-                src_sphere=self._src_sphere,
-                trg_sphere=self._trg_sphere,
-            )
-            return np.asarray(mapped["mwall"], dtype=np.int64)
+            mwall_key: str | None = None
+            for cand_key in (f"{self.hemi}_mwall", f"{self.hemi}_excluded"):
+                if cand_key in tpl and len(tpl[cand_key]) > 0:
+                    mwall_key = cand_key
+                    break
+            if mwall_key is not None:
+                mapped = map_cuts_to_subject(
+                    {"mwall": tpl[mwall_key]},
+                    self.subject,
+                    self.hemi,
+                    subjects_dir=str(self.subjects_dir),
+                    src_sphere=self._src_sphere,
+                    trg_sphere=self._trg_sphere,
+                )
+                return np.asarray(mapped["mwall"], dtype=np.int64)
+            return np.array([], dtype=np.int64)
 
         mwall_label = self.subject_dir / "label" / f"{self.hemi}.Medial_wall.label"
         if mwall_label.exists():
@@ -1110,32 +1182,50 @@ class RealtimeFlattenEngine:
             verbose=False,
         )
 
+    def get_health_summary(self) -> dict[str, Any]:
+        """Return a fast lock-safe health metadata summary without taking the job lock."""
+        with self._read_lock:
+            return {
+                "hemi": self.hemi,
+                "solver": "riga",
+                "n_fine_verts": int(len(self.pts_inf)),
+                "n_fine_faces": int(len(self.polys)),
+                "n_coarse_verts": int(self.v_max),
+                "n_coarse_faces": int(self.f_max),
+                "resolution_id": self._current_resolution_id(),
+                "n_cuts": len(self.cuts),
+                "parcellation": self.active_parcellation_id,
+                "parcellation_enabled": bool(self.parcellation_enabled),
+                "loaded_patch_name": self.loaded_patch_name,
+            }
+
     def pack_fine_mesh_binary(self) -> bytes:
         """Pack native full-resolution 3D surface geometry and index maps into binary."""
-        n_fine = int(len(self.pts_inf))
-        n_faces = int(len(self.polys))
-        n_coarse = int(self.v_max)
-        n_mw_border = int(len(self.mwall_border_fine))
-        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+        with self._read_lock:
+            n_fine = int(len(self.pts_inf))
+            n_faces = int(len(self.polys))
+            n_coarse = int(self.v_max)
+            n_mw_border = int(len(self.mwall_border_fine))
+            hemi_code = 0 if self.hemi.lower().startswith("l") else 1
 
-        header = struct.pack(
-            "<4s7I",
-            b"AFM1",
-            n_fine,
-            n_faces,
-            n_coarse,
-            n_mw_border,
-            hemi_code,
-            0,
-            0,
-        )
-        verts_f32 = np.ascontiguousarray(self.pts_inf - self.inf_center, dtype="<f4")
-        faces_u32 = np.ascontiguousarray(self.polys, dtype="<u4")
-        curv_f32 = np.ascontiguousarray(self.curv, dtype="<f4")
-        f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
-        c2f_i32 = np.ascontiguousarray(self.coarse_to_full_idx, dtype="<i4")
-        mwb_u32 = np.ascontiguousarray(self.mwall_border_fine, dtype="<u4")
-        mwm_u8 = np.ascontiguousarray(self._mwall_mask, dtype=np.uint8)
+            header = struct.pack(
+                "<4s7I",
+                b"AFM1",
+                n_fine,
+                n_faces,
+                n_coarse,
+                n_mw_border,
+                hemi_code,
+                0,
+                0,
+            )
+            verts_f32 = np.ascontiguousarray(self.pts_inf - self.inf_center, dtype="<f4")
+            faces_u32 = np.ascontiguousarray(self.polys, dtype="<u4")
+            curv_f32 = np.ascontiguousarray(self.curv, dtype="<f4")
+            f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
+            c2f_i32 = np.ascontiguousarray(self.coarse_to_full_idx, dtype="<i4")
+            mwb_u32 = np.ascontiguousarray(self.mwall_border_fine, dtype="<u4")
+            mwm_u8 = np.ascontiguousarray(self._mwall_mask, dtype=np.uint8)
 
         return b"".join(
             [
@@ -1152,31 +1242,33 @@ class RealtimeFlattenEngine:
 
     def pack_bary_map_binary(self) -> bytes:
         """Pack fine-to-coarse barycentric UV-lift map into compact binary (``AFB1``)."""
-        n_fine = int(len(self.bary_face_idx))
-        n_coarse_faces = int(self.f_max)
-        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
-        header = struct.pack(
-            "<4s3I",
-            b"AFB1",
-            n_fine,
-            n_coarse_faces,
-            hemi_code,
-        )
-        fi_u32 = np.ascontiguousarray(self.bary_face_idx, dtype="<u4")
-        w0_f32 = np.ascontiguousarray(self.bary_weights[:, 0], dtype="<f4")
-        w1_f32 = np.ascontiguousarray(self.bary_weights[:, 1], dtype="<f4")
+        with self._read_lock:
+            n_fine = int(len(self.bary_face_idx))
+            n_coarse_faces = int(self.f_max)
+            hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+            header = struct.pack(
+                "<4s3I",
+                b"AFB1",
+                n_fine,
+                n_coarse_faces,
+                hemi_code,
+            )
+            fi_u32 = np.ascontiguousarray(self.bary_face_idx, dtype="<u4")
+            w0_f32 = np.ascontiguousarray(self.bary_weights[:, 0], dtype="<f4")
+            w1_f32 = np.ascontiguousarray(self.bary_weights[:, 1], dtype="<f4")
         return b"".join([header, fi_u32.tobytes(), w0_f32.tobytes(), w1_f32.tobytes()])
 
     def pack_fullres_flatmap_binary(self) -> bytes | None:
         """Pack latest native full-resolution RIGA flatmap into binary (``AFF1``)."""
-        cache = self._last_fullres_cache
-        if cache is None:
-            return None
-        uv_arr = np.ascontiguousarray(cache["uv"], dtype="<f4")
-        faces_arr = np.ascontiguousarray(cache["faces"], dtype="<u4")
-        orig_arr = np.ascontiguousarray(cache["orig_indices"], dtype="<u4")
-        dist_arr = np.ascontiguousarray(cache["vertex_distortion_pct"], dtype="<f4")
-        hemi_code = 0 if self.hemi.lower().startswith("l") else 1
+        with self._read_lock:
+            cache = self._last_fullres_cache
+            if cache is None:
+                return None
+            uv_arr = np.ascontiguousarray(cache["uv"], dtype="<f4")
+            faces_arr = np.ascontiguousarray(cache["faces"], dtype="<u4")
+            orig_arr = np.ascontiguousarray(cache["orig_indices"], dtype="<u4")
+            dist_arr = np.ascontiguousarray(cache["vertex_distortion_pct"], dtype="<f4")
+            hemi_code = 0 if self.hemi.lower().startswith("l") else 1
         header = struct.pack(
             "<4s4I",
             b"AFF1",
@@ -2441,11 +2533,17 @@ class RealtimeFlattenEngine:
                 "patch": self.get_patch_payload(),
                 **self.get_history_payload(),
             }
-        self._redo_stack.append(self._snapshot_edit_state())
+        cur_snap = self._snapshot_edit_state()
+        prev = self._undo_stack[-1]
+        try:
+            self._restore_edit_state(prev)
+        except Exception:
+            self._restore_edit_state(cur_snap)
+            raise
+        self._undo_stack.pop()
+        self._redo_stack.append(cur_snap)
         if len(self._redo_stack) > _MAX_UNDO_HISTORY:
             self._redo_stack.pop(0)
-        prev = self._undo_stack.pop()
-        self._restore_edit_state(prev)
         return {
             "changed": True,
             "cuts": self.get_cuts_payload(),
@@ -2465,11 +2563,17 @@ class RealtimeFlattenEngine:
                 "patch": self.get_patch_payload(),
                 **self.get_history_payload(),
             }
-        self._undo_stack.append(self._snapshot_edit_state())
+        cur_snap = self._snapshot_edit_state()
+        nxt = self._redo_stack[-1]
+        try:
+            self._restore_edit_state(nxt)
+        except Exception:
+            self._restore_edit_state(cur_snap)
+            raise
+        self._redo_stack.pop()
+        self._undo_stack.append(cur_snap)
         if len(self._undo_stack) > _MAX_UNDO_HISTORY:
             self._undo_stack.pop(0)
-        nxt = self._redo_stack.pop()
-        self._restore_edit_state(nxt)
         return {
             "changed": True,
             "cuts": self.get_cuts_payload(),
@@ -2518,7 +2622,7 @@ class RealtimeFlattenEngine:
         """Toggle whether the FreeSurfer medial wall is excluded or included."""
         new_val = bool(excluded)
         if self.exclude_mwall != new_val:
-            self._push_undo_snapshot()
+            rollback_snap = self._snapshot_edit_state()
             prev_sup = self._suppress_undo
             self._suppress_undo = True
             try:
@@ -2531,25 +2635,42 @@ class RealtimeFlattenEngine:
                         self.patch_preset_id,
                         radius_mm=self.patch_radius_mm,
                     )
-                elif self.patch_mode == "radius" and self.patch_seed_coarse is not None:
+                elif self.patch_mode == "radius" and (
+                    self.patch_seed_fine is not None
+                    or self.patch_seed_coarse is not None
+                ):
                     self.set_subpatch_geodesic(
                         seed_coarse=self.patch_seed_coarse,
+                        seed_fine=self.patch_seed_fine,
                         radius_mm=self.patch_radius_mm or 55.0,
                         preset_id=self.patch_preset_id,
                         name=self.patch_name,
                     )
-                elif (
-                    self.patch_mode == "boundary"
-                    and len(self.patch_boundary_waypoints) >= 3
+                elif self.patch_mode == "boundary" and (
+                    len(self.patch_boundary_waypoints_fine) >= 2
+                    or len(self.patch_boundary_waypoints) >= 2
                 ):
                     self.set_subpatch_boundary(
                         waypoints_coarse=self.patch_boundary_waypoints,
+                        waypoints_fine=(
+                            self.patch_boundary_waypoints_fine
+                            if len(self.patch_boundary_waypoints_fine) >= 2
+                            else None
+                        ),
                         fence_to_mwall=self.patch_fence_to_mwall,
                         invert=self.patch_invert,
                         name=self.patch_name,
                     )
+            except Exception:
+                self._restore_edit_state(rollback_snap)
+                raise
             finally:
                 self._suppress_undo = prev_sup
+            if not self._suppress_undo:
+                self._undo_stack.append(rollback_snap)
+                if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+                    self._undo_stack.pop(0)
+                self._redo_stack.clear()
         return {"mwall": self.get_mwall_payload(), "patch": self.get_patch_payload()}
 
     def get_patch_payload(self) -> dict[str, Any]:
@@ -2955,29 +3076,54 @@ class RealtimeFlattenEngine:
 
             tpl = load_json(self.template_path)
             prefix = f"{self.hemi}_"
+            solid_suffixes = {"mwall", "excluded"}
+            ordered_specs: list[tuple[str, str, str]] = [
+                (key, display_name, color)
+                for key, display_name, color in TEMPLATE_CUT_SPECS
+                if f"{prefix}{key}" in tpl
+            ]
+            known_keys = {key for key, _, _ in ordered_specs}
+            extra_idx = 0
+            for raw_k in tpl:
+                if not isinstance(raw_k, str) or not raw_k.startswith(prefix):
+                    continue
+                suffix = raw_k[len(prefix) :]
+                if not suffix or suffix in solid_suffixes or suffix in known_keys:
+                    continue
+                disp = suffix.replace("_", " ").replace("-", " ").title()
+                col = CUSTOM_CUT_COLORS[extra_idx % len(CUSTOM_CUT_COLORS)]
+                extra_idx += 1
+                ordered_specs.append((suffix, disp, col))
             vdict = {
                 key: np.asarray(tpl[f"{prefix}{key}"], dtype=np.int64)
-                for key, _, _ in TEMPLATE_CUT_SPECS
-                if f"{prefix}{key}" in tpl
+                for key, _, _ in ordered_specs
             }
 
-            mapped = map_cuts_to_subject(
-                vdict,
-                self.subject,
-                self.hemi,
-                subjects_dir=str(self.subjects_dir),
-                src_sphere=self._src_sphere,
-                trg_sphere=self._trg_sphere,
+            mapped = (
+                map_cuts_to_subject(
+                    vdict,
+                    self.subject,
+                    self.hemi,
+                    subjects_dir=str(self.subjects_dir),
+                    src_sphere=self._src_sphere,
+                    trg_sphere=self._trg_sphere,
+                )
+                if vdict
+                else {}
             )
-            fixed = ensure_continuous_cuts(
-                mapped,
-                self.subject,
-                self.hemi,
-                solid_keys={"mwall", "excluded"},
-                subjects_dir=str(self.subjects_dir),
-                pts_inflated=self.pts_inf,
-                polys=self.polys,
-                pts_fiducial=self.pts_fid,
+            fixed = (
+                ensure_continuous_cuts(
+                    mapped,
+                    self.subject,
+                    self.hemi,
+                    solid_keys={"mwall", "excluded"},
+                    subjects_dir=str(self.subjects_dir),
+                    pts_inflated=self.pts_inf,
+                    polys=self.polys,
+                    pts_fiducial=self.pts_fid,
+                )
+                if mapped
+                else {}
             )
 
             had_enabled_template = any(
@@ -2986,9 +3132,9 @@ class RealtimeFlattenEngine:
             if had_enabled_template:
                 self._cut_removed_since_flatten = True
 
-            custom_cuts = [c for c in self.cuts if c["source"] != "template"]
+            custom_cuts = [c for c in self.cuts if c["source"] == "custom"]
             template_cuts: list[dict[str, Any]] = []
-            for key, display_name, color in TEMPLATE_CUT_SPECS:
+            for key, display_name, color in ordered_specs:
                 fine_verts = np.asarray(fixed.get(key, []), dtype=np.int64)
                 coarse_raw = self._project_unordered_cut_to_coarse(fine_verts)
                 coarse_verts, waypoints, snap_mw = (
@@ -3212,82 +3358,11 @@ class RealtimeFlattenEngine:
             raise ValueError("Cuts JSON missing 'cuts' list.")
 
         clean_label = Path(str(label or "cuts.json")).name[:96]
-        restored: list[dict[str, Any]] = []
-        for idx_c, raw_c in enumerate(raw_cuts[:128]):
-            if not isinstance(raw_c, dict):
-                continue
-            raw_fi = raw_c.get("fine_indices", [])
-            if not isinstance(raw_fi, list) or len(raw_fi) == 0:
-                continue
-            try:
-                f_idx = np.asarray(raw_fi, dtype=np.int64)
-            except (TypeError, ValueError):
-                continue
-            if f_idx.ndim != 1 or len(f_idx) == 0 or np.any((f_idx < 0) | (f_idx >= n_fine)):
-                continue
-            coarse_raw = self._project_unordered_cut_to_coarse(f_idx)
-            coarse_verts, wps, snap_mw = (
-                self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
-            )
-            raw_f_path = raw_c.get("fine_path")
-            raw_f_wps = raw_c.get("waypoints_fine")
-            use_saved_spine = False
-            if (
-                isinstance(raw_f_path, list)
-                and 2 <= len(raw_f_path) <= n_fine
-                and isinstance(raw_f_wps, list)
-                and 2 <= len(raw_f_wps) <= 256
-            ):
-                try:
-                    f_spine_cand = np.asarray(raw_f_path, dtype=np.int64)
-                    f_wps_cand = [int(x) for x in raw_f_wps]
-                    if (
-                        f_spine_cand.ndim == 1
-                        and np.all((f_spine_cand >= 0) & (f_spine_cand < n_fine))
-                        and all(0 <= w < n_fine for w in f_wps_cand)
-                    ):
-                        f_spine = f_spine_cand
-                        f_wps = f_wps_cand
-                        use_saved_spine = True
-                except (TypeError, ValueError):
-                    use_saved_spine = False
-            if not use_saved_spine:
-                f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(f_idx)
-
-            raw_cid = str(raw_c.get("id") or f"saved_{idx_c + 1}").strip()[:64]
-            cid = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_cid) or f"saved_{idx_c + 1}"
-            cname = str(raw_c.get("name") or cid).strip()[:96] or cid
-            raw_color = str(raw_c.get("color") or "").strip()
-            color = (
-                raw_color
-                if _HEX_COLOR_RE.match(raw_color)
-                else CUSTOM_CUT_COLORS[idx_c % len(CUSTOM_CUT_COLORS)]
-            )
-            raw_src = str(raw_c.get("source") or "saved").strip()[:32]
-            source = raw_src if raw_src in ("template", "custom", "patch", "saved") else "saved"
-            restored.append(
-                {
-                    "id": cid,
-                    "name": cname,
-                    "color": color,
-                    "enabled": bool(raw_c.get("enabled", True)),
-                    "source": source,
-                    "fine_indices": f_idx,
-                    "fine_path": f_spine,
-                    "coarse_indices": coarse_verts,
-                    "waypoints_coarse": wps,
-                    "waypoints_fine": f_wps,
-                    "snap_to_mwall": bool(raw_c.get("snap_to_mwall", snap_mw)),
-                }
-            )
-
-        if not restored and len(raw_cuts) > 0:
-            raise ValueError("Cuts JSON contained no valid cuts for this hemisphere.")
-
-        self._push_undo_snapshot()
+        rollback_snap = self._snapshot_edit_state()
         prev_sup = self._suppress_undo
         self._suppress_undo = True
         try:
+            # Apply saved medial wall & exclusion FIRST so cut projections/snapping match it
             if (
                 saved.get("mwall_edited")
                 and isinstance(saved.get("mwall_fine_indices"), list)
@@ -3310,14 +3385,191 @@ class RealtimeFlattenEngine:
 
             if "mwall_excluded" in saved:
                 self.exclude_mwall = bool(saved["mwall_excluded"])
+
+            restored: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            max_custom_num = self._custom_cut_counter
+            for idx_c, raw_c in enumerate(raw_cuts[:128]):
+                if not isinstance(raw_c, dict):
+                    continue
+                raw_fi = raw_c.get("fine_indices", [])
+                if not isinstance(raw_fi, list) or len(raw_fi) == 0:
+                    continue
+                try:
+                    f_idx = np.asarray(raw_fi, dtype=np.int64)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    f_idx.ndim != 1
+                    or len(f_idx) == 0
+                    or np.any((f_idx < 0) | (f_idx >= n_fine))
+                ):
+                    continue
+                coarse_raw = self._project_unordered_cut_to_coarse(f_idx)
+                coarse_verts, wps, snap_mw = (
+                    self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
+                )
+                raw_f_path = raw_c.get("fine_path")
+                raw_f_wps = raw_c.get("waypoints_fine")
+                use_saved_spine = False
+                if (
+                    isinstance(raw_f_path, list)
+                    and 2 <= len(raw_f_path) <= n_fine
+                    and isinstance(raw_f_wps, list)
+                    and 2 <= len(raw_f_wps) <= 256
+                ):
+                    try:
+                        f_spine_cand = np.asarray(raw_f_path, dtype=np.int64)
+                        f_wps_cand = [int(x) for x in raw_f_wps]
+                        if (
+                            f_spine_cand.ndim == 1
+                            and np.all((f_spine_cand >= 0) & (f_spine_cand < n_fine))
+                            and all(0 <= w < n_fine for w in f_wps_cand)
+                        ):
+                            f_spine = f_spine_cand
+                            f_wps = f_wps_cand
+                            use_saved_spine = True
+                    except (TypeError, ValueError):
+                        use_saved_spine = False
+                if not use_saved_spine:
+                    f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
+                        f_idx
+                    )
+
+                raw_cid = str(raw_c.get("id") or f"saved_{idx_c + 1}").strip()[:64]
+                cid = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_cid) or f"saved_{idx_c + 1}"
+                if cid in _RESERVED_CUT_IDS:
+                    cid = f"saved_{cid}"
+                base_cid = cid
+                dup_i = 2
+                while cid in seen_ids:
+                    cid = f"{base_cid}_{dup_i}"
+                    dup_i += 1
+                seen_ids.add(cid)
+                m_cust = _CUSTOM_CUT_ID_RE.match(cid)
+                if m_cust:
+                    max_custom_num = max(max_custom_num, int(m_cust.group(1)))
+
+                cname = str(raw_c.get("name") or cid).strip()[:96] or cid
+                raw_color = str(raw_c.get("color") or "").strip()
+                color = (
+                    raw_color
+                    if _HEX_COLOR_RE.match(raw_color)
+                    else CUSTOM_CUT_COLORS[idx_c % len(CUSTOM_CUT_COLORS)]
+                )
+                raw_src = str(raw_c.get("source") or "saved").strip()[:32]
+                source = (
+                    raw_src
+                    if raw_src in ("template", "custom", "patch", "saved")
+                    else "saved"
+                )
+                restored.append(
+                    {
+                        "id": cid,
+                        "name": cname,
+                        "color": color,
+                        "enabled": bool(raw_c.get("enabled", True)),
+                        "source": source,
+                        "fine_indices": f_idx,
+                        "fine_path": f_spine,
+                        "coarse_indices": coarse_verts,
+                        "waypoints_coarse": wps,
+                        "waypoints_fine": f_wps,
+                        "snap_to_mwall": bool(raw_c.get("snap_to_mwall", snap_mw)),
+                    }
+                )
+
+            if not restored and len(raw_cuts) > 0:
+                raise ValueError(
+                    "Cuts JSON contained no valid cuts for this hemisphere."
+                )
+
+            # Restore saved sub-patch configuration if present
+            saved_patch = saved.get("patch")
             self.clear_subpatch()
+            if isinstance(saved_patch, dict) and saved_patch.get("is_subpatch"):
+                p_mode = str(saved_patch.get("mode") or "full").strip().lower()
+                p_apply_cuts = bool(saved_patch.get("apply_cuts", False))
+                p_name = str(saved_patch.get("name") or "").strip()[:96] or None
+                if (
+                    p_mode == "preset"
+                    and saved_patch.get("preset_id") in _VALID_PATCH_PRESET_IDS
+                ):
+                    rad = saved_patch.get("radius_mm")
+                    rad_val = (
+                        float(rad)
+                        if isinstance(rad, (int, float)) and math.isfinite(float(rad))
+                        else None
+                    )
+                    self.set_subpatch_preset(
+                        str(saved_patch["preset_id"]),
+                        radius_mm=rad_val,
+                        apply_cuts=p_apply_cuts,
+                    )
+                elif p_mode == "radius" and (
+                    saved_patch.get("seed_fine") is not None
+                    or saved_patch.get("seed_coarse") is not None
+                ):
+                    rad = saved_patch.get("radius_mm", 55.0)
+                    rad_val = (
+                        float(rad)
+                        if isinstance(rad, (int, float)) and math.isfinite(float(rad))
+                        else 55.0
+                    )
+                    sf = saved_patch.get("seed_fine")
+                    sc = saved_patch.get("seed_coarse")
+                    self.set_subpatch_geodesic(
+                        seed_fine=int(sf) if sf is not None else None,
+                        seed_coarse=int(sc) if sc is not None else None,
+                        radius_mm=rad_val,
+                        preset_id=saved_patch.get("preset_id"),
+                        name=p_name,
+                        apply_cuts=p_apply_cuts,
+                    )
+                elif p_mode == "boundary" and (
+                    isinstance(saved_patch.get("boundary_waypoints_fine"), list)
+                    or isinstance(saved_patch.get("boundary_waypoints"), list)
+                ):
+                    bw_f = saved_patch.get("boundary_waypoints_fine")
+                    bw_c = saved_patch.get("boundary_waypoints")
+                    self.set_subpatch_boundary(
+                        waypoints_fine=(
+                            [int(x) for x in bw_f[:256]]
+                            if isinstance(bw_f, list) and len(bw_f) >= 2
+                            else None
+                        ),
+                        waypoints_coarse=(
+                            [int(x) for x in bw_c[:256]]
+                            if isinstance(bw_c, list) and len(bw_c) >= 2
+                            else None
+                        ),
+                        fence_to_mwall=bool(saved_patch.get("fence_to_mwall", True)),
+                        invert=bool(saved_patch.get("invert", False)),
+                        apply_cuts=p_apply_cuts,
+                        name=p_name,
+                    )
+                else:
+                    self.apply_cuts_in_subpatch = p_apply_cuts
+            elif isinstance(saved_patch, dict) and "apply_cuts" in saved_patch:
+                self.apply_cuts_in_subpatch = bool(saved_patch["apply_cuts"])
+
+            self._custom_cut_counter = max_custom_num
             self.cuts = restored
             self.loaded_patch_name = clean_label
             self._last_flatten_cache = None
-            self._last_fullres_cache = None
+            with self._read_lock:
+                self._last_fullres_cache = None
             self._cut_removed_since_flatten = True
+        except Exception:
+            self._restore_edit_state(rollback_snap)
+            raise
         finally:
             self._suppress_undo = prev_sup
+        if not self._suppress_undo:
+            self._undo_stack.append(rollback_snap)
+            if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
         return {
             "cuts": self.get_cuts_payload(),
             "mwall": self.get_mwall_payload(),
@@ -3361,7 +3613,7 @@ class RealtimeFlattenEngine:
         n_cortex = max(int(np.sum(cortex_mask)), 1)
         kept_cortex_frac = float(np.sum(keep_mask & cortex_mask)) / n_cortex
 
-        self._push_undo_snapshot()
+        rollback_snap = self._snapshot_edit_state()
         prev_sup = self._suppress_undo
         self._suppress_undo = True
         try:
@@ -3394,9 +3646,10 @@ class RealtimeFlattenEngine:
                 self.patch_border_fine = border_f
                 self.loaded_patch_name = clean_label
                 self._last_flatten_cache = None
-                self._last_fullres_cache = None
+                with self._read_lock:
+                    self._last_fullres_cache = None
                 self._cut_removed_since_flatten = True
-                return {
+                result_payload = {
                     "cuts": self.get_cuts_payload(),
                     "mwall": self.get_mwall_payload(),
                     "patch": self.get_patch_payload(),
@@ -3404,34 +3657,44 @@ class RealtimeFlattenEngine:
                     "loaded_patch_name": clean_label,
                     "n_patch_vertices": int(len(orig_idx)),
                 }
-
-            # Full-hemisphere cut patch
-            self.clear_subpatch()
-            if n_def_mw > 0 and mw_kept > 0.85 * n_def_mw:
-                self.exclude_mwall = False
-                cut_mask = ~keep_mask
             else:
-                self.exclude_mwall = True
-                cut_mask = (~keep_mask) & (~self._mwall_mask)
+                # Full-hemisphere cut patch
+                self.clear_subpatch()
+                if n_def_mw > 0 and mw_kept > 0.85 * n_def_mw:
+                    self.exclude_mwall = False
+                    cut_mask = ~keep_mask
+                else:
+                    self.exclude_mwall = True
+                    cut_mask = (~keep_mask) & (~self._mwall_mask)
 
-            patch_cuts = self._extract_cuts_from_mask(
-                cut_mask, id_prefix="patch_cut", name_prefix="Patch Cut"
-            )
-            self.cuts = patch_cuts
-            self.loaded_patch_name = clean_label
-            self._last_flatten_cache = None
-            self._last_fullres_cache = None
-            self._cut_removed_since_flatten = True
+                patch_cuts = self._extract_cuts_from_mask(
+                    cut_mask, id_prefix="patch_cut", name_prefix="Patch Cut"
+                )
+                self.cuts = patch_cuts
+                self.loaded_patch_name = clean_label
+                self._last_flatten_cache = None
+                with self._read_lock:
+                    self._last_fullres_cache = None
+                self._cut_removed_since_flatten = True
+                result_payload = {
+                    "cuts": self.get_cuts_payload(),
+                    "mwall": self.get_mwall_payload(),
+                    "patch": self.get_patch_payload(),
+                    "cuts_source": "patch_file",
+                    "loaded_patch_name": clean_label,
+                    "n_patch_vertices": int(len(orig_idx)),
+                }
+        except Exception:
+            self._restore_edit_state(rollback_snap)
+            raise
         finally:
             self._suppress_undo = prev_sup
-        return {
-            "cuts": self.get_cuts_payload(),
-            "mwall": self.get_mwall_payload(),
-            "patch": self.get_patch_payload(),
-            "cuts_source": "patch_file",
-            "loaded_patch_name": clean_label,
-            "n_patch_vertices": int(len(orig_idx)),
-        }
+        if not self._suppress_undo:
+            self._undo_stack.append(rollback_snap)
+            if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+        return result_payload
 
     def load_patch_file(
         self, patch_path: str | Path, label: str | None = None
@@ -3507,15 +3770,18 @@ class RealtimeFlattenEngine:
                 ppath = d / f"{self.hemi}.autoflatten.patch.3d"
                 if not ppath.is_file():
                     continue
+                snap = self._snapshot_edit_state()
                 try:
                     res = self.load_patch_file(ppath, label=ppath.name)
                 except Exception:
+                    self._restore_edit_state(snap)
                     continue
                 if res.get("cuts"):
                     return {
                         "cuts": res["cuts"],
                         "cuts_source": "patch_file",
                     }
+                self._restore_edit_state(snap)
 
             # 3. Final fallback: saved cuts JSON when neither sphere.reg nor patch exists
             for d in dirs:
@@ -3526,6 +3792,7 @@ class RealtimeFlattenEngine:
                     jpath = d / jname
                     if not jpath.is_file():
                         continue
+                    snap = self._snapshot_edit_state()
                     try:
                         st = jpath.stat()
                         if (
@@ -3535,12 +3802,14 @@ class RealtimeFlattenEngine:
                             continue
                         res = self.load_cuts_json_bytes(jpath.read_bytes(), label=jname)
                     except Exception:
+                        self._restore_edit_state(snap)
                         continue
                     if res.get("cuts"):
                         return {
                             "cuts": res["cuts"],
                             "cuts_source": "saved_json",
                         }
+                    self._restore_edit_state(snap)
         finally:
             self._suppress_undo = prev_sup
 
@@ -3999,7 +4268,7 @@ class RealtimeFlattenEngine:
         """Partition surface along a geodesic fence or closed loop from waypoints."""
         use_fence = bool(
             fence_to_mwall
-            and self.exclude_mwall
+            and len(self.mwall_border_fine) > 0
             and self._mwall_border_tree is not None
         )
         req = 2 if use_fence else 3
@@ -4324,6 +4593,8 @@ class RealtimeFlattenEngine:
                 snapshot_min_interval_s=0.06,
             )
         except RigaCancelledError:
+            if on_event is not None:
+                on_event({"type": "flatten_cancelled", "hemi": self.hemi})
             return {"cancelled": True}
 
         solve_ms = (time.perf_counter() - t_solve) * 1000.0
@@ -4610,6 +4881,7 @@ class RealtimeFlattenEngine:
         os.close(tmp_flat_fd)
         try:
             flattener.save_result(uv_full, tmp_flat_name)
+            _apply_export_permissions(tmp_flat_name, flat_path)
             os.replace(tmp_flat_name, flat_path)
         except Exception:
             if os.path.exists(tmp_flat_name):
@@ -4671,17 +4943,18 @@ class RealtimeFlattenEngine:
         }
 
         uv_disp = self._align_uv_to_lateral_view_fine(uv_full, orig_idx_clean)
-        self._last_fullres_cache = {
-            "uv": uv_disp.astype(np.float32),
-            "faces": np.ascontiguousarray(f_clean, dtype=np.uint32),
-            "orig_indices": np.ascontiguousarray(orig_idx_clean, dtype=np.uint32),
-            "vertex_distortion_pct": v_dist_full.astype(np.float32),
-            "flips": int(n_flips_final),
-            "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
-            "qc": qc_stats,
-            "flat_path": flat_path,
-            "elapsed_s": float(round(elapsed_s, 2)),
-        }
+        with self._read_lock:
+            self._last_fullres_cache = {
+                "uv": uv_disp.astype(np.float32),
+                "faces": np.ascontiguousarray(f_clean, dtype=np.uint32),
+                "orig_indices": np.ascontiguousarray(orig_idx_clean, dtype=np.uint32),
+                "vertex_distortion_pct": v_dist_full.astype(np.float32),
+                "flips": int(n_flips_final),
+                "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
+                "qc": qc_stats,
+                "flat_path": flat_path,
+                "elapsed_s": float(round(elapsed_s, 2)),
+            }
 
         return {
             **exp,
@@ -4727,9 +5000,12 @@ class RealtimeFlattenEngine:
                 ~self.patch_fine_mask
             ).astype(np.int64)
         if self.patch_coarse_mask is None or self.apply_cuts_in_subpatch:
-            for cut in self.cuts:
+            for idx_c, cut in enumerate(self.cuts):
                 if cut["enabled"] and len(cut["fine_indices"]) > 0:
-                    vertex_dict[cut["id"]] = np.asarray(
+                    cut_key = f"cut:{cut['id']}"
+                    if cut_key in vertex_dict:
+                        cut_key = f"cut:{cut['id']}:{idx_c}"
+                    vertex_dict[cut_key] = np.asarray(
                         cut["fine_indices"], dtype=np.int64
                     )
 
@@ -4768,6 +5044,7 @@ class RealtimeFlattenEngine:
             _, patch_vertices = create_patch_file(
                 tmp_patch_name, self.pts_inf, self.polys, vertex_dict
             )
+            _apply_export_permissions(tmp_patch_name, patch_path)
             os.replace(tmp_patch_name, patch_path)
         except Exception:
             if os.path.exists(tmp_patch_name):
@@ -4818,6 +5095,7 @@ class RealtimeFlattenEngine:
             os.close(tmp_json_fd)
             try:
                 save_json(tmp_json_name, cuts_export, indent=2)
+                _apply_export_permissions(tmp_json_name, cuts_json_path)
                 os.replace(tmp_json_name, cuts_json_path)
             except Exception:
                 if os.path.exists(tmp_json_name):

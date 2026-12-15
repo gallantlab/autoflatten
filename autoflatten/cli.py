@@ -1639,7 +1639,7 @@ Examples:
         default="",
         help=(
             "Optional default filename suffix for exported patches and full-res "
-            "flatmaps (e.g. v2 -> lh.realtime.v2.flat.patch.3d)"
+            "flatmaps (e.g. v2 -> lh.autoflatten.v2.flat.patch.3d)"
         ),
     )
     parser_edit.add_argument(

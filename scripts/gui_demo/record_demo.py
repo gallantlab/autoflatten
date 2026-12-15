@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -273,20 +272,19 @@ class DemoRecorder:
         return False
 
 
-def wait_server_up(url: str, server_proc, log_path: Path, timeout: float = 90.0):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def wait_server_up(url: str, server_proc, log_path: Path, timeout: float = 90.0) -> str:
+    """Wait for the GUI server to print its tokenized URL and respond."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rc = server_proc.poll()
         if rc is not None:
             out = log_path.read_text() if log_path.exists() else ""
             raise RuntimeError(f"Server exited early with code {rc}:\n{out}")
-        try:
-            with opener.open(f"{url}/api/health", timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
+        if log_path.exists():
+            txt = log_path.read_text()
+            for line in txt.splitlines():
+                if "Serving http://" in line:
+                    return line.split("Serving ", 1)[1].strip()
         time.sleep(0.3)
     out = log_path.read_text() if log_path.exists() else ""
     raise RuntimeError(f"Server timed out after {timeout}s:\n{out}")
@@ -377,7 +375,7 @@ def main():
     )
 
     try:
-        wait_server_up(base_url, server_proc, server_log_path, timeout=90.0)
+        launch_url = wait_server_up(base_url, server_proc, server_log_path, timeout=90.0)
         print("Server is up! Launching Playwright Chromium...", flush=True)
 
         with sync_playwright() as p:
@@ -399,7 +397,7 @@ def main():
             page.add_init_script(INIT_SCRIPT)
             cdp = context.new_cdp_session(page)
 
-            page.goto(base_url, wait_until="domcontentloaded")
+            page.goto(launch_url, wait_until="domcontentloaded")
 
             print("Waiting for initial both-hemisphere load & RIGA solve...", flush=True)
             deadline = time.monotonic() + 60.0

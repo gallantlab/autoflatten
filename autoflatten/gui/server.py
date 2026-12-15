@@ -120,6 +120,9 @@ class ServerState:
         self._pending_lock = threading.Lock()
         self._pending_jobs: int = 0
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flatten")
+        self._read_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="gui-read"
+        )
         self.latest_flatten_seq: dict[str, int] = {h: 0 for h in self.hemis}
         self.is_busy = False
 
@@ -182,7 +185,9 @@ class ServerState:
             return self.latest_flatten_seq[target]
 
     def shutdown(self) -> None:
-        self.executor.shutdown(wait=False)
+        self.bump_seqs(list(self.hemis))
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self._read_executor.shutdown(wait=False, cancel_futures=True)
 
 
 class _SecurityMixin:
@@ -231,11 +236,18 @@ class _SecurityMixin:
             return origin_host in allowed
         return origin_host == req_host
 
+    def _cookie_name(self, base: str) -> str:
+        _, port = _extract_host_and_port(self.request.host)  # type: ignore[attr-defined]
+        if port is None:
+            port = 443 if self.request.protocol == "https" else 80  # type: ignore[attr-defined]
+        return f"{base}_{port}"
+
     def _is_token_authorized(self) -> bool:
         expected = self.state.auth_token
         if not expected:
             return True
         candidates = [
+            self.get_cookie(self._cookie_name("af_auth"), default=""),  # type: ignore[attr-defined]
             self.get_cookie("af_auth", default=""),  # type: ignore[attr-defined]
             self.request.headers.get("X-AutoFlatten-Auth", ""),  # type: ignore[attr-defined]
             self.get_query_argument("token", default=""),  # type: ignore[attr-defined]
@@ -272,7 +284,7 @@ class IndexHandler(_SecurityMixin, tornado.web.RequestHandler):
             q_tok = self.get_query_argument("token", default="")
             if q_tok and secrets.compare_digest(q_tok, self.state.auth_token):
                 self.set_cookie(
-                    "af_auth",
+                    self._cookie_name("af_auth"),
                     self.state.auth_token,
                     path="/",
                     httponly=True,
@@ -293,7 +305,12 @@ class IndexHandler(_SecurityMixin, tornado.web.RequestHandler):
             self.set_status(404)
             self.finish("UI not found.")
             return
-        self.set_cookie("af_csrf", self.state.csrf_token, path="/", samesite="Strict")
+        self.set_cookie(
+            self._cookie_name("af_csrf"),
+            self.state.csrf_token,
+            path="/",
+            samesite="Strict",
+        )
         self.set_header("Content-Type", "text/html; charset=utf-8")
         self.set_header("Cache-Control", "no-store")
         self.finish(index_path.read_bytes())
@@ -316,41 +333,30 @@ class HealthHandler(_SecurityMixin, tornado.web.RequestHandler):
         self.state = state
 
     def get(self) -> None:
-        with self.state.lock:
-            eng = self.state.engine
-            per_hemi = {
-                h: {
-                    "hemi": e.hemi,
-                    "solver": "riga",
-                    "n_fine_verts": int(len(e.pts_inf)),
-                    "n_fine_faces": int(len(e.polys)),
-                    "n_coarse_verts": int(e.v_max),
-                    "n_coarse_faces": int(e.f_max),
-                    "resolution_id": e._current_resolution_id(),
-                    "n_cuts": len(e.cuts),
-                    "parcellation": e.active_parcellation_id,
-                    "parcellation_enabled": bool(e.parcellation_enabled),
-                    "loaded_patch_name": e.loaded_patch_name,
-                }
-                for h, e in self.state.engines.items()
-            }
-            payload = {
-                "status": "ok",
-                "solver": "riga",
-                "subject": eng.subject,
-                "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
-                "hemis": list(self.state.hemis),
-                "hemispheres": per_hemi,
-                "n_fine_verts": int(len(eng.pts_inf)),
-                "n_coarse_verts": int(eng.v_max),
-                "n_coarse_faces": int(eng.f_max),
-                "resolution_id": eng._current_resolution_id(),
-                "n_cuts": len(eng.cuts),
-                "parcellation": eng.active_parcellation_id,
-                "parcellation_enabled": bool(eng.parcellation_enabled),
-                "loaded_patch_name": eng.loaded_patch_name,
-                "busy": self.state.is_busy,
-            }
+        # Read lightweight per-engine summaries without taking the worker job lock
+        # so /api/health stays instant and accurately reports busy=True during solves.
+        eng = self.state.engine
+        per_hemi = {
+            h: e.get_health_summary() for h, e in self.state.engines.items()
+        }
+        primary = per_hemi[eng.hemi]
+        payload = {
+            "status": "ok",
+            "solver": "riga",
+            "subject": eng.subject,
+            "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
+            "hemis": list(self.state.hemis),
+            "hemispheres": per_hemi,
+            "n_fine_verts": primary["n_fine_verts"],
+            "n_coarse_verts": primary["n_coarse_verts"],
+            "n_coarse_faces": primary["n_coarse_faces"],
+            "resolution_id": primary["resolution_id"],
+            "n_cuts": primary["n_cuts"],
+            "parcellation": primary["parcellation"],
+            "parcellation_enabled": primary["parcellation_enabled"],
+            "loaded_patch_name": primary["loaded_patch_name"],
+            "busy": bool(self.state.is_busy),
+        }
         self.set_header("Content-Type", "application/json")
         self.set_header("Cache-Control", "no-store")
         self.finish(json.dumps(payload))
@@ -372,8 +378,7 @@ class FineMeshHandler(_SecurityMixin, tornado.web.RequestHandler):
             self.finish(json.dumps({"error": str(exc)}))
             return
 
-        with self.state.lock:
-            blob = eng.pack_fine_mesh_binary()
+        blob = eng.pack_fine_mesh_binary()
         self.set_header("Content-Type", "application/octet-stream")
         self.set_header("Cache-Control", "no-store")
         self.finish(blob)
@@ -395,8 +400,7 @@ class BaryMapHandler(_SecurityMixin, tornado.web.RequestHandler):
             self.finish(json.dumps({"error": str(exc)}))
             return
 
-        with self.state.lock:
-            blob = eng.pack_bary_map_binary()
+        blob = eng.pack_bary_map_binary()
         self.set_header("Content-Type", "application/octet-stream")
         self.set_header("Cache-Control", "no-store")
         self.finish(blob)
@@ -418,8 +422,7 @@ class FullresFlatmapHandler(_SecurityMixin, tornado.web.RequestHandler):
             self.finish(json.dumps({"error": str(exc)}))
             return
 
-        with self.state.lock:
-            blob = eng.pack_fullres_flatmap_binary()
+        blob = eng.pack_fullres_flatmap_binary()
         if blob is None:
             self.set_status(404)
             self.set_header("Content-Type", "application/json")
@@ -448,8 +451,7 @@ class PatchesListHandler(_SecurityMixin, tornado.web.RequestHandler):
             self.finish(json.dumps({"error": str(exc)}))
             return
 
-        with self.state.lock:
-            patches = eng.list_available_patches([self.state.export_dir])
+        patches = eng.list_available_patches([self.state.export_dir])
         self.set_header("Content-Type", "application/json")
         self.set_header("Cache-Control", "no-store")
         self.finish(json.dumps({"hemi": eng.hemi, "patches": patches}))
@@ -461,7 +463,7 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
     def initialize(self, state: ServerState) -> None:
         self.state = state
 
-    def post(self) -> None:
+    async def post(self) -> None:
         origin = self.request.headers.get("Origin", "")
         if origin and not self._is_origin_allowed(origin):
             self.set_status(403)
@@ -512,17 +514,40 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
         )
         safe_name = Path(str(raw_name)).name[:96] or "uploaded.patch.3d"
 
+        if not self.state.try_acquire_job_slot():
+            self.set_status(503)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps(
+                    {
+                        "error": "Server busy: too many pending jobs. Please wait a moment."
+                    }
+                )
+            )
+            return
+
         self.state.bump_seq(eng.hemi)
+
+        def _do_load() -> tuple[dict[str, Any], dict[str, bool]]:
+            try:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        if safe_name.lower().endswith(".json"):
+                            res_inner = eng.load_cuts_json_bytes(
+                                raw_body, label=safe_name
+                            )
+                        else:
+                            res_inner = eng.load_patch_bytes(raw_body, label=safe_name)
+                        return res_inner, eng.get_history_payload()
+                    finally:
+                        self.state.is_busy = False
+            finally:
+                self.state.release_job_slot()
+
         try:
-            with self.state.lock:
-                self.state.is_busy = True
-                try:
-                    if safe_name.lower().endswith(".json"):
-                        res = eng.load_cuts_json_bytes(raw_body, label=safe_name)
-                    else:
-                        res = eng.load_patch_bytes(raw_body, label=safe_name)
-                finally:
-                    self.state.is_busy = False
+            loop = asyncio.get_running_loop()
+            res, hist = await loop.run_in_executor(self.state.executor, _do_load)
         except Exception as exc:
             traceback.print_exc()
             self.set_status(400 if isinstance(exc, ValueError) else 500)
@@ -538,7 +563,7 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
                     "status": "ok",
                     "hemi": eng.hemi,
                     **res,
-                    **eng.get_history_payload(),
+                    **hist,
                 }
             )
         )
@@ -557,15 +582,18 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
 
     def open(self) -> None:
         self._closed = False
-        payloads: list[dict[str, Any]] = []
-        with self.state.lock:
+
+        def _build_and_send_init() -> None:
             avail_hemis = list(self.state.hemis)
             total_startup_ms = float(
                 round(sum(e.startup_ms for e in self.state.engines.values()), 2)
             )
             for h in avail_hemis:
+                if self._closed:
+                    return
                 eng = self.state.engines[h]
-                payload = eng.get_init_payload()
+                with eng._read_lock:
+                    payload = eng.get_init_payload()
                 payload["available_hemis"] = avail_hemis
                 payload["total_startup_ms"] = total_startup_ms
                 payload["can_autoload_cuts"] = eng.can_autoload_cuts(
@@ -575,9 +603,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 payload["available_patches"] = eng.list_available_patches(
                     [self.state.export_dir]
                 )
-                payloads.append(payload)
-        for payload in payloads:
-            self._safe_write(json.dumps(payload))
+                self._emit_from_worker(payload)
+
+        self.state._read_executor.submit(_build_and_send_init)
 
     def on_close(self) -> None:
         self._closed = True
@@ -596,7 +624,12 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
         text = json.dumps(event)
         self.ioloop.add_callback(self._safe_write, text)
 
-    def _submit_job(self, fn: Callable[[], None]) -> None:
+    def _submit_job(
+        self,
+        fn: Callable[..., None],
+        *,
+        bump_hemis: list[str] | None = None,
+    ) -> bool:
         if not self.state.try_acquire_job_slot():
             self._safe_write(
                 json.dumps(
@@ -606,11 +639,16 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     }
                 )
             )
-            return
+            return False
+
+        seqs = self.state.bump_seqs(bump_hemis) if bump_hemis else None
 
         def _wrapped() -> None:
             try:
-                fn()
+                if seqs is not None:
+                    fn(seqs)
+                else:
+                    fn()
             except Exception as exc:
                 traceback.print_exc()
                 self._emit_from_worker(
@@ -620,6 +658,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 self.state.release_job_slot()
 
         self.state.executor.submit(_wrapped)
+        return True
 
     def on_message(self, message: str | bytes) -> None:
         if isinstance(message, bytes):
@@ -663,9 +702,8 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", False))
             use_default = mtype == "load_default_cuts"
-            seqs = self.state.bump_seqs(target_hemis)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -720,7 +758,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         if mtype == "load_discovered_patch":
@@ -742,9 +780,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 return
             auto_flatten = bool(msg.get("auto_flatten", True))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -779,7 +817,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype in ("undo", "redo"):
@@ -791,9 +829,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", True))
             is_undo = mtype == "undo"
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -835,7 +873,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype == "add_cut":
@@ -885,9 +923,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", True))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -918,7 +956,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype == "update_cut":
@@ -971,9 +1009,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", True))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1005,7 +1043,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype == "set_patch":
@@ -1017,9 +1055,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             patch_type = str(msg.get("patch_type", "full")).lower()
             auto_flatten = bool(msg.get("auto_flatten", True))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1142,7 +1180,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype in ("toggle_mwall", "set_mwall"):
@@ -1158,9 +1196,8 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             else:
                 excluded = True
             auto_flatten = bool(msg.get("auto_flatten", False))
-            seqs = self.state.bump_seqs(target_hemis)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1197,7 +1234,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         if mtype == "toggle_cut":
@@ -1221,9 +1258,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", True))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1247,7 +1284,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype == "delete_cut":
@@ -1267,9 +1304,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             auto_flatten = bool(msg.get("auto_flatten", False))
             warm_start = bool(msg.get("warm_start", False))
             h = eng.hemi
-            seq = self.state.bump_seq(h)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
+                seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1293,7 +1330,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=[h])
             return
 
         if mtype == "clear_cuts":
@@ -1303,9 +1340,8 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
                 return
             auto_flatten = bool(msg.get("auto_flatten", False))
-            seqs = self.state.bump_seqs(target_hemis)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1337,7 +1373,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         if mtype == "flatten":
@@ -1347,15 +1383,17 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
                 return
             warm_start = bool(msg.get("warm_start", False))
-            seqs = self.state.bump_seqs(target_hemis)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
                         for h in target_hemis:
                             seq_h = seqs[h]
                             if seq_h != self.state.current_seq(h):
+                                self._emit_from_worker(
+                                    {"type": "flatten_cancelled", "hemi": h}
+                                )
                                 continue
                             eng = self.state.engines[h]
                             eng.flatten_streaming(
@@ -1368,7 +1406,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         if mtype in ("load_parcellation", "set_parcellation", "toggle_parcellation"):
@@ -1451,9 +1489,8 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 )
                 return
             auto_flatten = bool(msg.get("auto_flatten", True))
-            seqs = self.state.bump_seqs(target_hemis)
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1493,7 +1530,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         if mtype == "export":
@@ -1512,7 +1549,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 return
             out_dir = self.state.export_dir
             save_cuts_json = bool(msg.get("save_cuts_json", True))
-            overwrite = bool(msg.get("overwrite", True))
+            overwrite = bool(msg.get("overwrite", False))
 
             def task() -> None:
                 with self.state.lock:
@@ -1596,10 +1633,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             out_dir = self.state.export_dir
             fast = bool(msg.get("fast", False))
             save_cuts_json = bool(msg.get("save_cuts_json", True))
-            overwrite = bool(msg.get("overwrite", True))
-            seqs = self.state.bump_seqs(target_hemis)
+            overwrite = bool(msg.get("overwrite", False))
 
-            def task() -> None:
+            def task(seqs: dict[str, int]) -> None:
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
@@ -1642,6 +1678,18 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                         for h in target_hemis:
                             seq_h = seqs[h]
                             if seq_h != self.state.current_seq(h):
+                                self._emit_from_worker(
+                                    {
+                                        "type": "export_flatmap_cancelled",
+                                        "hemi": h,
+                                        "completed": exports,
+                                        "available_patch_counts": patch_counts,
+                                        "message": (
+                                            f"Full-res export cancelled before {h.upper()} "
+                                            "due to a newer edit."
+                                        ),
+                                    }
+                                )
                                 return
                             eng = self.state.engines[h]
                             res = eng.export_fullres_flatmap(
@@ -1655,6 +1703,18 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                                 ),
                             )
                             if res.get("cancelled"):
+                                self._emit_from_worker(
+                                    {
+                                        "type": "export_flatmap_cancelled",
+                                        "hemi": h,
+                                        "completed": exports,
+                                        "available_patch_counts": patch_counts,
+                                        "message": (
+                                            f"Full-res export cancelled during {h.upper()} "
+                                            "due to a newer edit."
+                                        ),
+                                    }
+                                )
                                 return
                             exports.append({"hemi": h, **res})
                             patch_counts[h] = len(
@@ -1674,7 +1734,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task)
+            self._submit_job(task, bump_hemis=target_hemis)
             return
 
         self._safe_write(
@@ -1691,7 +1751,35 @@ def make_app(
     auth_token: str | None = None,
     default_export_suffix: str = "",
 ) -> tuple[tornado.web.Application, ServerState]:
-    """Create the Tornado web + WebSocket application."""
+    """Create the Tornado web and WebSocket application for the interactive GUI.
+
+    Parameters
+    ----------
+    engine : RealtimeFlattenEngine, optional
+        Single-hemisphere engine instance (mutually exclusive with ``engines``).
+    export_dir : str, default=""
+        Output directory where exported ``.patch.3d``, ``.flat.patch.3d``, and
+        ``_cuts.json`` files are written.
+    static_dir : Path, optional
+        Directory containing ``index.html`` and static assets (defaults to the
+        bundled ``autoflatten/gui/static`` directory).
+    engines : dict[str, RealtimeFlattenEngine], optional
+        Mapping of hemisphere keys (``'lh'`` / ``'rh'``) to engine instances.
+    bind_host : str, default="127.0.0.1"
+        Host address used to derive Host/Origin security allowlists.
+    auth_token : str, optional
+        Bearer/cookie authentication token required on HTTP and WebSocket
+        requests when set.
+    default_export_suffix : str, default=""
+        Default optional filename suffix prefilled in the GUI export controls.
+
+    Returns
+    -------
+    app : tornado.web.Application
+        Configured Tornado web application.
+    state : ServerState
+        Shared mutable server state and worker executors.
+    """
     sdir = static_dir if static_dir is not None else (HERE / "static")
     state = ServerState(
         export_dir=export_dir,
@@ -1786,7 +1874,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _resolve_parcellation_for_hemi(parcellation: str | None, hemi: str) -> str | None:
+def _resolve_parcellation_for_hemi(
+    parcellation: str | None,
+    hemi: str,
+    *,
+    require_hemi_prefix: bool = False,
+) -> str | None:
     if not parcellation:
         return None
     cand = Path(parcellation).expanduser()
@@ -1798,6 +1891,12 @@ def _resolve_parcellation_for_hemi(parcellation: str | None, hemi: str) -> str |
     if cand.name.startswith(f"{other}."):
         sibling = cand.with_name(f"{hemi}.{cand.name[len(other) + 1 :]}")
         return str(sibling) if sibling.is_file() else None
+    if require_hemi_prefix:
+        raise ValueError(
+            f"Cannot infer hemisphere from parcellation filename {cand.name!r} "
+            "when loading both hemispheres. Prefix the filename with 'lh.' or 'rh.' "
+            "or specify '--hemi lh' / '--hemi rh'."
+        )
     return str(cand)
 
 
@@ -1926,8 +2025,11 @@ async def _serve(
         f"hemis={', '.join(target_hemis)})..."
     )
     engines: dict[str, RealtimeFlattenEngine] = {}
+    multi_hemi = len(target_hemis) > 1
     for h in target_hemis:
-        parc_h = _resolve_parcellation_for_hemi(parcellation, h)
+        parc_h = _resolve_parcellation_for_hemi(
+            parcellation, h, require_hemi_prefix=multi_hemi
+        )
         engines[h] = RealtimeFlattenEngine(
             subject_dir=subject_dir,
             hemi=h,
@@ -1947,9 +2049,10 @@ async def _serve(
     )
     out_dir = export_dir or default_out_dir
 
-    auth_token: str | None = None
+    # Always require a per-session random token (including on loopback) to protect
+    # shared workstations / login nodes from unauthorized local clients.
+    auth_token: str = secrets.token_urlsafe(24)
     if not _is_loopback_host(host):
-        auth_token = secrets.token_urlsafe(24)
         print(
             f"WARNING: Binding to non-loopback host {host!r}. "
             "Token authentication is enabled; use the tokenized URL below."
@@ -2000,7 +2103,43 @@ def run_gui_server(
     export_suffix: str = "",
     auto_port: bool = False,
 ) -> int:
-    """Launch the interactive cut-and-flatten web server."""
+    """Launch the interactive cut-and-flatten web server.
+
+    Parameters
+    ----------
+    subject_dir : str
+        Path to the FreeSurfer subject directory.
+    hemi : {'both', 'lh', 'rh'}, default='both'
+        Hemisphere(s) to load and flatten.
+    subjects_dir : str, optional
+        FreeSurfer ``SUBJECTS_DIR`` containing ``fsaverage``.
+    host : str, default='127.0.0.1'
+        Network interface address to bind.
+    port : int, default=8765
+        TCP port to listen on.
+    target_faces : int, default=16000
+        Target coarse face count for live interactive flattening.
+    export_dir : str, optional
+        Output directory for exported patches and flatmaps (defaults to
+        ``<subject_dir>/surf``).
+    open_browser : bool, default=True
+        Whether to open the tokenized GUI URL in the default browser on launch.
+    template_path : str, optional
+        Path to a custom JSON cut template file.
+    parcellation : str, optional
+        FreeSurfer parcellation name or ``.annot`` path to preload.
+    patches : list[str] or str, optional
+        Existing ``.patch.3d`` or ``_cuts.json`` file(s) to preload.
+    export_suffix : str, default=''
+        Default optional filename suffix for exported files.
+    auto_port : bool, default=False
+        If True, automatically increment ``port`` when the requested port is busy.
+
+    Returns
+    -------
+    int
+        Process exit code (``0`` on clean shutdown).
+    """
     try:
         asyncio.run(
             _serve(

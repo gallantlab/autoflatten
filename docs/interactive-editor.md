@@ -27,7 +27,7 @@ autoflatten edit /path/to/subjects/sub-01 --port 8765 --no-browser
     ```bash
     ssh -L 8765:127.0.0.1:8765 user@remote-host
     ```
-    Then open `http://127.0.0.1:8765` in your local browser.
+    Then open the tokenized URL printed in your terminal (`http://127.0.0.1:8765/?token=...`) in your local browser.
 
 ---
 
@@ -39,7 +39,7 @@ The top of the left sidebar provides a **Simple | Advanced Mode** switch tailore
 
 Simple Mode is designed for reviewing and tweaking automatic AutoFlatten results:
 
-1. **Automatic cut loading on startup**: When the editor connects, it automatically loads existing edits (`{hemi}.realtime_cuts.json` if present), otherwise projects the 5 default AutoFlatten template cuts via `sphere.reg` (or extracts cuts from `{hemi}.autoflatten.patch.3d`), and runs an initial coarse flatten.
+1. **Clean startup & resuming existing patches**: When the editor connects, it starts cleanly from the 5 default AutoFlatten template cuts via `sphere.reg` (falling back to `{hemi}.autoflatten.patch.3d` or saved `*_cuts.json` only if `sphere.reg` is absent) and runs an initial coarse flatten. To resume an existing patch or saved cuts, pass `--patch <file>` on the CLI or click **Load Patch…** in the sidebar.
 2. **Side-by-side LH + RH & full-resolution 3D views**:
     - **Both | LH | RH view switch**: By default, both hemispheres are displayed side-by-side in 3D (with mirrored anatomical cameras so **Medial** shows both medial walls at once without occlusion) and side-by-side in 2D at matched physical millimeter scale. Clicking on either hemisphere focuses it for editing, or use the topbar **Both | LH | RH** toggle to expand a single hemisphere full-width.
     - **Left pane (3D Inflated Surface — Full Native Resolution)**: Renders the full-resolution FreeSurfer inflated mesh (~130k–170k vertices per hemisphere) so parcellation borders and geodesic cuts have zero decimation distortion. Drag to orbit, scroll to zoom, right-drag to pan, or click camera presets (**Medial**, **Lateral**, **Ventral**, **Occipital**, **Reset**).
@@ -96,18 +96,18 @@ Both hemispheres run on the JAX-free **RIGA** solver (cached Numba kernels, zero
 
 Interactive editing runs on the coarse mesh (`8k` or `16k` vertices) for real-time speed, while **all cut paths and sub-patch masks are tracked on the native full-resolution FreeSurfer surface** (~130k–170k vertices).
 
-1. **Direct full-resolution flatmap export (recommended)**: Click **Flatten & Export Full-Res (.flat.patch.3d)** in the sidebar to export the native patch + cuts JSON and immediately flatten the full native surface with RIGA (~6–10 s per hemisphere, 0 flipped triangles), saving:
-    - `{hemi}.realtime.flat.patch.3d` (or `{hemi}.realtime.<region>.flat.patch.3d` for a sub-patch): native full-resolution 2D flatmap ready for visualization and downstream analysis.
-    - `{hemi}.realtime.patch.3d`: native full-resolution FreeSurfer 3D patch file.
-    - `{hemi}.realtime_cuts.json`: saved cut waypoints and vertex indices (automatically reloaded the next time you run `autoflatten edit` on this subject).
-2. **Patch-only export**: Click **Export .patch.3d** to save only the 3D patch and cuts JSON to `<subject_dir>/surf/` (or `-o` / `--output-dir`) if you prefer to run flattening offline via the CLI:
+1. **Direct full-resolution flatmap export (recommended)**: Optionally enter a version **Suffix** (e.g., `v2`) and click **Flatten & Export Full-Res (.flat.patch.3d)** in the sidebar to export the native patch and immediately flatten the full native surface with RIGA (~6–10 s per hemisphere, 0 flipped triangles), saving:
+    - `{hemi}.autoflatten[.<region>][.<suffix>].flat.patch.3d`: native full-resolution 2D flatmap ready for visualization and downstream analysis.
+    - `{hemi}.autoflatten[.<region>][.<suffix>].patch.3d`: native full-resolution FreeSurfer 3D patch file.
+    - `{hemi}.autoflatten[.<region>][.<suffix>]_cuts.json`: optional cut metadata JSON (off by default in Simple Mode; enable **Save Cuts Metadata (`_cuts.json`)** in Advanced Mode to write it).
+2. **Patch-only export**: Click **Export .patch.3d** to save only the 3D patch (and optional `_cuts.json`) to `<subject_dir>/surf/` (or `-o` / `--output-dir`) if you prefer to run flattening offline via the CLI. Existing files are protected by an overwrite confirmation dialog that suggests the next version suffix (`v2`, `v3`, …):
 
 ```bash
 # Flatten the exported native-resolution patch with RIGA or pyflatten
-autoflatten flatten /path/to/subjects/sub-01/surf/lh.realtime.patch.3d --backend riga
+autoflatten flatten /path/to/subjects/sub-01/surf/lh.autoflatten.patch.3d --backend riga
 
 # Optional: generate the 3-panel QC flatmap figure
-autoflatten plot-flatmap /path/to/subjects/sub-01/surf/lh.realtime.flat.patch.3d
+autoflatten plot-flatmap /path/to/subjects/sub-01/surf/lh.autoflatten.flat.patch.3d
 ```
 
 ---
@@ -123,6 +123,7 @@ autoflatten plot-flatmap /path/to/subjects/sub-01/surf/lh.realtime.flat.patch.3d
 | Delete cut handle | Right-click handle in 3D (or press `Delete` / **Del Pt** in Advanced Mode) |
 | Nudge selected handle by 1 vertex | `Arrow` keys (`Up` / `Down` / `Left` / `Right`) |
 | Commit / Undo / Cancel pending cut | `Enter` / `Backspace` / `Esc` |
+| Undo / Redo cut or patch edits | `⌘Z` / `Ctrl+Z` and `⌘Y` / `⇧⌘Z` / `Ctrl+Y` |
 
 ---
 
@@ -132,11 +133,13 @@ autoflatten plot-flatmap /path/to/subjects/sub-01/surf/lh.realtime.flat.patch.3d
 |--------|---------|-------------|
 | `subject_dir` | *(required)* | Path to the FreeSurfer subject directory |
 | `--hemi` | `both` | Hemisphere(s) to load (`both`, `lh`, or `rh`) |
+| `--patch` | - | Existing `.patch.3d` or `_cuts.json` file to preload (repeatable; supports `lh:` / `rh:` prefix) |
+| `--export-suffix` | `""` | Default optional filename suffix for exported files (e.g., `v2` → `lh.autoflatten.v2.flat.patch.3d`) |
 | `--parcellation` | - | FreeSurfer parcellation name (e.g., `aparc`, `aparc.a2009s`, `aparc.DKTatlas`) or `.annot` path to preload |
-| `-o`, `--output-dir` | `<subject_dir>/surf` | Default output directory for exported `.patch.3d` and `*_cuts.json` files |
+| `-o`, `--output-dir` | `<subject_dir>/surf` | Default output directory for exported `.patch.3d`, `.flat.patch.3d`, and optional `*_cuts.json` files |
 | `--subjects-dir` | parent of `subject_dir` | FreeSurfer `SUBJECTS_DIR` containing `fsaverage` |
 | `--template-file` | built-in `fsaverage` template | Custom JSON template file defining default cuts |
 | `--target-faces` | `16000` | Initial coarse mesh target face count (`16000` ≈ 8k vertices, `32000` ≈ 16k vertices) |
 | `--host` | `127.0.0.1` | Bind host address |
-| `--port` | `8765` | HTTP/WebSocket server port |
+| `--port` | `8765` (auto-increments if busy) | HTTP/WebSocket server port |
 | `--no-browser` | `False` | Do not open a web browser tab automatically |

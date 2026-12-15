@@ -1075,7 +1075,14 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
 
             # Flatten & export full-res flatmap for LH via WebSocket
             await ws.write_message(
-                json.dumps({"action": "export_flatmap", "hemi": "lh", "fast": True})
+                json.dumps(
+                    {
+                        "action": "export_flatmap",
+                        "hemi": "lh",
+                        "fast": True,
+                        "overwrite": True,
+                    }
+                )
             )
             got_flat_done = None
             got_fullres_start = False
@@ -2181,14 +2188,14 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
             r_unauth = await client.fetch(f"{base}/", raise_error=False)
             assert r_unauth.code == 403
 
-            # Tokenized GET /?token=... -> 302 redirect setting af_auth cookie
+            # Tokenized GET /?token=... -> 302 redirect setting port-scoped af_auth cookie
             r_redir = await client.fetch(
                 f"{base}/?token=secret-tok-123",
                 follow_redirects=False,
                 raise_error=False,
             )
             assert r_redir.code == 302
-            assert "af_auth=" in r_redir.headers.get("Set-Cookie", "")
+            assert f"af_auth_{port}=" in r_redir.headers.get("Set-Cookie", "")
 
             # Authorized GET / when index.html missing -> 404
             r_404 = await client.fetch(f"{base}/", headers=auth_hdr, raise_error=False)
@@ -2422,4 +2429,254 @@ def test_gui_engine_edge_cases_and_fallbacks(tmp_path):
     )
     fb_res = eng_fallback.load_default_cuts()
     assert fb_res["cuts_source"] in ("patch_file", "cuts_json")
+
+
+def test_gui_pr88_review_regressions(tmp_path):
+    """Regression tests covering PR #88 review fixes across engine and server."""
+    import asyncio
+    import os
+    import stat
+    from unittest.mock import patch
+
+    import tornado.httpclient as tornado_hc
+    import tornado.httpserver as tornado_hs
+    import tornado.netutil as tornado_nu
+    import tornado.websocket as tornado_ws
+
+    from autoflatten.gui.server import (
+        _resolve_parcellation_for_hemi,
+        _serve,
+        make_app,
+    )
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+
+    # #5: Custom template JSON with lh_excluded (no lh_mwall) + extra lh_extra_cut
+    orig_tpl = json.loads(tpl_path.read_text())
+    custom_tpl = {
+        "lh_excluded": orig_tpl["lh_mwall"],
+        "lh_calcarine": orig_tpl["lh_calcarine"],
+        "lh_extra_cut": orig_tpl["lh_medial1"],
+    }
+    custom_tpl_path = tmp_path / "custom_tpl.json"
+    custom_tpl_path.write_text(json.dumps(custom_tpl))
+
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(custom_tpl_path),
+    )
+    res_tpl = eng.load_template_cuts()
+    cut_ids = {c["id"] for c in res_tpl}
+    assert "template_calcarine" in cut_ids
+    assert "template_extra_cut" in cut_ids
+    assert len(eng.mwall) > 0
+
+    # #8: Export permissions respect process umask rather than forcing 0600
+    exp_dir = tmp_path / "perm_export"
+    old_umask = os.umask(0o022)
+    try:
+        exp_res = eng.export_patch_and_cuts(str(exp_dir), save_cuts_json=True)
+        fr_res = eng.export_fullres_flatmap(str(exp_dir), fast=True)
+    finally:
+        os.umask(old_umask)
+    for fpath in (
+        exp_res["patch_path"],
+        exp_res["cuts_json_path"],
+        fr_res["flat_path"],
+    ):
+        mode = stat.S_IMODE(os.stat(fpath).st_mode)
+        assert mode & 0o044, f"Expected group/other read bits under umask 022, got {oct(mode)}"
+
+    # #3 & #10: _cuts.json preserves sub-patch, medial wall, renames reserved IDs, advances counter
+    eng.set_subpatch_preset("vtc")
+    eng.set_subpatch_options(apply_cuts=False)
+    exp_sub = eng.export_patch_and_cuts(str(tmp_path / "sub_export"), save_cuts_json=True)
+    saved_doc = json.loads(Path(exp_sub["cuts_json_path"]).read_text())
+    assert saved_doc["patch"]["preset_id"] == "vtc"
+    assert saved_doc["patch"]["apply_cuts"] is False
+    # Inject reserved ID ("mwall") and "custom_5" to verify sanitization & counter advance
+    assert len(saved_doc["cuts"]) >= 2
+    saved_doc["cuts"][0]["id"] = "mwall"
+    saved_doc["cuts"][1]["id"] = "custom_5"
+    eng.clear_subpatch()
+    eng.set_medial_wall(True)
+    loaded_sub = eng.load_cuts_json_bytes(
+        json.dumps(saved_doc).encode("utf-8"), label="sub_cuts.json"
+    )
+    assert loaded_sub["patch"]["preset_id"] == "vtc"
+    assert loaded_sub["patch"]["apply_cuts"] is False
+    loaded_ids = [c["id"] for c in loaded_sub["cuts"]]
+    assert "mwall" not in loaded_ids
+    assert "custom_5" in loaded_ids
+    # Next custom cut must get custom_6 (never colliding with custom_5)
+    eng.clear_subpatch()
+    lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
+    nb_v = int(eng.coarse_inf_csr[lat_v].indices[0])
+    added_cut, _ = eng.add_geodesic_cut([nb_v, lat_v], snap_to_mwall=False)
+    assert added_cut["id"] == "custom_6"
+
+    # #11: Resetting template after loading a .patch.3d replaces "patch" cuts cleanly
+    patch_bytes = Path(exp_res["patch_path"]).read_bytes()
+    eng.load_patch_bytes(patch_bytes, label="lh.autoflatten.patch.3d")
+    assert any(c["source"] == "patch" for c in eng.cuts)
+    after_reset = eng.load_template_cuts()
+    assert not any(c["source"] == "patch" for c in after_reset)
+
+    # #9: set_medial_wall(False) on a fence_to_mwall=True boundary patch keeps
+    # fence semantics (does not secretly close the loop through the medial wall),
+    # raises ValueError since an open fence cannot split a closed sphere, and
+    # rolls back exclude_mwall & undo stack atomically!
+    pts_c = eng.v_base_inf
+    mw_ring = list(eng.mwall_border_coarse)
+    assert len(mw_ring) >= 2
+    p0 = max(mw_ring, key=lambda v: float(pts_c[v, 2]))
+    p1 = min(mw_ring, key=lambda v: float(pts_c[v, 2]))
+    b_res = eng.set_subpatch_boundary(
+        waypoints_coarse=[int(p0), lat_v, int(p1)],
+        fence_to_mwall=True,
+        invert=False,
+        name="FenceArc",
+    )
+    assert b_res["is_subpatch"] is True
+    undo_len_before = len(eng._undo_stack)
+    with pytest.raises(ValueError, match="enclose"):
+        eng.set_medial_wall(False)
+    assert eng.exclude_mwall is True
+    assert len(eng._undo_stack) == undo_len_before
+
+    # Closed-loop boundary patch (fence_to_mwall=False) survives set_medial_wall(False)
+    # while keeping fine waypoints intact.
+    quad_targets = [
+        np.array([-55.0, 25.0, 25.0]),
+        np.array([-55.0, -25.0, 25.0]),
+        np.array([-55.0, -25.0, -25.0]),
+        np.array([-55.0, 25.0, -25.0]),
+    ]
+    ring = [int(np.argmin(np.linalg.norm(pts_c - tgt, axis=1))) for tgt in quad_targets]
+    eng.set_subpatch_boundary(waypoints_coarse=ring, fence_to_mwall=False, name="Loop4")
+    fine_wps_before = list(eng.patch_boundary_waypoints_fine)
+    mw_off = eng.set_medial_wall(False)
+    assert mw_off["mwall"]["excluded"] is False
+    assert mw_off["patch"]["is_subpatch"] is True
+    assert eng.patch_boundary_waypoints_fine == fine_wps_before
+    eng.set_medial_wall(True)
+    eng.clear_subpatch()
+
+    # #12: Ambiguous parcellation filename raises ValueError when loading both hemispheres
+    generic_annot = tmp_path / "generic.annot"
+    generic_annot.write_bytes(b"")
+    with pytest.raises(ValueError, match="Cannot infer hemisphere"):
+        _resolve_parcellation_for_hemi(str(generic_annot), "lh", require_hemi_prefix=True)
+    # Single-hemisphere mode still allows an explicit generic path
+    assert _resolve_parcellation_for_hemi(str(generic_annot), "lh", require_hemi_prefix=False) == str(
+        generic_annot
+    )
+
+    # #1, #4, #15, Issue #1, Issue #4: HTTP/WS non-blocking health, default overwrite=False,
+    # port-scoped cookies, queue-full doesn't bump seq, shutdown bumps seqs
+    async def _run_server_checks():
+        app, state = make_app(
+            engine=eng,
+            export_dir=str(tmp_path / "srv_exp"),
+            auth_token="tok-pr88",
+            bind_host="127.0.0.1",
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+        client = tornado_hc.AsyncHTTPClient()
+        base = f"http://127.0.0.1:{port}"
+        ws_url = f"ws://127.0.0.1:{port}/ws?token=tok-pr88"
+        auth_hdr = {"X-AutoFlatten-Auth": "tok-pr88"}
+
+        try:
+            # #1: /api/health returns promptly without blocking even while state.lock is held
+            with state.lock:
+                state.is_busy = True
+                try:
+                    r_health = await client.fetch(f"{base}/api/health", headers=auth_hdr)
+                    assert r_health.code == 200
+                    hdata = json.loads(r_health.body)
+                    assert hdata["status"] == "ok"
+                    assert hdata["busy"] is True
+                finally:
+                    state.is_busy = False
+
+            # Issue #1: Port-scoped CSRF cookie on GET /
+            r_idx = await client.fetch(f"{base}/", headers=auth_hdr)
+            assert r_idx.code == 200
+            assert f"af_csrf_{port}=" in r_idx.headers.get("Set-Cookie", "")
+
+            # #4: WS export defaults to overwrite=False (second export emits export_conflict)
+            ws_req = tornado_hc.HTTPRequest(ws_url, headers=auth_hdr)
+            ws = await tornado_ws.websocket_connect(ws_req)
+            try:
+                # Drain init
+                init_msg = json.loads(await ws.read_message())
+                assert init_msg["type"] == "init_mesh"
+
+                await ws.write_message(json.dumps({"action": "export", "hemi": "lh"}))
+                msg1 = json.loads(await ws.read_message())
+                assert msg1["type"] == "export_done"
+
+                await ws.write_message(json.dumps({"action": "export", "hemi": "lh"}))
+                msg2 = json.loads(await ws.read_message())
+                assert msg2["type"] == "export_conflict"
+
+                # Issue #4: Rejecting when job queue is full does NOT bump active seq
+                from autoflatten.gui.server import _MAX_PENDING_JOBS
+
+                seq_before = state.current_seq("lh")
+                with state._pending_lock:
+                    state._pending_jobs = _MAX_PENDING_JOBS
+                try:
+                    await ws.write_message(json.dumps({"action": "flatten", "hemi": "lh"}))
+                    busy_msg = json.loads(await ws.read_message())
+                    assert busy_msg["type"] == "error"
+                    assert "busy" in busy_msg["message"].lower()
+                    assert state.current_seq("lh") == seq_before
+                finally:
+                    with state._pending_lock:
+                        state._pending_jobs = 0
+            finally:
+                ws.close()
+
+            # #15: shutdown bumps seqs so any running RIGA job sees cancellation immediately
+            seq_pre_shutdown = state.current_seq("lh")
+            state.shutdown()
+            assert state.current_seq("lh") > seq_pre_shutdown
+        finally:
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run_server_checks())
+
+    # #4: Loopback _serve() also enables per-session token authentication
+    async def _fast_wait(_self):
+        return True
+
+    with (
+        patch("asyncio.Event.wait", _fast_wait),
+        patch("webbrowser.open") as mock_browser,
+    ):
+        asyncio.run(
+            _serve(
+                str(sub_dir),
+                hemi="lh",
+                subjects_dir=str(subjects_dir),
+                host="127.0.0.1",
+                port=0,
+                target_faces=4000,
+                export_dir=str(tmp_path / "loopback_out"),
+                open_browser=True,
+                template_path=str(tpl_path),
+            )
+        )
+        assert mock_browser.called
+        assert "?token=" in mock_browser.call_args[0][0]
+
 

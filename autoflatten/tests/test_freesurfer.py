@@ -984,3 +984,58 @@ def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
     assert any(p["name"] == "cuneus" for p in v1_parcels)
     assert int(v1_labels[1]) >= 0
 
+
+def test_read_freesurfer_annot_embedded_ctab_unmapped_and_t255(tmp_path):
+    """Embedded ctab keeps unmapped/negative/0 codes as -1 and preserves t=255 parcels."""
+    from autoflatten.freesurfer import read_freesurfer_annot
+
+    annot_path = tmp_path / "lh.edge_ctab.annot"
+    unknown_code = 25 | (5 << 8) | (25 << 16)
+    bankssts_code = 25 | (100 << 8) | (40 << 16)
+    t255_code = 220 | (20 << 8) | (100 << 16)
+    unlisted_code = 9 | (9 << 8) | (9 << 16)
+
+    with open(annot_path, "wb") as fp:
+        fp.write(struct.pack(">i", 6))
+        fp.write(
+            struct.pack(
+                ">12i",
+                0, unknown_code,
+                1, bankssts_code,
+                2, t255_code,
+                3, -1,
+                4, unlisted_code,
+                5, 0,
+            )
+        )
+        fp.write(struct.pack(">i", 1))   # has_ctab
+        fp.write(struct.pack(">i", -2))  # v2 format
+        fp.write(struct.pack(">i", 3))   # max_struc
+        orig = b"edge_ctab.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        fp.write(struct.pack(">i", 3))   # 3 entries
+        for idx, nm, (r, g, b, t) in [
+            (0, b"unknown\x00", (25, 5, 25, 0)),
+            (1, b"bankssts\x00", (25, 100, 40, 0)),
+            (2, b"cuneus\x00", (220, 20, 100, 255)),
+        ]:
+            fp.write(struct.pack(">2i", idx, len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, t))
+
+    labels, parcels = read_freesurfer_annot(annot_path)
+    assert [p["name"] for p in parcels] == ["bankssts", "cuneus"]
+    np.testing.assert_array_equal(
+        labels, np.array([-1, 0, 1, -1, -1, -1], dtype=np.int32)
+    )
+
+    # No-ctab file with negative vertex codes leaves them unlabeled (-1)
+    no_ctab_neg = tmp_path / "lh.noctab_neg.annot"
+    with open(no_ctab_neg, "wb") as fp:
+        fp.write(struct.pack(">i", 3))
+        fp.write(struct.pack(">6i", 0, -1, 1, 0, 2, bankssts_code))
+        fp.write(struct.pack(">i", 0))  # has_ctab = 0
+    nc_labels, nc_parcels = read_freesurfer_annot(no_ctab_neg, hemi="lh")
+    assert len(nc_parcels) == 1
+    np.testing.assert_array_equal(nc_labels, np.array([-1, -1, 0], dtype=np.int32))
+
+

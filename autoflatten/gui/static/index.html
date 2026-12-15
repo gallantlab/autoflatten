@@ -2436,6 +2436,7 @@
 
         drawMode: false,
         extendCutMode: false,
+        extendCutHemi: null,
         patchPickMode: null,    // null | "seed" | "boundary"
         pendingWaypoints: [],   // Array<{hemi, fineIdx, coarseIdx, renderIdx}>
         pendingPatchWaypoints: [], // Array<{hemi, fineIdx, coarseIdx, renderIdx}>
@@ -2882,6 +2883,10 @@
         if (!hemis[hemi] || !hemis[hemi].loaded) return;
         if (ui.activeHemi === hemi) return;
         ui.activeHemi = hemi;
+        if (ui.extendCutMode && ui.extendCutHemi !== hemi) {
+          ui.extendCutMode = false;
+          ui.extendCutHemi = null;
+        }
         if (ui.pendingWaypoints.length > 0 && ui.pendingWaypoints[0].hemi !== hemi) {
           ui.pendingWaypoints = [];
         }
@@ -4672,7 +4677,7 @@
           }
         }
         if (bestR < 0) return null;
-        const fineIdx = H.isFine3D ? bestR : (H.coarseToFine ? H.coarseToFine[bestR] : bestR);
+        const fineIdx = H.isFine3D ? bestR : (H.coarseToFine ? H.coarseToFine[bestR] : null);
         const coarseIdx = H.isFine3D && H.fineToCoarse ? H.fineToCoarse[bestR] : bestR;
         return { hemi: H.hemi, renderIdx: bestR, fineIdx, coarseIdx };
       }
@@ -6828,7 +6833,7 @@
           {
             hemi: H.hemi,
             renderIdx: bestR,
-            fineIdx: H.isFine3D ? bestR : (H.coarseToFine ? H.coarseToFine[bestR] : bestR),
+            fineIdx: H.isFine3D ? bestR : (H.coarseToFine ? H.coarseToFine[bestR] : null),
             coarseIdx: H.isFine3D && H.fineToCoarse ? H.fineToCoarse[bestR] : bestR,
           },
           "3d"
@@ -7007,7 +7012,28 @@
       }
 
       let cutUpdateDebounceTimer = null;
+      let pendingCutUpdateSend = null;
       let patchRadiusDebounceTimer = null;
+
+      function cancelPendingCutUpdate() {
+        if (cutUpdateDebounceTimer) {
+          clearTimeout(cutUpdateDebounceTimer);
+          cutUpdateDebounceTimer = null;
+        }
+        pendingCutUpdateSend = null;
+      }
+
+      function flushPendingCutUpdate() {
+        if (cutUpdateDebounceTimer) {
+          clearTimeout(cutUpdateDebounceTimer);
+          cutUpdateDebounceTimer = null;
+        }
+        if (pendingCutUpdateSend) {
+          const fn = pendingCutUpdateSend;
+          pendingCutUpdateSend = null;
+          fn();
+        }
+      }
 
       function sendCutUpdate(H, cutId, wpsCoarse, wpsFine, snapToMwall = null, immediate = true) {
         const cut = findCutById(H, cutId);
@@ -7015,7 +7041,13 @@
           ? false
           : (snapToMwall === null ? (cut ? !!cut.snap_to_mwall : false) : !!snapToMwall);
         const minPts = cut && cut.closed ? 3 : 2;
+        const hasValidFine =
+          Array.isArray(wpsFine) &&
+          wpsFine.length >= minPts &&
+          wpsFine.every((v) => typeof v === "number" && Number.isInteger(v) && v >= 0);
         const sendNow = () => {
+          pendingCutUpdateSend = null;
+          cutUpdateDebounceTimer = null;
           const payload = {
             action: "update_cut",
             hemi: H.hemi,
@@ -7024,7 +7056,7 @@
             auto_flatten: el.chkAutoFlatten.checked,
             warm_start: el.chkWarmStart.checked,
           };
-          if (Array.isArray(wpsFine) && wpsFine.length >= minPts) {
+          if (hasValidFine) {
             payload.waypoints_fine = wpsFine.slice();
           }
           if (Array.isArray(wpsCoarse) && wpsCoarse.length >= minPts) {
@@ -7032,12 +7064,12 @@
           }
           sendAction(payload);
         };
-        if (cutUpdateDebounceTimer) {
-          clearTimeout(cutUpdateDebounceTimer);
-          cutUpdateDebounceTimer = null;
-        }
+        cancelPendingCutUpdate();
         if (immediate) sendNow();
-        else cutUpdateDebounceTimer = setTimeout(sendNow, 220);
+        else {
+          pendingCutUpdateSend = sendNow;
+          cutUpdateDebounceTimer = setTimeout(sendNow, 220);
+        }
       }
 
       function selectCut(H, cutId, wpIdx = 0) {
@@ -7199,17 +7231,20 @@
         const minPts = el.chkFenceMwall.checked ? 2 : 3;
         if (ui.pendingPatchWaypoints.length < minPts) return;
         const h = ui.pendingPatchWaypoints[0].hemi;
-        sendAction({
+        const fineList = ui.pendingPatchWaypoints.map((w) => w.fineIdx);
+        const hasValidFine = fineList.every((v) => typeof v === "number" && Number.isInteger(v) && v >= 0);
+        const payload = {
           action: "set_patch",
           hemi: h,
           patch_type: "boundary",
-          waypoints_fine: ui.pendingPatchWaypoints.map((w) => w.fineIdx),
           waypoints_coarse: ui.pendingPatchWaypoints.map((w) => w.coarseIdx),
           fence_to_mwall: el.chkFenceMwall.checked,
           invert: false,
           apply_cuts: el.chkApplyCutsSubpatch.checked,
           auto_flatten: el.chkAutoFlatten.checked,
-        });
+        };
+        if (hasValidFine) payload.waypoints_fine = fineList;
+        sendAction(payload);
         ui.pendingPatchWaypoints = [];
         ui.patchPickMode = null;
         updatePatchUI();
@@ -7327,7 +7362,7 @@
         const wpsC = Array.isArray(cut.waypoints_coarse) ? cut.waypoints_coarse.slice() : [];
         let wpsF = Array.isArray(cut.waypoints_fine) && cut.waypoints_fine.length === wpsC.length
           ? cut.waypoints_fine.slice()
-          : (H.coarseToFine ? wpsC.map((c) => H.coarseToFine[c] ?? 0) : wpsC.slice());
+          : (H.coarseToFine ? wpsC.map((c) => H.coarseToFine[c] ?? null) : wpsC.map(() => null));
         cut.waypoints_coarse = wpsC;
         cut.waypoints_fine = wpsF;
         return { wpsC, wpsF };
@@ -7502,7 +7537,7 @@
         }
         if (bestNb < 0) return false;
 
-        const bestFine = H.coarseToFine ? H.coarseToFine[bestNb] : bestNb;
+        const bestFine = H.coarseToFine ? H.coarseToFine[bestNb] : null;
         if (!H.dragBaseSegments || H.dragPreviewCutId !== cut.id) {
           H.dragBaseSegments = splitCutRenderSegments(H, cut);
         }
@@ -7569,16 +7604,19 @@
         if (ui.pendingWaypoints.length < 2) return;
         const h = ui.pendingWaypoints[0].hemi;
         const nameVal = el.inputCutName.value.trim();
-        sendAction({
+        const fineList = ui.pendingWaypoints.map((w) => w.fineIdx);
+        const hasValidFine = fineList.every((v) => typeof v === "number" && Number.isInteger(v) && v >= 0);
+        const payload = {
           action: "add_cut",
           hemi: h,
-          waypoints_fine: ui.pendingWaypoints.map((w) => w.fineIdx),
           waypoints_coarse: ui.pendingWaypoints.map((w) => w.coarseIdx),
           snap_to_mwall: el.chkSnapMwall.checked,
           name: nameVal.length > 0 ? nameVal : null,
           auto_flatten: el.chkAutoFlatten.checked,
           warm_start: el.chkWarmStart.checked,
-        });
+        };
+        if (hasValidFine) payload.waypoints_fine = fineList;
+        sendAction(payload);
         ui.pendingWaypoints = [];
         el.inputCutName.value = "";
         if (!ui.advancedMode && ui.drawMode) {
@@ -7736,6 +7774,7 @@
           del.title = "Delete cut";
           del.onclick = (ev) => {
             ev.stopPropagation();
+            cancelPendingCutUpdate();
             if (H.selectedCutId === cut.id) {
               H.selectedCutId = null;
               H.selectedWaypointIdx = -1;
@@ -7783,10 +7822,6 @@
           const nCoarse = dv.getUint32(12, true);
           const nMwBorder = dv.getUint32(16, true);
 
-          if (nFine > 65535 && !glState.hasUint32) {
-            return;
-          }
-
           let off = 32;
           const fineVerts = new Float32Array(buf, off, nFine * 3);
           off += nFine * 12;
@@ -7801,6 +7836,16 @@
           const fineMwBorder = new Uint32Array(buf, off, nMwBorder);
           off += nMwBorder * 4;
           const fineMwMask = new Uint8Array(buf, off, nFine);
+
+          // Always store index maps even if WebGL1 lacks OES_element_index_uint for 3D rendering
+          H.fineToCoarse = fineToCoarse;
+          H.coarseToFine = coarseToFine;
+          H.fineMwallBorder = fineMwBorder;
+          H.fineMwallMask = fineMwMask;
+
+          if (nFine > 65535 && !glState.hasUint32) {
+            return;
+          }
 
           const { normals, windingSign } = computeNormalsAndWinding(
             fineVerts,
@@ -8554,6 +8599,40 @@
             break;
           }
 
+          case "flatten_cancelled": {
+            ui.optimizing = false;
+            if (!ui.exportingFlat) {
+              setStatus("ready", "Ready", 100);
+            }
+            break;
+          }
+
+          case "export_flatmap_cancelled": {
+            ui.exportingFlat = false;
+            if (el.btnExportFlat) {
+              el.btnExportFlat.disabled = false;
+              el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
+            }
+            if (msg.available_patch_counts && typeof msg.available_patch_counts === "object") {
+              for (const [hk, cnt] of Object.entries(msg.available_patch_counts)) {
+                if (hemis[hk] && typeof cnt === "number") hemis[hk].availablePatchesCount = cnt;
+              }
+              updateLoadPatchCountBadge();
+            }
+            setStatus("ready", "Ready", 100);
+            const completed = Array.isArray(msg.completed) ? msg.completed : [];
+            const lines = completed.map(
+              (it) => `[${String(it.hemi || "").toUpperCase()}] Completed: ${it.flat_path || it.patch_path}`
+            );
+            showToast(
+              msg.message || "Full-res export cancelled.",
+              lines,
+              "warn",
+              7000
+            );
+            break;
+          }
+
           case "export_flatmap_done": {
             ui.exportingFlat = false;
             ui.hasUnsavedEdits = false;
@@ -9057,7 +9136,7 @@
                 if (seg.length >= 3) {
                   const midC = seg[Math.floor(seg.length / 2)];
                   newC.push(midC);
-                  newF.push(H.coarseToFine ? H.coarseToFine[midC] : midC);
+                  newF.push(H.coarseToFine ? H.coarseToFine[midC] : null);
                 }
               }
             }
@@ -9088,7 +9167,7 @@
               const midC = seg[Math.floor(seg.length / 2)];
               if (midC !== newC[newC.length - 1] && midC !== wpsC[nextI]) {
                 newC.push(midC);
-                newF.push(H.coarseToFine ? H.coarseToFine[midC] : midC);
+                newF.push(H.coarseToFine ? H.coarseToFine[midC] : null);
               }
             }
           }
@@ -9108,6 +9187,7 @@
 
         el.btnCutExtend.onclick = () => {
           ui.extendCutMode = !ui.extendCutMode;
+          ui.extendCutHemi = ui.extendCutMode ? activeH().hemi : null;
           if (ui.extendCutMode) {
             setDrawMode(false);
             ui.patchPickMode = null;
@@ -9643,38 +9723,51 @@
             );
             if (!pick) return;
             const HP = hemis[pick.hemi];
-            if (HP && HP.hemi !== ui.activeHemi) setActiveHemi(HP.hemi, false);
-
             if (ui.extendCutMode) {
+              if (!HP || (ui.extendCutHemi && ui.extendCutHemi !== HP.hemi)) {
+                ui.extendCutMode = false;
+                ui.extendCutHemi = null;
+                updateSelectedCutEditorUI();
+                if (HP && HP.hemi !== ui.activeHemi) setActiveHemi(HP.hemi, false);
+                return;
+              }
               const cut = getSelectedCut(HP);
               if (cut) {
                 const { wpsC, wpsF } = ensureCutWaypointArrays(HP, cut);
-                if (wpsF[wpsF.length - 1] !== pick.fineIdx) {
+                const lastDiff = pick.fineIdx !== null
+                  ? wpsF[wpsF.length - 1] !== pick.fineIdx
+                  : wpsC[wpsC.length - 1] !== pick.coarseIdx;
+                if (lastDiff) {
                   wpsC.push(pick.coarseIdx);
                   wpsF.push(pick.fineIdx);
                   cut.waypoints_coarse = wpsC;
                   cut.waypoints_fine = wpsF;
-                  HP.selectedWaypointIdx = wpsF.length - 1;
+                  HP.selectedWaypointIdx = wpsC.length - 1;
                   ui.extendCutMode = false;
+                  ui.extendCutHemi = null;
                   updateSelectedCutEditorUI();
                   sendCutUpdate(HP, cut.id, wpsC, wpsF, cut.snap_to_mwall, true);
                 }
               }
               return;
             }
+            if (HP && HP.hemi !== ui.activeHemi) setActiveHemi(HP.hemi, false);
 
             if (ui.patchPickMode === "seed") {
               ui.patchPickMode = null;
-              sendAction({
+              const seedPayload = {
                 action: "set_patch",
                 hemi: HP.hemi,
                 patch_type: "radius",
-                seed_fine: pick.fineIdx,
                 seed_coarse: pick.coarseIdx,
                 radius_mm: Number(el.rngPatchRadius.value) || 55,
                 apply_cuts: el.chkApplyCutsSubpatch.checked,
                 auto_flatten: el.chkAutoFlatten.checked,
-              });
+              };
+              if (typeof pick.fineIdx === "number" && Number.isInteger(pick.fineIdx) && pick.fineIdx >= 0) {
+                seedPayload.seed_fine = pick.fineIdx;
+              }
+              sendAction(seedPayload);
               updatePatchUI();
               return;
             }
@@ -9843,11 +9936,11 @@
               }
               const effScale = view2d.scale * view2d.userZoom;
               if (bestC >= 0 && Math.sqrt(bestD2) * effScale <= 28) {
-                const fineIdx = H.coarseToFine ? H.coarseToFine[bestC] : bestC;
+                const fineIdx = H.coarseToFine ? H.coarseToFine[bestC] : null;
                 setHoveredPick(
                   {
                     hemi: H.hemi,
-                    renderIdx: H.isFine3D ? fineIdx : bestC,
+                    renderIdx: H.isFine3D && fineIdx !== null ? fineIdx : bestC,
                     fineIdx,
                     coarseIdx: bestC,
                   },
@@ -9889,16 +9982,19 @@
       ]);
 
       function getCsrfToken() {
+        const port = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+        const portKey = `af_csrf_${port}`;
         const parts = document.cookie ? document.cookie.split(";") : [];
+        let fallback = "";
         for (const p of parts) {
           const idx = p.indexOf("=");
           if (idx < 0) continue;
           const k = p.slice(0, idx).trim();
-          if (k === "af_csrf") {
-            return decodeURIComponent(p.slice(idx + 1).trim());
-          }
+          const val = decodeURIComponent(p.slice(idx + 1).trim());
+          if (k === portKey) return val;
+          if (k === "af_csrf") fallback = val;
         }
-        return "";
+        return fallback;
       }
 
       function validateExportSuffix(raw) {
@@ -9971,7 +10067,10 @@
 
       function triggerUndo() {
         const H = activeH();
-        if (!H || !H.canUndo || !ui.connected) return;
+        if (!H || !ui.connected) return;
+        const hadPending = !!pendingCutUpdateSend;
+        flushPendingCutUpdate();
+        if (!H.canUndo && !hadPending) return;
         sendAction({
           action: "undo",
           hemi: H.hemi,
@@ -9982,6 +10081,7 @@
       function triggerRedo() {
         const H = activeH();
         if (!H || !H.canRedo || !ui.connected) return;
+        cancelPendingCutUpdate();
         sendAction({
           action: "redo",
           hemi: H.hemi,

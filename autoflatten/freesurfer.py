@@ -1385,7 +1385,7 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         gc = g & 0xFF
         bc = b & 0xFF
         rgb_code = rc | (gc << 8) | (bc << 16)
-        if rgb_code == 0 or name.lower() in _UNKNOWN_PARCEL_NAMES or t >= 255:
+        if rgb_code == 0 or name.lower() in _UNKNOWN_PARCEL_NAMES:
             unknown_codes.add(rgb_code)
             continue
         if rgb_code in code_to_compact:
@@ -1409,10 +1409,11 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         )
         code_to_compact[rgb_code] = compact_id
 
-    # Handle any packed vertex RGB codes missing from the embedded ctab
-    nonzero_mask = vertex_codes != 0
-    if np.any(nonzero_mask):
-        nz_rgb_codes = vertex_codes[nonzero_mask] & 0xFFFFFF
+    # Only infer parcels from raw packed RGB codes when the file has no embedded color table.
+    # When an embedded ctab exists, unmatched codes and negative values (-1) remain unlabeled (-1).
+    valid_code_mask = vertex_codes > 0
+    if not ctab_entries and np.any(valid_code_mask):
+        nz_rgb_codes = vertex_codes[valid_code_mask] & 0xFFFFFF
         uniq_codes = np.unique(nz_rgb_codes)
         missing_codes = [
             int(c)
@@ -1454,8 +1455,8 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                 code_to_compact[uc] = compact_id
 
     labels = np.full(vnum, -1, dtype=np.int32)
-    if np.any(nonzero_mask) and code_to_compact:
-        nz_codes = vertex_codes[nonzero_mask] & 0xFFFFFF
+    if np.any(valid_code_mask) and code_to_compact:
+        nz_codes = vertex_codes[valid_code_mask] & 0xFFFFFF
         keys_sorted = np.array(sorted(code_to_compact.keys()), dtype=np.int64)
         vals_sorted = np.array(
             [code_to_compact[int(k)] for k in keys_sorted], dtype=np.int32
@@ -1463,6 +1464,6 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         pos = np.searchsorted(keys_sorted, nz_codes)
         pos_clipped = np.minimum(pos, len(keys_sorted) - 1)
         matched = keys_sorted[pos_clipped] == nz_codes
-        labels[nonzero_mask] = np.where(matched, vals_sorted[pos_clipped], -1)
+        labels[valid_code_mask] = np.where(matched, vals_sorted[pos_clipped], -1)
 
     return labels, parcels
