@@ -2,15 +2,16 @@
 
 This page describes all available CLI commands and options.
 
-autoflatten provides a CLI with six commands:
+autoflatten provides a CLI with seven commands:
 
 | Command | Description |
 |---------|-------------|
-| `autoflatten /path/to/subject` | Full pipeline: projection + flattening |
-| `autoflatten project /path/to/subject` | Projection only: create patch file |
-| `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch |
-| `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted |
-| `autoflatten plot-flatmap FLAT_PATCH` | Plot 2D flatmap with distortion metrics |
+| `autoflatten /path/to/subject` | Full pipeline: projection + flattening + HTML QC report |
+| `autoflatten project /path/to/subject` | Projection only: create patch file + projection HTML report |
+| `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch + HTML QC report |
+| `autoflatten report TARGET` | Generate an interactive HTML QC report from existing outputs |
+| `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted (static PNG) |
+| `autoflatten plot-flatmap FLAT_PATCH` | Plot 2D flatmap with distortion metrics (static PNG) |
 | `autoflatten render-snapshots NPZ` | Render animation frames from optimization snapshots |
 
 ## Full Pipeline
@@ -59,9 +60,24 @@ autoflatten flatten lh.autoflatten.patch.3d --base-surface /path/to/lh.smoothwm
 autoflatten flatten lh.autoflatten.patch.3d --k-ring 25 --n-neighbors 40
 ```
 
-## Visualization
+## Visualization & QC Reports
 
-### Plot 3D Projection
+### Generate Interactive HTML QC Report
+
+HTML QC reports are created automatically at the end of `autoflatten`, `autoflatten project`, and `autoflatten flatten` (pass `--no-report` to skip). You can also generate or regenerate a report from existing outputs at any time:
+
+```bash
+# Report for a subject directory (both hemispheres)
+autoflatten report /path/to/subjects/sub-01
+
+# Report for a subject whose outputs live in a separate directory
+autoflatten report /path/to/subjects/sub-01 --output-dir /path/to/output
+
+# Report for a single flat patch file
+autoflatten report lh.autoflatten.flat.patch.3d -o lh_qc.html
+```
+
+### Plot 3D Projection (Static PNG)
 
 Plot the 3D surface with cuts highlighted from multiple views:
 
@@ -170,9 +186,8 @@ For each processed hemisphere, the pipeline creates:
 | `{hemi}.autoflatten.patch.3d` | 3D patch file with cuts |
 | `{hemi}.autoflatten.flat.patch.3d` | 2D flattened surface |
 | `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log (`pyflatten` or `riga`) |
-| `{hemi}.autoflatten.patch.png` | 3D projection visualization |
-| `{hemi}.autoflatten.flat.patch.png` | 2D flatmap visualization |
 | `{hemi}.autoflatten.projection.log` | Projection phase log |
+| `autoflatten_report.html` | Interactive HTML QC report (or `{hemi}.autoflatten.report.html` for a single hemisphere) |
 | `snapshots.npz` | Optimization snapshots (with `--save-snapshots`) |
 
 ## Common Options
@@ -183,6 +198,7 @@ For each processed hemisphere, the pipeline creates:
 | `--hemispheres` | both | Hemispheres to process (lh, rh, or both) |
 | `--parallel` | False | Process hemispheres in parallel |
 | `--overwrite` | False | Overwrite existing files |
+| `--no-report` | False | Skip generating the HTML QC report |
 
 ## pyflatten Options
 

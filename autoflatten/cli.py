@@ -9,6 +9,7 @@ CLI Structure:
     autoflatten /path/to/subject     - Full pipeline: project + flatten (default)
     autoflatten project /path/to/subject  - Projection only: creates patch file
     autoflatten flatten PATCH_FILE   - Flattening only: flattens existing patch
+    autoflatten report TARGET        - Generate interactive HTML QC report
     autoflatten plot-projection PATCH     - Visualize projection (3D surface with cuts)
     autoflatten plot-flatmap FLAT_PATCH   - Visualize flattened surface
 """
@@ -37,6 +38,7 @@ from autoflatten.core import (
 )
 from autoflatten.freesurfer import create_patch_file, load_surface
 from autoflatten.logging import restore_logging, setup_logging
+from autoflatten.report import create_report
 from autoflatten.utils import load_json
 from autoflatten.viz import plot_patch, plot_projection
 
@@ -423,31 +425,9 @@ def run_projection(
         print(f"  Patch vertices: {n_patch_vertices}")
         print(f"  Output file: {patch_file}")
 
-        # Generate projection plot
-        print("\nGenerating Projection Plot")
-        print("-" * 26)
-        plot_output = os.path.join(output_dir, f"{hemi}.autoflatten.patch.png")
-        try:
-            plot_projection(
-                patch_path=patch_file,
-                subject_dir=subject_dir,
-                output_path=plot_output,
-                overwrite=overwrite,
-            )
-        except (ValueError, FileNotFoundError, OSError) as e:
-            print(f"Warning: Failed to generate projection plot: {e}")
-            traceback.print_exc()
-            print("Continuing without projection plot...")
-        except Exception:
-            print("Unexpected error while generating projection plot:")
-            traceback.print_exc()
-            raise
-
         print("\nRESULT")
         print("-" * 6)
         print(f"Patch file created: {patch_file}")
-        if os.path.exists(plot_output):
-            print(f"Projection plot: {plot_output}")
         print(f"Log file: {log_base}.log")
 
         # Footer
@@ -513,6 +493,17 @@ def run_flatten_backend(
     )
 
 
+def _resolve_backend_name(backend_name=None):
+    """Resolve the actual flattening backend name."""
+    from autoflatten.backends import get_backend, get_default_backend
+
+    try:
+        backend = get_backend(backend_name) if backend_name else get_default_backend()
+        return backend.name
+    except Exception:
+        return backend_name or "unknown"
+
+
 def process_hemisphere(
     subject_dir,
     hemi,
@@ -523,8 +514,9 @@ def process_hemisphere(
     refine_geodesic=False,
     backend=None,
     verbose=True,
-    run_plot=True,
+    run_report=True,
     base_surface=None,
+    run_plot=None,
     **backend_kwargs,
 ):
     """
@@ -550,19 +542,25 @@ def process_hemisphere(
         Backend name for flattening
     verbose : bool
         Print progress messages
-    run_plot : bool
-        Whether to generate PNG plot after flattening
+    run_report : bool
+        Whether to generate an HTML QC report for this hemisphere (default: True)
     base_surface : str, optional
         Path to base surface file for flattening. If None, auto-detects
         {hemi}.fiducial or {hemi}.smoothwm in the subject's surf/ directory.
+    run_plot : bool, optional
+        Deprecated alias for ``run_report``. If provided, overrides ``run_report``.
     **backend_kwargs
         Additional arguments for the backend
 
     Returns
     -------
     dict
-        Results including patch_file, flat_file, and plot_file paths
+        Results including patch_file, flat_file, surface_path, backend,
+        elapsed_time, and report_file paths
     """
+    if run_plot is not None:
+        run_report = run_plot
+
     subject = Path(subject_dir).name
     if verbose:
         print(f"\nProcessing {hemi} hemisphere for subject {subject}")
@@ -584,6 +582,10 @@ def process_hemisphere(
         verbose=verbose,
     )
     result["patch_file"] = patch_file
+
+    resolved_backend = "projection"
+    surface_path = None
+    flat_file = None
 
     # Run flattening if requested
     if run_flatten:
@@ -610,6 +612,7 @@ def process_hemisphere(
 
         # Determine output path
         flat_file = os.path.join(output_dir, f"{hemi}.autoflatten.flat.patch.3d")
+        resolved_backend = _resolve_backend_name(backend)
 
         if os.path.exists(flat_file) and not overwrite:
             if verbose:
@@ -627,35 +630,42 @@ def process_hemisphere(
             )
 
         result["flat_file"] = flat_file
-
-        # Generate PNG plot if requested
-        if run_plot:
-            plot_file = os.path.join(output_dir, f"{hemi}.autoflatten.flat.patch.png")
-            if os.path.exists(plot_file) and not overwrite:
-                if verbose:
-                    print(
-                        f"Plot file {plot_file} exists, skipping "
-                        "(use --overwrite to force)"
-                    )
-            else:
-                surf_dir = os.path.join(subject_dir, "surf")
-                try:
-                    plot_file = plot_patch(
-                        flat_file,
-                        subject,
-                        surf_dir,
-                        output_dir=output_dir,
-                        surface=f"{hemi}.inflated",
-                        overwrite=overwrite,
-                    )
-                    if verbose:
-                        print(f"Generated plot: {plot_file}")
-                except Exception as e:
-                    print(f"Warning: Failed to generate plot: {e}")
-                    plot_file = None
-            result["plot_file"] = plot_file
+        result["surface_path"] = surface_path
+        result["backend"] = resolved_backend
+        result["backend_params"] = dict(backend_kwargs)
 
     elapsed_time = time.time() - start_time
+    result["elapsed_time"] = elapsed_time
+
+    if run_report:
+        report_name = (
+            f"{hemi}.autoflatten.report.html"
+            if run_flatten
+            else f"{hemi}.autoflatten.projection.report.html"
+        )
+        report_file = os.path.join(output_dir, report_name)
+        try:
+            create_report(
+                output_path=report_file,
+                subject=subject,
+                subject_dir=subject_dir,
+                patch_path=patch_file,
+                flat_patch_path=flat_file,
+                base_surface_path=surface_path,
+                hemi=hemi,
+                backend=resolved_backend,
+                backend_params=backend_kwargs if run_flatten else None,
+                elapsed_time=elapsed_time,
+                overwrite=True,
+                verbose=verbose,
+            )
+            if verbose:
+                print(f"Generated HTML QC report: {report_file}")
+        except Exception as e:
+            print(f"Warning: Failed to generate HTML report: {e}")
+            report_file = None
+        result["report_file"] = report_file
+
     if verbose:
         print(f"Completed {hemi} hemisphere in {elapsed_time:.2f} seconds")
 
@@ -743,7 +753,7 @@ def cmd_run_full_pipeline(args):
 
     results = {}
 
-    # Process hemispheres
+    # Process hemispheres (generate one unified HTML report afterwards)
     if args.parallel and len(hemispheres) > 1:
         print("Processing hemispheres in parallel")
         with ProcessPoolExecutor(max_workers=len(hemispheres)) as executor:
@@ -759,7 +769,7 @@ def cmd_run_full_pipeline(args):
                     args.refine_geodesic,
                     args.backend,
                     True,  # verbose
-                    True,  # run_plot
+                    False,  # run_report (generated once below for all hemispheres)
                     None,  # base_surface (auto-detect)
                     **_hemi_kwargs(hemi, {"tqdm_position": idx}),
                 ): hemi
@@ -785,7 +795,7 @@ def cmd_run_full_pipeline(args):
                     args.refine_geodesic,
                     args.backend,
                     True,  # verbose
-                    True,  # run_plot
+                    False,  # run_report (generated once below for all hemispheres)
                     None,  # base_surface (auto-detect)
                     **_hemi_kwargs(hemi),
                 )
@@ -794,6 +804,46 @@ def cmd_run_full_pipeline(args):
                 traceback.print_exc()
                 return 1
 
+    # Generate HTML QC report (combined when processing both hemispheres)
+    report_file = None
+    if not getattr(args, "no_report", False) and results:
+        hemi_specs = []
+        for hemi in hemispheres:
+            if hemi in results:
+                res = results[hemi]
+                hemi_specs.append(
+                    {
+                        "hemi": hemi,
+                        "patch_path": res.get("patch_file"),
+                        "flat_patch_path": res.get("flat_file"),
+                        "base_surface_path": res.get("surface_path"),
+                        "subject_dir": subject_dir,
+                        "backend": res.get("backend", args.backend),
+                        "backend_params": res.get("backend_params"),
+                        "elapsed_time": res.get("elapsed_time"),
+                    }
+                )
+        if hemi_specs:
+            report_name = (
+                "autoflatten_report.html"
+                if len(hemispheres) > 1
+                else f"{hemispheres[0]}.autoflatten.report.html"
+            )
+            report_path = os.path.join(output_dir, report_name)
+            try:
+                report_file = create_report(
+                    output_path=report_path,
+                    subject=subject,
+                    subject_dir=subject_dir,
+                    hemispheres=hemi_specs,
+                    overwrite=True,
+                    verbose=True,
+                )
+                print(f"\nGenerated HTML QC report: {report_file}")
+            except Exception as e:
+                print(f"Warning: Failed to generate HTML QC report: {e}")
+                traceback.print_exc()
+
     # Print summary
     print("\nSummary:")
     for hemi in hemispheres:
@@ -801,7 +851,8 @@ def cmd_run_full_pipeline(args):
             print(f"{hemi.upper()} Hemisphere:")
             print(f"  Patch file: {results[hemi].get('patch_file', 'Not created')}")
             print(f"  Flat file: {results[hemi].get('flat_file', 'Not created')}")
-            print(f"  Plot file: {results[hemi].get('plot_file', 'Not created')}")
+    if report_file:
+        print(f"HTML report: {report_file}")
 
     return 0
 
@@ -836,6 +887,7 @@ def cmd_project(args):
     results = {}
     for hemi in hemispheres:
         try:
+            t0 = time.time()
             patch_file = run_projection(
                 subject_dir=subject_dir,
                 hemi=hemi,
@@ -845,12 +897,47 @@ def cmd_project(args):
                 refine_geodesic=args.refine_geodesic,
                 verbose=True,
             )
-            results[hemi] = patch_file
+            results[hemi] = {
+                "patch_file": patch_file,
+                "elapsed_time": time.time() - t0,
+            }
             print(f"{hemi.upper()}: Created {patch_file}")
         except Exception:
             print(f"Error processing {hemi} hemisphere:")
             traceback.print_exc()
             return 1
+
+    # Generate HTML QC report for projection
+    if not getattr(args, "no_report", False) and results:
+        hemi_specs = [
+            {
+                "hemi": hemi,
+                "patch_path": results[hemi]["patch_file"],
+                "subject_dir": subject_dir,
+                "backend": "projection",
+                "elapsed_time": results[hemi]["elapsed_time"],
+            }
+            for hemi in hemispheres
+            if hemi in results
+        ]
+        report_name = (
+            "autoflatten_projection_report.html"
+            if len(hemispheres) > 1
+            else f"{hemispheres[0]}.autoflatten.projection.report.html"
+        )
+        report_path = os.path.join(output_dir, report_name)
+        try:
+            create_report(
+                output_path=report_path,
+                subject=subject,
+                subject_dir=subject_dir,
+                hemispheres=hemi_specs,
+                overwrite=True,
+                verbose=True,
+            )
+            print(f"HTML report: {report_path}")
+        except Exception as e:
+            print(f"Warning: Failed to generate HTML QC report: {e}")
 
     return 0
 
@@ -901,8 +988,10 @@ def cmd_flatten(args):
     print(f"Output: {output_path}")
 
     backend_kwargs = _build_backend_kwargs(args, subject=getattr(args, "subject", None))
+    resolved_backend = _resolve_backend_name(args.backend)
 
     try:
+        t0 = time.time()
         result = run_flatten_backend(
             patch_path=patch_path,
             surface_path=surface_path,
@@ -911,10 +1000,163 @@ def cmd_flatten(args):
             verbose=True,
             **backend_kwargs,
         )
+        elapsed = time.time() - t0
         print(f"Successfully created: {result}")
+
+        if not getattr(args, "no_report", False):
+            report_path = (
+                re.sub(r"\.3d$", "", result) + ".report.html"
+                if result.endswith(".3d")
+                else result + ".report.html"
+            )
+            surf_parent = Path(surface_path).resolve().parent
+            subject_name = getattr(args, "subject", None) or (
+                surf_parent.parent.name
+                if surf_parent.name == "surf"
+                else surf_parent.name
+            )
+            try:
+                create_report(
+                    output_path=report_path,
+                    subject=subject_name,
+                    patch_path=patch_path,
+                    flat_patch_path=result,
+                    base_surface_path=surface_path,
+                    backend=resolved_backend,
+                    backend_params=backend_kwargs,
+                    elapsed_time=elapsed,
+                    overwrite=True,
+                    verbose=True,
+                )
+                print(f"HTML report: {report_path}")
+            except Exception as e:
+                print(f"Warning: Failed to generate HTML QC report: {e}")
+
         return 0
     except Exception as e:
         print(f"Error during flattening: {e}")
+        traceback.print_exc()
+        return 1
+
+
+def cmd_report(args):
+    """Generate an interactive HTML QC report from existing outputs."""
+    print("Generating AutoFlatten HTML QC Report...")
+
+    target = os.path.abspath(args.target)
+    if not os.path.exists(target):
+        print(f"Error: Target path not found: {target}")
+        return 1
+
+    target_faces = getattr(args, "target_faces", 8000)
+    overwrite = getattr(args, "overwrite", True)
+
+    try:
+        if os.path.isdir(target):
+            # Subject directory or surf directory
+            target_path = Path(target)
+            if (target_path / "surf").is_dir():
+                subject_dir = str(target_path)
+                subject = target_path.name
+                default_patch_dir = str(target_path / "surf")
+            else:
+                subject_dir = str(target_path.parent)
+                subject = target_path.parent.name
+                default_patch_dir = str(target_path)
+
+            patch_dir = (
+                os.path.abspath(args.output_dir)
+                if getattr(args, "output_dir", None)
+                else default_patch_dir
+            )
+            hemis = (
+                ["lh", "rh"]
+                if getattr(args, "hemispheres", "both") == "both"
+                else [args.hemispheres]
+            )
+
+            hemi_specs = []
+            for h in hemis:
+                p_path = os.path.join(patch_dir, f"{h}.autoflatten.patch.3d")
+                f_path = os.path.join(patch_dir, f"{h}.autoflatten.flat.patch.3d")
+                has_p = os.path.isfile(p_path)
+                has_f = os.path.isfile(f_path)
+                if not has_p and not has_f:
+                    continue
+                hemi_specs.append(
+                    {
+                        "hemi": h,
+                        "patch_path": p_path if has_p else None,
+                        "flat_patch_path": f_path if has_f else None,
+                        "base_surface_path": getattr(args, "base_surface", None),
+                        "subject_dir": getattr(args, "subject_dir", None)
+                        or subject_dir,
+                        "backend": getattr(args, "backend", None),
+                    }
+                )
+
+            if not hemi_specs:
+                print(
+                    f"Error: No autoflatten patch files found in {patch_dir} "
+                    f"for hemisphere(s): {', '.join(hemis)}"
+                )
+                return 1
+
+            if args.output:
+                output_path = os.path.abspath(args.output)
+            else:
+                default_name = (
+                    "autoflatten_report.html"
+                    if len(hemi_specs) > 1
+                    else f"{hemi_specs[0]['hemi']}.autoflatten.report.html"
+                )
+                output_path = os.path.join(patch_dir, default_name)
+
+            report_file = create_report(
+                output_path=output_path,
+                subject=subject,
+                subject_dir=getattr(args, "subject_dir", None) or subject_dir,
+                hemispheres=hemi_specs,
+                target_faces=target_faces,
+                overwrite=overwrite,
+                verbose=True,
+            )
+        else:
+            # Single patch or flat patch file
+            basename = os.path.basename(target)
+            is_flat = ".flat." in basename
+            patch_path = None if is_flat else target
+            flat_patch_path = target if is_flat else None
+            if is_flat:
+                orig_cand = target.replace(".flat.patch.3d", ".patch.3d")
+                if orig_cand != target and os.path.isfile(orig_cand):
+                    patch_path = orig_cand
+
+            if args.output:
+                output_path = os.path.abspath(args.output)
+            else:
+                output_path = (
+                    re.sub(r"\.3d$", "", target) + ".report.html"
+                    if target.endswith(".3d")
+                    else target + ".report.html"
+                )
+
+            report_file = create_report(
+                output_path=output_path,
+                subject_dir=getattr(args, "subject_dir", None),
+                patch_path=patch_path,
+                flat_patch_path=flat_patch_path,
+                base_surface_path=getattr(args, "base_surface", None),
+                backend=getattr(args, "backend", None),
+                target_faces=target_faces,
+                overwrite=overwrite,
+                verbose=True,
+            )
+
+        print(f"Successfully generated HTML report: {report_file}")
+        return 0
+    except Exception as e:
+        print(f"Failed to generate HTML report: {e}")
         traceback.print_exc()
         return 1
 
@@ -1318,6 +1560,11 @@ def add_common_args(parser):
         action="store_true",
         help="Process hemispheres in parallel",
     )
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip generating the HTML QC report",
+    )
 
 
 def main():
@@ -1342,7 +1589,10 @@ Examples:
   # Use FreeSurfer backend instead of pyflatten:
   autoflatten /path/to/subjects/sub-01 --backend freesurfer
 
-  # Plot a flattened surface:
+  # Generate an interactive HTML QC report from existing outputs:
+  autoflatten report /path/to/subjects/sub-01
+
+  # Plot a flattened surface as static PNG:
   autoflatten plot-flatmap lh.autoflatten.flat.patch.3d --subject-dir /path/to/subject/surf
 """,
     )
@@ -1405,11 +1655,68 @@ Examples:
         "--subject",
         help="FreeSurfer subject ID (needed for freesurfer backend)",
     )
+    parser_flatten.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip generating the HTML QC report",
+    )
     add_backend_args(parser_flatten)
     add_pyflatten_args(parser_flatten)
     add_riga_args(parser_flatten)
     add_freesurfer_args(parser_flatten)
     parser_flatten.set_defaults(func=cmd_flatten)
+
+    # 'report' subcommand
+    parser_report = subparsers.add_parser(
+        "report",
+        help="Generate an interactive HTML QC report from existing outputs",
+    )
+    parser_report.add_argument(
+        "target",
+        help="Path to FreeSurfer subject directory, surf directory, or patch/flat-patch file",
+    )
+    parser_report.add_argument(
+        "--subject-dir",
+        help="Path to FreeSurfer subject directory (auto-detected when possible)",
+    )
+    parser_report.add_argument(
+        "--base-surface",
+        help="Path to base 3D surface file (e.g., lh.fiducial)",
+    )
+    parser_report.add_argument(
+        "--output-dir",
+        help="Directory containing patch files (when target is a subject directory)",
+    )
+    parser_report.add_argument(
+        "--hemispheres",
+        choices=["lh", "rh", "both"],
+        default="both",
+        help="Hemispheres to include when target is a directory (default: both)",
+    )
+    parser_report.add_argument(
+        "--backend",
+        choices=["pyflatten", "riga", "freesurfer", "projection"],
+        default=None,
+        help="Override backend label (auto-detected from log file by default)",
+    )
+    parser_report.add_argument(
+        "-o",
+        "--output",
+        help="Output path for the HTML report",
+    )
+    parser_report.add_argument(
+        "--target-faces",
+        type=int,
+        default=8000,
+        help="Target decimated face count for interactive 3D/2D previews (default: 8000)",
+    )
+    parser_report.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=True,
+        help="Overwrite existing report file (default: True)",
+    )
+    parser_report.set_defaults(func=cmd_report)
 
     # 'plot-flatmap' subcommand
     parser_plot_flatmap = subparsers.add_parser(
@@ -1528,6 +1835,7 @@ Examples:
     known_commands = {
         "project",
         "flatten",
+        "report",
         "plot-flatmap",
         "plot-projection",
         "render-snapshots",
@@ -1547,6 +1855,8 @@ Examples:
         return cmd_project(args)
     elif args.command == "flatten":
         return cmd_flatten(args)
+    elif args.command == "report":
+        return cmd_report(args)
     elif args.command == "plot-flatmap":
         return cmd_plot_flatmap(args)
     elif args.command == "plot-projection":
