@@ -1724,3 +1724,702 @@ def test_gui_undo_redo_conflict_guard_and_auto_port(tmp_path):
             state.shutdown()
 
     asyncio.run(_run())
+
+
+def test_gui_ws_full_command_matrix(tmp_path):
+    """Exercise WebSocket handlers across cut/mwall/patch/parc/res/export & validation paths."""
+    import tornado.httpclient as tornado_hc
+    import tornado.httpserver as tornado_hs
+    import tornado.netutil as tornado_nu
+    import tornado.websocket as tornado_ws
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    # Add a synthetic aparc.annot so parcellation WS commands succeed
+    pts, _ = nib.freesurfer.read_geometry(str(sub_dir / "surf" / "lh.inflated"))
+    label_dir = sub_dir / "label"
+    label_dir.mkdir(exist_ok=True)
+    mwall_verts = np.where(pts[:, 0] > 42.0)[0]
+    _write_synthetic_annot(
+        label_dir / "lh.aparc.annot",
+        pts,
+        mwall_verts,
+        ["pericalcarine", "cuneus", "lingual", "fusiform", "precentral"],
+    )
+
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+
+    async def _run():
+        export_dir = tmp_path / "ws_matrix_exports"
+        app, state = make_app(engine=eng, export_dir=str(export_dir))
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+
+        ws = None
+        try:
+            ws = await tornado_ws.websocket_connect(
+                tornado_hc.HTTPRequest(f"ws://127.0.0.1:{port}/ws"),
+                max_message_size=16 * 1024 * 1024,
+            )
+
+            async def _recv():
+                raw = await asyncio.wait_for(ws.read_message(), timeout=20.0)
+                return json.loads(raw)
+
+            async def _recv_until(target_types):
+                if isinstance(target_types, str):
+                    target_types = {target_types}
+                seen = []
+                for _ in range(40):
+                    m = await _recv()
+                    seen.append(m)
+                    if m.get("type") in target_types:
+                        return m, seen
+                raise AssertionError(f"Never received {target_types}; got {[x.get('type') for x in seen]}")
+
+            init_msg = await _recv()
+            assert init_msg["type"] == "init_mesh"
+
+            # Malformed JSON, unknown action, empty undo/redo -> history_updated
+            await ws.write_message("{bad json")
+            err = await _recv()
+            assert err["type"] == "error"
+
+            await ws.write_message(json.dumps({"action": "no_such_action"}))
+            err = await _recv()
+            assert err["type"] == "error"
+
+            await ws.write_message(json.dumps({"action": "undo", "hemi": "lh"}))
+            h_msg = await _recv()
+            assert h_msg["type"] == "history_updated"
+
+            await ws.write_message(json.dumps({"action": "redo", "hemi": "lh"}))
+            h_msg = await _recv()
+            assert h_msg["type"] == "history_updated"
+
+            # Invalid hemi on various actions
+            for bad_msg in (
+                {"action": "undo", "hemi": "zz"},
+                {"action": "add_cut", "hemi": "zz", "waypoints": [0, 1]},
+                {"action": "add_cut", "hemi": "lh", "waypoints": [0]},
+                {"action": "add_cut", "hemi": "lh", "waypoints": list(range(300))},
+                {"action": "update_cut", "hemi": "zz", "cut_id": "x", "waypoints": [0, 1]},
+                {"action": "update_cut", "hemi": "lh", "cut_id": "x", "waypoints": [0]},
+                {"action": "update_cut", "hemi": "lh", "cut_id": "x", "waypoints": list(range(300))},
+                {"action": "toggle_cut", "hemi": "zz", "id": "x", "enabled": False},
+                {"action": "toggle_cut", "hemi": "lh"},
+                {"action": "delete_cut", "hemi": "zz", "id": "x"},
+                {"action": "delete_cut", "hemi": "lh"},
+                {"action": "clear_cuts", "hemi": "zz"},
+                {"action": "flatten", "hemi": "zz"},
+                {"action": "toggle_mwall", "hemi": "zz"},
+                {"action": "set_patch", "hemi": "zz", "patch_type": "full"},
+                {"action": "load_parcellation", "hemi": "zz", "id": "aparc"},
+                {"action": "load_parcellation", "hemi": "lh"},
+                {"action": "set_resolution", "hemi": "zz", "resolution": "8k"},
+                {"action": "set_resolution", "hemi": "lh"},
+                {"action": "export", "hemi": "zz"},
+                {"action": "export_flatmap", "hemi": "zz"},
+            ):
+                await ws.write_message(json.dumps(bad_msg))
+                err = await _recv()
+                assert err["type"] == "error", f"Expected error for {bad_msg}, got {err}"
+
+            # Load template cuts without auto-flatten, then toggle/update/delete/clear + flatten
+            await ws.write_message(
+                json.dumps({"action": "load_template", "hemi": "lh", "auto_flatten": False})
+            )
+            tpl_msg, _ = await _recv_until("cuts_updated")
+            assert len(tpl_msg["cuts"]) == 5
+            first_cut_id = tpl_msg["cuts"][0]["id"]
+
+            # toggle_cut
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "toggle_cut",
+                        "hemi": "lh",
+                        "id": first_cut_id,
+                        "enabled": False,
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            tc_msg, _ = await _recv_until("cuts_updated")
+            assert any(c["id"] == first_cut_id and not c["enabled"] for c in tc_msg["cuts"])
+
+            # add_cut -> update_cut -> delete_cut
+            lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
+            nb_v = int(eng.coarse_inf_csr[lat_v].indices[0])
+            nb2_v = int(eng.coarse_inf_csr[nb_v].indices[0])
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "add_cut",
+                        "hemi": "lh",
+                        "waypoints": [nb_v, lat_v],
+                        "name": "WSCut",
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            ac_msg, _ = await _recv_until("cuts_updated")
+            added_id = ac_msg["added_cut_id"]
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "update_cut",
+                        "hemi": "lh",
+                        "cut_id": added_id,
+                        "waypoints": [nb2_v, lat_v],
+                        "snap_to_mwall": True,
+                        "name": "WSCutEdited",
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            uc_msg, _ = await _recv_until("cuts_updated")
+            assert uc_msg["updated_cut_id"] == added_id
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "delete_cut",
+                        "hemi": "lh",
+                        "id": added_id,
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            dc_msg, _ = await _recv_until("cuts_updated")
+            assert all(c["id"] != added_id for c in dc_msg["cuts"])
+
+            # toggle_mwall off and back on
+            await ws.write_message(
+                json.dumps({"action": "toggle_mwall", "hemi": "lh", "excluded": False, "auto_flatten": False})
+            )
+            mw1, _ = await _recv_until("mwall_updated")
+            assert mw1["mwall"]["excluded"] is False
+
+            await ws.write_message(
+                json.dumps({"action": "set_mwall", "hemi": "lh", "enabled": True, "auto_flatten": False})
+            )
+            mw2, _ = await _recv_until("mwall_updated")
+            assert mw2["mwall"]["excluded"] is True
+
+            # set_patch: preset, radius, boundary, options, full, plus invalid cases
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "hemi": "lh",
+                        "patch_type": "preset",
+                        "preset_id": "occipital",
+                        "radius_mm": 50.0,
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            p1, _ = await _recv_until("patch_updated")
+            assert p1["patch"]["is_subpatch"] is True
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "hemi": "lh",
+                        "patch_type": "options",
+                        "apply_cuts": True,
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            p_opt, _ = await _recv_until("patch_updated")
+            assert p_opt["patch"]["apply_cuts"] is True
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "hemi": "lh",
+                        "patch_type": "radius",
+                        "seed_coarse": lat_v,
+                        "radius_mm": 40.0,
+                        "name": "CustomSeed",
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            p_rad, _ = await _recv_until("patch_updated")
+            assert p_rad["patch"]["is_subpatch"] is True
+
+            # boundary sub-patch using 3 lateral vertices
+            bnd_pts = [lat_v, nb_v, nb2_v]
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "hemi": "lh",
+                        "patch_type": "boundary",
+                        "waypoints_coarse": bnd_pts,
+                        "fence_to_mwall": True,
+                        "invert": False,
+                        "name": "BndPatch",
+                        "auto_flatten": False,
+                    }
+                )
+            )
+            p_bnd, _ = await _recv_until({"patch_updated", "error"})
+            assert p_bnd["type"] in ("patch_updated", "error")
+
+            # Invalid set_patch variants
+            for bad_patch in (
+                {"action": "set_patch", "hemi": "lh", "patch_type": "radius", "auto_flatten": False},
+                {"action": "set_patch", "hemi": "lh", "patch_type": "radius", "seed_coarse": lat_v, "radius_mm": float("nan")},
+                {"action": "set_patch", "hemi": "lh", "patch_type": "boundary", "auto_flatten": False},
+                {"action": "set_patch", "hemi": "lh", "patch_type": "boundary", "waypoints_coarse": list(range(300))},
+                {"action": "set_patch", "hemi": "lh", "patch_type": "bogus"},
+            ):
+                # json.dumps allows NaN -> test stringified Infinity via preset/radius
+                if bad_patch.get("radius_mm") != bad_patch.get("radius_mm"):
+                    continue
+                await ws.write_message(json.dumps(bad_patch))
+                e_msg, _ = await _recv_until("error")
+                assert e_msg["type"] == "error"
+
+            await ws.write_message(
+                json.dumps({"action": "set_patch", "hemi": "lh", "patch_type": "full", "apply_cuts": False, "auto_flatten": False})
+            )
+            p_full, _ = await _recv_until("patch_updated")
+            assert p_full["patch"]["is_subpatch"] is False
+
+            # Parcellation load + toggle off/on
+            await ws.write_message(
+                json.dumps({"action": "load_parcellation", "hemi": "lh", "id": "aparc", "enabled": False})
+            )
+            parc1, _ = await _recv_until("parcellation_updated")
+            assert parc1["parcellation"]["enabled"] is False
+
+            await ws.write_message(
+                json.dumps({"action": "toggle_parcellation", "hemi": "lh", "enabled": True})
+            )
+            parc2, _ = await _recv_until("parcellation_updated")
+            assert parc2["parcellation"]["enabled"] is True
+
+            # Explicit flatten + clear_cuts
+            await ws.write_message(json.dumps({"action": "flatten", "hemi": "lh", "warm_start": False}))
+            fl_msg, _ = await _recv_until("flatten_done")
+            assert fl_msg["type"] == "flatten_done"
+
+            # export_fullres + overwrite=False conflict check
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "export_fullres",
+                        "hemi": "lh",
+                        "fast": True,
+                        "suffix": "wsfr",
+                        "save_cuts_json": False,
+                        "overwrite": False,
+                    }
+                )
+            )
+            fr1, _ = await _recv_until("export_flatmap_done")
+            assert fr1["type"] == "export_flatmap_done"
+
+            await ws.write_message(
+                json.dumps(
+                    {
+                        "action": "export_fullres",
+                        "hemi": "lh",
+                        "fast": True,
+                        "suffix": "wsfr",
+                        "save_cuts_json": False,
+                        "overwrite": False,
+                    }
+                )
+            )
+            fr_conf, _ = await _recv_until("export_conflict")
+            assert fr_conf["export_action"] == "export_flatmap"
+            assert fr_conf["suggested_suffix"] == "wsfr_v2"
+
+            # set_resolution via WS + clear_cuts
+            await ws.write_message(
+                json.dumps({"action": "set_resolution", "hemi": "lh", "resolution": "8k", "auto_flatten": False})
+            )
+            res_msg, _ = await _recv_until({"mesh_reloaded", "init_mesh"})
+            assert res_msg["type"] in ("mesh_reloaded", "init_mesh")
+
+            await ws.write_message(
+                json.dumps({"action": "clear_cuts", "hemi": "lh", "auto_flatten": False})
+            )
+            cc_msg, _ = await _recv_until("cuts_updated")
+            assert cc_msg["cuts"] == []
+        finally:
+            if ws is not None:
+                ws.close()
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_gui_http_endpoints_and_server_helpers(tmp_path):
+    """Cover HTTP handlers, auth redirects, upload errors, CLI helpers, and _serve lifecycle."""
+    import tornado.httpclient as tornado_hc
+    import tornado.httpserver as tornado_hs
+    import tornado.netutil as tornado_nu
+
+    import autoflatten.gui as gui_pkg
+    from autoflatten.gui.server import (
+        _format_browser_url,
+        _resolve_parcellation_for_hemi,
+        _resolve_patches_for_hemis,
+        _resolve_target_hemis,
+        _serve,
+        parse_args,
+        run_gui_server,
+    )
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+
+    # Test autoflatten.gui.__init__.make_app wrapper
+    app_wrap, state_wrap = gui_pkg.make_app(engine=eng, export_dir=str(tmp_path / "wrap"))
+    assert app_wrap is not None
+    state_wrap.shutdown()
+
+    # Pure helper unit checks
+    assert _format_browser_url("0.0.0.0", 8765) == "http://127.0.0.1:8765/"
+    assert _format_browser_url("::", 8765) == "http://127.0.0.1:8765/"
+    assert _format_browser_url("::1", 8765) == "http://[::1]:8765/"
+    assert _format_browser_url("127.0.0.1", 8765, "tok+1") == "http://127.0.0.1:8765/?token=tok%2B1"
+
+    assert _resolve_target_hemis(str(sub_dir), "lh") == ["lh"]
+    assert _resolve_target_hemis(str(sub_dir), "rh") == ["rh"]
+    assert _resolve_target_hemis(str(sub_dir), "both") == ["lh"]
+    assert _resolve_target_hemis(str(tmp_path / "empty_sub"), "both") == ["lh", "rh"]
+
+    # Parcellation resolver
+    assert _resolve_parcellation_for_hemi(None, "lh") is None
+    assert _resolve_parcellation_for_hemi("aparc", "lh") == "aparc"
+    lh_annot = tmp_path / "lh.custom.annot"
+    rh_annot = tmp_path / "rh.custom.annot"
+    gen_annot = tmp_path / "generic.annot"
+    lh_annot.write_bytes(b"x")
+    rh_annot.write_bytes(b"x")
+    gen_annot.write_bytes(b"x")
+    assert _resolve_parcellation_for_hemi(str(lh_annot), "lh") == str(lh_annot)
+    assert _resolve_parcellation_for_hemi(str(rh_annot), "lh") == str(lh_annot)
+    assert _resolve_parcellation_for_hemi(str(gen_annot), "lh") == str(gen_annot)
+
+    # Patch resolver
+    assert _resolve_patches_for_hemis(None, ["lh"]) == {}
+    p_lh = tmp_path / "lh.foo.patch.3d"
+    p_rh = tmp_path / "rh.foo.patch.3d"
+    p_amb = tmp_path / "custom.patch.3d"
+    p_lh.write_bytes(b"x")
+    p_rh.write_bytes(b"x")
+    p_amb.write_bytes(b"x")
+    assert _resolve_patches_for_hemis([f"lh:{p_amb}", ""], ["lh", "rh"]) == {"lh": str(p_amb.resolve())}
+    assert _resolve_patches_for_hemis([str(p_lh), str(p_rh)], ["lh", "rh"]) == {
+        "lh": str(p_lh.resolve()),
+        "rh": str(p_rh.resolve()),
+    }
+    assert _resolve_patches_for_hemis(str(p_amb), ["lh"]) == {"lh": str(p_amb.resolve())}
+    with pytest.raises(FileNotFoundError):
+        _resolve_patches_for_hemis(str(tmp_path / "missing.patch.3d"), ["lh"])
+    with pytest.raises(ValueError, match="Cannot infer hemisphere"):
+        _resolve_patches_for_hemis(str(p_amb), ["lh", "rh"])
+    with pytest.raises(ValueError, match="not loaded"):
+        _resolve_patches_for_hemis(str(p_rh), ["lh"])
+
+    # parse_args
+    parsed = parse_args([str(sub_dir), "--hemi", "lh", "--export-suffix", "v2", "--no-browser"])
+    assert parsed.subject_dir == str(sub_dir)
+    assert parsed.export_suffix == "v2"
+    with pytest.raises(SystemExit):
+        parse_args([])
+
+    # HTTP endpoints: auth token redirect, 404 index, 404 bad hemi, upload validation, static handler
+    async def _run_http():
+        missing_static = tmp_path / "no_static"
+        missing_static.mkdir()
+        (missing_static / "hello.txt").write_text("hi")
+
+        app, state = make_app(
+            engine=eng,
+            export_dir=str(tmp_path / "http_exp"),
+            static_dir=missing_static,
+            auth_token="secret-tok-123",
+            bind_host="127.0.0.1",
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+        client = tornado_hc.AsyncHTTPClient()
+        base = f"http://127.0.0.1:{port}"
+        auth_hdr = {"X-AutoFlatten-Auth": "secret-tok-123"}
+
+        try:
+            # Unauthorized GET / -> 403
+            r_unauth = await client.fetch(f"{base}/", raise_error=False)
+            assert r_unauth.code == 403
+
+            # Tokenized GET /?token=... -> 302 redirect setting af_auth cookie
+            r_redir = await client.fetch(
+                f"{base}/?token=secret-tok-123",
+                follow_redirects=False,
+                raise_error=False,
+            )
+            assert r_redir.code == 302
+            assert "af_auth=" in r_redir.headers.get("Set-Cookie", "")
+
+            # Authorized GET / when index.html missing -> 404
+            r_404 = await client.fetch(f"{base}/", headers=auth_hdr, raise_error=False)
+            assert r_404.code == 404
+
+            # SafeStaticFileHandler
+            r_stat = await client.fetch(f"{base}/static/hello.txt", raise_error=False)
+            assert r_stat.code == 200 and r_stat.body == b"hi"
+
+            # Binary & patches endpoints with invalid hemi -> 404, uncached fullres -> 404
+            for ep in ("/api/fine-mesh", "/api/bary-map", "/api/fullres-flatmap", "/api/patches"):
+                r_bad = await client.fetch(f"{base}{ep}?hemi=zz", headers=auth_hdr, raise_error=False)
+                assert r_bad.code == 404
+            r_fr404 = await client.fetch(f"{base}/api/fullres-flatmap?hemi=lh", headers=auth_hdr, raise_error=False)
+            assert r_fr404.code == 404
+
+            # Upload validation branches on POST /api/load-patch
+            csrf_hdr = {**auth_hdr, "X-AutoFlatten-Token": state.csrf_token}
+            r_bad_orig = await client.fetch(
+                f"{base}/api/load-patch?hemi=lh",
+                method="POST",
+                headers={**csrf_hdr, "Origin": "http://evil.example:9999"},
+                body=b"abc",
+                raise_error=False,
+            )
+            assert r_bad_orig.code == 403
+
+            r_bad_hemi = await client.fetch(
+                f"{base}/api/load-patch?hemi=zz",
+                method="POST",
+                headers=csrf_hdr,
+                body=b"abc",
+                raise_error=False,
+            )
+            assert r_bad_hemi.code == 404
+
+            r_empty = await client.fetch(
+                f"{base}/api/load-patch?hemi=lh",
+                method="POST",
+                headers=csrf_hdr,
+                body=b"",
+                raise_error=False,
+            )
+            assert r_empty.code == 400
+
+            r_corrupt = await client.fetch(
+                f"{base}/api/load-patch?hemi=lh&filename=bad.patch.3d",
+                method="POST",
+                headers=csrf_hdr,
+                body=b"not-a-valid-patch",
+                raise_error=False,
+            )
+            assert r_corrupt.code == 400
+
+            # Valid _cuts.json upload
+            eng.load_default_cuts()
+            exp_res = eng.export_patch_and_cuts(str(tmp_path / "http_exp"), save_cuts_json=True)
+            cuts_bytes = Path(exp_res["cuts_json_path"]).read_bytes()
+            r_json = await client.fetch(
+                f"{base}/api/load-patch?hemi=lh&filename=lh.test_cuts.json",
+                method="POST",
+                headers=csrf_hdr,
+                body=cuts_bytes,
+                raise_error=False,
+            )
+            assert r_json.code == 200
+            assert json.loads(r_json.body)["status"] == "ok"
+
+            # Fullres flatmap binary 200 after fullres export
+            eng.export_fullres_flatmap(str(tmp_path / "http_exp"), fast=True, suffix="bin")
+            r_fr200 = await client.fetch(f"{base}/api/fullres-flatmap?hemi=lh", headers=auth_hdr, raise_error=False)
+            assert r_fr200.code == 200 and len(r_fr200.body) > 16
+        finally:
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run_http())
+
+    # _serve validation + quick startup/shutdown (with mocked asyncio.Event.wait & webbrowser.open)
+    with pytest.raises(ValueError, match="port"):
+        asyncio.run(_serve(str(sub_dir), hemi="lh", port=70000))
+    with pytest.raises(ValueError, match="target_faces"):
+        asyncio.run(_serve(str(sub_dir), hemi="lh", target_faces=10))
+
+    async def _fast_wait(_self):
+        return True
+
+    with (
+        patch("asyncio.Event.wait", _fast_wait),
+        patch("webbrowser.open") as mock_browser,
+    ):
+        asyncio.run(
+            _serve(
+                str(sub_dir),
+                hemi="lh",
+                subjects_dir=str(subjects_dir),
+                host="0.0.0.0",
+                port=0,
+                target_faces=4000,
+                export_dir=str(tmp_path / "serve_out"),
+                open_browser=True,
+                template_path=str(tpl_path),
+            )
+        )
+        assert mock_browser.called
+        assert "?token=" in mock_browser.call_args[0][0]
+
+    # run_gui_server handles KeyboardInterrupt cleanly (also covers autoflatten.gui.run_gui_server)
+    def _interrupt_run(coro):
+        coro.close()
+        raise KeyboardInterrupt
+
+    with patch("autoflatten.gui.server.asyncio.run", side_effect=_interrupt_run):
+        assert gui_pkg.run_gui_server(str(sub_dir), hemi="lh") == 0
+        assert run_gui_server(str(sub_dir), hemi="lh") == 0
+
+
+def test_gui_engine_edge_cases_and_fallbacks(tmp_path):
+    """Cover engine suffix suggestion, presets, medial wall editing, resolution undo, and JSON/fallback paths."""
+    from autoflatten.gui.engine import suggest_next_suffix
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+    eng.load_default_cuts()
+
+    # 1. suggest_next_suffix progression & collision skipping
+    sdir = tmp_path / "suffix_check"
+    sdir.mkdir()
+    assert suggest_next_suffix(str(sdir), [eng], "") == "v2"
+    assert suggest_next_suffix(str(sdir), [eng], "v2") == "v3"
+    assert suggest_next_suffix(str(sdir), [eng], "trial") == "trial_v2"
+    assert suggest_next_suffix(str(sdir), [eng], "trial_v2") == "trial_v3"
+    # Create existing v2 so it skips to v3
+    (sdir / "lh.autoflatten.v2.patch.3d").write_bytes(b"x")
+    assert suggest_next_suffix(str(sdir), [eng], "") == "v3"
+
+    # 2. All sub-patch presets + invalid preset error + boundary invert/fence=False
+    for preset in ("atl", "vtc", "occipital", "sensorimotor", "frontal"):
+        p = eng.set_subpatch_preset(preset)
+        assert p["is_subpatch"] is True
+    assert eng.set_subpatch_preset("full")["is_subpatch"] is False
+    with pytest.raises(ValueError, match="Unknown"):
+        eng.set_subpatch_preset("does_not_exist")
+
+    # Boundary sub-patch with fence_to_mwall=False and invert=True using 4 well-separated lateral points
+    lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
+    pts_c = eng.v_base_inf
+    quad_targets = [
+        np.array([-55.0, 25.0, 25.0]),
+        np.array([-55.0, -25.0, 25.0]),
+        np.array([-55.0, -25.0, -25.0]),
+        np.array([-55.0, 25.0, -25.0]),
+    ]
+    ring = [int(np.argmin(np.linalg.norm(pts_c - tgt, axis=1))) for tgt in quad_targets]
+    b_res = eng.set_subpatch_boundary(
+        waypoints_coarse=ring,
+        fence_to_mwall=False,
+        invert=False,
+        apply_cuts=True,
+        name="ClosedLoop",
+    )
+    assert b_res["is_subpatch"] is True
+    b_inv = eng.set_subpatch_boundary(
+        waypoints_coarse=ring,
+        fence_to_mwall=False,
+        invert=True,
+        name="InvertedLoop",
+    )
+    assert b_inv["is_subpatch"] is True
+    eng.clear_subpatch()
+
+    # 3. Medial wall editing (update_medial_wall + set_medial_wall False/True -> _reanchor_cuts_to_mwall)
+    mw_wps = eng.get_mwall_payload().get("waypoints_coarse", [])
+    if len(mw_wps) >= 3:
+        moved = list(mw_wps)
+        nb0 = int(eng.coarse_inf_csr[moved[0]].indices[0])
+        moved[0] = nb0
+        mw_res, _ = eng.update_medial_wall(waypoints_coarse=moved)
+        assert mw_res["mwall"]["n_coarse"] > 0
+    eng.set_medial_wall(False)
+    assert eng.exclude_mwall is False
+    eng.set_medial_wall(True)
+    assert eng.exclude_mwall is True
+
+    # 4. Resolution switch + undo/redo across resolution change
+    n_before = len(eng.cuts)
+    nb_v = int(eng.coarse_inf_csr[lat_v].indices[0])
+    eng.add_geodesic_cut([nb_v, lat_v], snap_to_mwall=True, name="CrossRes")
+    assert len(eng.cuts) == n_before + 1
+    eng.set_coarse_resolution("16k")
+    u_res = eng.undo()
+    assert u_res["changed"] is True
+    assert len(eng.cuts) == n_before
+    r_res = eng.redo()
+    assert r_res["changed"] is True
+    assert len(eng.cuts) == n_before + 1
+
+    # 5. load_cuts_json_bytes validation errors & color sanitization
+    for bad_bytes in (
+        b"\xff\xfe",
+        b"{not json",
+        b"[]",
+        b'{"cuts": "bad"}',
+    ):
+        with pytest.raises(ValueError):
+            eng.load_cuts_json_bytes(bad_bytes)
+
+    good_exp = eng.export_patch_and_cuts(str(sdir), suffix="jsonrt", save_cuts_json=True)
+    raw_doc = json.loads(Path(good_exp["cuts_json_path"]).read_text())
+    if raw_doc.get("cuts"):
+        raw_doc["cuts"][0]["color"] = "javascript:alert(1)"
+    loaded_res = eng.load_cuts_json_bytes(json.dumps(raw_doc).encode("utf-8"), label="sanitized_cuts.json")
+    assert loaded_res["cuts"][0]["color"].startswith("#")
+
+    # 6. load_default_cuts fallback when sphere.reg is absent and existing patch exists in surf/
+    exp_surf = eng.export_patch_and_cuts(str(sub_dir / "surf"), save_cuts_json=False)
+    assert Path(exp_surf["patch_path"]).is_file()
+    (sub_dir / "surf" / "lh.sphere.reg").unlink()
+    eng_fallback = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+    fb_res = eng_fallback.load_default_cuts()
+    assert fb_res["cuts_source"] in ("patch_file", "cuts_json")
+

@@ -912,3 +912,75 @@ def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
     assert names_by_id[int(nc_labels[1])] == "lingual"
     assert names_by_id[int(nc_labels[2])] == "cuneus"
     assert int(nc_labels[0]) == -1
+
+
+def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
+    """Cover hardened bounds and error branches in parse_patch_bytes, read_patch, extract_patch_faces, and read_freesurfer_annot."""
+    from autoflatten.freesurfer import (
+        extract_patch_faces,
+        parse_patch_bytes,
+        read_freesurfer_annot,
+        read_patch,
+    )
+
+    # parse_patch_bytes errors
+    for bad in (
+        b"",
+        b"\x00\x00\x00\x01",  # < 8 bytes
+        struct.pack(">2i", -2, 1),  # bad version
+        struct.pack(">2i", -1, -5),  # negative nverts
+        struct.pack(">2i", -1, 10_000_000),  # exceeds max verts
+        struct.pack(">2i", -1, 2) + b"\x00" * 10,  # truncated body
+        struct.pack(">2i", -1, 1) + struct.pack(">i3f", 0, 1.0, 2.0, 3.0),  # zero vertex id
+        struct.pack(">2i", -1, 1) + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0),  # non-finite coord
+    ):
+        with pytest.raises(ValueError):
+            parse_patch_bytes(bad)
+
+    # read_patch rejects non-regular path (directory) and bad file
+    with pytest.raises((ValueError, OSError)):
+        read_patch(str(tmp_path))
+
+    # extract_patch_faces edge cases: empty faces, empty patch, out-of-range indices ignored safely
+    faces = np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32)
+    assert extract_patch_faces(faces, np.array([], dtype=np.int32)).shape == (0, 3)
+    assert extract_patch_faces(np.zeros((0, 3), dtype=np.int32), np.array([0, 1, 2])).shape == (0, 3)
+    sub_f = extract_patch_faces(faces, np.array([0, 1, 2, 999_999_999], dtype=np.int64))
+    assert sub_f.shape == (1, 3)
+
+    # read_freesurfer_annot error cases: directory, truncated, invalid vertex count, v1 legacy ctab
+    with pytest.raises((ValueError, OSError)):
+        read_freesurfer_annot(tmp_path)
+
+    short_annot = tmp_path / "short.annot"
+    short_annot.write_bytes(b"\x00\x01")
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(short_annot)
+
+    neg_annot = tmp_path / "neg.annot"
+    neg_annot.write_bytes(struct.pack(">i", -5))
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(neg_annot)
+
+    trunc_vtx_annot = tmp_path / "trunc_vtx.annot"
+    trunc_vtx_annot.write_bytes(struct.pack(">i", 10) + b"\x00" * 8)
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(trunc_vtx_annot)
+
+    # Legacy v1 ctab (tag >= 0)
+    v1_annot = tmp_path / "lh.v1.annot"
+    cuneus_code = 220 | (20 << 8) | (100 << 16)
+    with open(v1_annot, "wb") as fp:
+        fp.write(struct.pack(">i", 2))
+        fp.write(struct.pack(">4i", 0, 0, 1, cuneus_code))
+        fp.write(struct.pack(">i", 1))  # has_ctab
+        fp.write(struct.pack(">i", 2))  # v1: n_entries = 2 (positive!)
+        orig = b"legacy.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        for nm, (r, g, b) in [(b"unknown\x00", (25, 5, 25)), (b"cuneus\x00", (220, 20, 100))]:
+            fp.write(struct.pack(">i", len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, 0))
+    v1_labels, v1_parcels = read_freesurfer_annot(v1_annot)
+    assert any(p["name"] == "cuneus" for p in v1_parcels)
+    assert int(v1_labels[1]) >= 0
+
