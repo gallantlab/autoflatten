@@ -62,7 +62,7 @@ Repository = "https://github.com/gallantlab/autoflatten"
 include = ["autoflatten*"]
 
 [tool.setuptools.package-data]
-autoflatten = ["default_templates/*.json", "gui/static/*"]
+autoflatten = ["project/default_templates/*.json", "gui/static/*"]
 
 [tool.codespell]
 skip = ".git*"
