@@ -58,8 +58,12 @@ from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_pa
 
 
 # =============================================================================
-# Configuration
+# Configuration & Exceptions
 # =============================================================================
+
+
+class RigaCancelledError(Exception):
+    """Raised when a RIGA solve is cancelled via ``should_cancel``."""
 
 
 @dataclass
@@ -1359,11 +1363,15 @@ def _run_smacof_loop(
     cb: Optional[Callable] = None,
     prolong_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     snap_stride: int = 1,
+    snapshot_min_interval_s: float = 0.0,
+    should_cancel: Optional[Callable[[], bool]] = None,
     history: Optional[list[dict]] = None,
     stage_name: str = "stage1a",
     t0_wall: Optional[float] = None,
 ) -> tuple[np.ndarray, float]:
     """Run Anderson-accelerated coupled k-ring SMACOF + ARAP fixed-point loop."""
+    if should_cancel is not None and should_cancel():
+        raise RigaCancelledError()
     uv = uv - uv.mean(axis=0, keepdims=True)
     n_v = len(uv)
     lw_r = np.concatenate([eu, ev, np.arange(n_v, dtype=np.int32)])
@@ -1406,8 +1414,11 @@ def _run_smacof_loop(
 
     small_streak = 0
     area_scale = max(float(orig_area), 1e-300)
+    last_snap_t = -1e30
 
     for it in range(n_iters):
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
         uv_next = igl.min_quad_with_fixed_solve(mq, -rhs, z1, z0)
         uv_next -= uv_next.mean(axis=0, keepdims=True)
         fr = (uv_next - uv).ravel()
@@ -1471,13 +1482,22 @@ def _run_smacof_loop(
         done = small_streak >= 2 or it == n_iters - 1
 
         if cb is not None and (it == 0 or (it + 1) % max(1, snap_stride) == 0 or done):
-            uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
-            cb = _emit_snapshot(
-                cb,
-                uv_snap,
-                iteration=it + 1,
-                energy=float(e_curr),
-            )
+            now_t = time.perf_counter()
+            if (
+                snapshot_min_interval_s <= 0.0
+                or it == 0
+                or done
+                or (now_t - last_snap_t) >= snapshot_min_interval_s
+            ):
+                last_snap_t = now_t
+                uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
+                cb = _emit_snapshot(
+                    cb,
+                    uv_snap,
+                    iteration=it + 1,
+                    max_iters=int(n_iters),
+                    energy=float(e_curr),
+                )
 
         if small_streak >= 2:
             break
@@ -1500,11 +1520,15 @@ def _run_sobolev_lbfgs(
     cb: Optional[Callable] = None,
     prolong_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     snap_stride: int = 1,
+    snapshot_min_interval_s: float = 0.0,
+    should_cancel: Optional[Callable[[], bool]] = None,
     history: Optional[list[dict]] = None,
     stage_name: str = "stage3",
     t0_wall: Optional[float] = None,
 ) -> tuple[np.ndarray, float]:
     """Run flip-free Sobolev-preconditioned L-BFGS with steepest reset & Armijo."""
+    if should_cancel is not None and should_cancel():
+        raise RigaCancelledError()
     z0 = np.zeros((0, 2), dtype=np.float64)
     area_scale = max(float(orig_area), 1e-300)
     eps_area = 1e-16 * area_scale
@@ -1541,7 +1565,10 @@ def _run_sobolev_lbfgs(
             }
         )
 
+    last_snap_t = -1e30
     for it in range(n_iters):
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
         grad_rms = float(np.sqrt(np.sum(grad * grad) / area_scale))
         if gtol > 0.0 and grad_rms < gtol:
             break
@@ -1656,14 +1683,23 @@ def _run_sobolev_lbfgs(
         done = small_f_streak >= 2 or it == n_iters - 1
 
         if cb is not None and (it == 0 or (it + 1) % max(1, snap_stride) == 0 or done):
-            uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
-            cb = _emit_snapshot(
-                cb,
-                uv_snap,
-                iteration=it + 1,
-                energy=float(f_val),
-                n_flipped=0,
-            )
+            now_t = time.perf_counter()
+            if (
+                snapshot_min_interval_s <= 0.0
+                or it == 0
+                or done
+                or (now_t - last_snap_t) >= snapshot_min_interval_s
+            ):
+                last_snap_t = now_t
+                uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
+                cb = _emit_snapshot(
+                    cb,
+                    uv_snap,
+                    iteration=it + 1,
+                    max_iters=int(n_iters),
+                    energy=float(f_val),
+                    n_flipped=0,
+                )
 
         if small_f_streak >= 2:
             break
@@ -1684,6 +1720,30 @@ def _trivial_single_triangle_uv(v3d: np.ndarray, faces: np.ndarray) -> np.ndarra
     uv[i2] = [x20, y20]
     uv -= uv.mean(axis=0, keepdims=True)
     return uv
+
+
+def warmup_riga_numba() -> None:
+    """Warm up RIGA's cached Numba kernels on a tiny 4-vertex disk mesh."""
+    v3d = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.866, 0.0],
+            [0.5, 0.289, 0.3],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    cfg = RigaConfig(
+        coarse_target_faces=100,
+        coarse_smacof_iters=2,
+        stage3_iters=2,
+        fine_k_ring=2,
+        verbose=False,
+    )
+    flattener = RigaFlattener(cfg)
+    flattener.load_arrays(v3d, faces)
+    flattener.run()
 
 
 # =============================================================================
@@ -1709,6 +1769,49 @@ class RigaFlattener:
         self.orig_area: Optional[float] = None
         self._boundary_loop: Optional[np.ndarray] = None
         self.history: list[dict] = []
+        self.last_kring: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        self.last_mean_pct_error: float = 0.0
+        self.used_warm_start: bool = False
+
+    def load_arrays(
+        self,
+        vertices_fiducial: np.ndarray,
+        faces: np.ndarray,
+        ref_vertices: Optional[np.ndarray] = None,
+        orig_indices: Optional[np.ndarray] = None,
+        is_border: Optional[np.ndarray] = None,
+        validate: bool = False,
+    ) -> None:
+        """Load an in-memory disk-topology patch without reading files from disk."""
+        v_fid = np.ascontiguousarray(vertices_fiducial, dtype=np.float64)
+        f_arr = np.ascontiguousarray(faces, dtype=np.int64)
+        v_ref = (
+            np.ascontiguousarray(ref_vertices, dtype=np.float64)
+            if ref_vertices is not None
+            else v_fid
+        )
+        self.fiducial_vertices = v_fid
+        self.vertices = v_ref
+        self.faces = f_arr
+        self.orig_indices = (
+            np.asarray(orig_indices, dtype=np.int64)
+            if orig_indices is not None
+            else np.arange(len(v_fid), dtype=np.int64)
+        )
+        self.is_border = (
+            np.asarray(is_border, dtype=np.int32)
+            if is_border is not None
+            else np.zeros(len(v_fid), dtype=np.int32)
+        )
+        if validate:
+            validate_topology(v_ref, f_arr, strict=self.config.strict_topology)
+        self._boundary_loop = igl.boundary_loop(f_arr)
+        self.orig_area = compute_3d_surface_area_np(v_fid, f_arr)
+        if self.orig_area <= 0.0:
+            raise ValueError(
+                f"Surface has non-positive area ({self.orig_area:.6f}). "
+                "Cannot flatten degenerate mesh."
+            )
 
     def load_data(self, patch_path: str, surface_path: str) -> None:
         """Load patch and base fiducial surface, clean components, verify topology."""
@@ -1775,7 +1878,13 @@ class RigaFlattener:
         if self.config.verbose:
             print(f"Original 3D patch surface area: {self.orig_area:.2f}")
 
-    def run(self, snapshot_callback: Optional[Callable] = None) -> np.ndarray:
+    def run(
+        self,
+        snapshot_callback: Optional[Callable] = None,
+        uv_init: Optional[np.ndarray] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        snapshot_min_interval_s: float = 0.0,
+    ) -> np.ndarray:
         """Run the multiscale RIGA flattening optimization."""
         if self.faces is None or (
             self.fiducial_vertices is None and self.vertices is None
@@ -1793,17 +1902,34 @@ class RigaFlattener:
                 threads_overridden = True
 
         try:
-            return self._run_impl(snapshot_callback=snapshot_callback)
+            return self._run_impl(
+                snapshot_callback=snapshot_callback,
+                uv_init=uv_init,
+                should_cancel=should_cancel,
+                snapshot_min_interval_s=snapshot_min_interval_s,
+            )
         finally:
             if threads_overridden:
                 numba.set_num_threads(prev_numba_threads)
 
-    def _run_impl(self, snapshot_callback: Optional[Callable] = None) -> np.ndarray:
+    def _run_impl(
+        self,
+        snapshot_callback: Optional[Callable] = None,
+        uv_init: Optional[np.ndarray] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        snapshot_min_interval_s: float = 0.0,
+    ) -> np.ndarray:
         """Execute RIGA solver stages inside configured threading scope."""
         t_start = time.perf_counter()
         cfg = self.config
         self.history = []
+        self.last_kring = None
+        self.last_mean_pct_error = 0.0
+        self.used_warm_start = False
         history = self.history if cfg.record_history else None
+
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
 
         v3d = np.ascontiguousarray(
             self.fiducial_vertices
@@ -1872,90 +1998,184 @@ class RigaFlattener:
                 f"threads={n_threads} ({time.perf_counter() - t_start:.2f}s)"
             )
 
-        # Check multiscale coarse-to-fine eligibility and topological disk validity.
-        coarse_data = None
-        if len(faces) > int(cfg.coarse_target_faces * 1.5):
-            coarse_data = self._decimate_coarse_disk(v3d, faces, cfg)
-
+        # Optional flip-free warm-start: bypass Tutte + global SMACOF when a valid
+        # initial UV is provided and locally untangles cleanly.
         eu_f = ev_f = ed_f = None
         n_flipped_init = 0
+        uv: Optional[np.ndarray] = None
 
-        if coarse_data is not None:
-            u_c, g_c, idx_i = coarse_data
-            mq_p = igl.min_quad_with_fixed_data()
-            ok_p = igl.min_quad_with_fixed_precompute(
-                l_pos_f, idx_i.astype(np.int64), sp.csc_matrix((0, n_v)), True, mq_p
-            )
-            if ok_p is False:
-                coarse_data = None
+        if uv_init is not None:
+            cand = np.asarray(uv_init, dtype=np.float64)
+            if cand.shape == (n_v, 2) and np.all(np.isfinite(cand)):
+                cand = cand.copy()
+                # Ensure positive CCW orientation before barrier check
+                v0_w, v1_w, v2_w = (
+                    cand[faces[:, 0]],
+                    cand[faces[:, 1]],
+                    cand[faces[:, 2]],
+                )
+                signed_w = 0.5 * (
+                    (v1_w[:, 0] - v0_w[:, 0]) * (v2_w[:, 1] - v0_w[:, 1])
+                    - (v2_w[:, 0] - v0_w[:, 0]) * (v1_w[:, 1] - v0_w[:, 1])
+                )
+                if float(np.sum(signed_w)) < 0.0:
+                    cand[:, 0] = -cand[:, 0]
+                n_flipped_init = count_flipped_triangles_np(cand, faces)
+                if _min_normalized_det(cand, faces, tri_areas) <= 1e-12:
+                    cand_unt = untangle_garanzha_all(
+                        cand,
+                        faces,
+                        m00,
+                        m01,
+                        m11,
+                        tri_areas,
+                        max_passes=3,
+                        local_only=True,
+                    )
+                    disp_rms = float(
+                        np.sqrt(np.mean(np.sum((cand_unt - cand) ** 2, axis=1)))
+                    )
+                    if _min_normalized_det(
+                        cand_unt, faces, tri_areas
+                    ) > 1e-12 and disp_rms < 0.08 * np.sqrt(max(orig_area, 1e-300)):
+                        cand = cand_unt
+                if _min_normalized_det(cand, faces, tri_areas) > 1e-12:
+                    uv = cand
+                    self.used_warm_start = True
+                    if snapshot_callback is not None:
+                        cb_init = _wrap_callback(snapshot_callback, "warm_start")
+                        _emit_snapshot(
+                            cb_init, uv, iteration=0, energy=0.0, n_flipped=0
+                        )
 
-        if coarse_data is not None:
-            u_c, g_c, idx_i = coarse_data
-            z0_p = np.zeros((0, 2), dtype=np.float64)
-            z_rhs_p = np.zeros((n_v, 2), dtype=np.float64)
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
 
-            def _prolong(uv_coarse: np.ndarray) -> np.ndarray:
-                return igl.min_quad_with_fixed_solve(
+        if uv is None:
+            # Check multiscale coarse-to-fine eligibility and topological disk validity.
+            coarse_data = None
+            if len(faces) > int(cfg.coarse_target_faces * 1.5):
+                coarse_data = self._decimate_coarse_disk(v3d, faces, cfg)
+
+            if should_cancel is not None and should_cancel():
+                raise RigaCancelledError()
+
+            if coarse_data is not None:
+                u_c, g_c, idx_i = coarse_data
+                mq_p = igl.min_quad_with_fixed_data()
+                ok_p = igl.min_quad_with_fixed_precompute(
+                    l_pos_f,
+                    idx_i.astype(np.int64),
+                    sp.csc_matrix((0, n_v)),
+                    True,
                     mq_p,
-                    z_rhs_p,
-                    np.ascontiguousarray(uv_coarse, dtype=np.float64),
-                    z0_p,
+                )
+                if ok_p is False:
+                    coarse_data = None
+
+            if coarse_data is not None:
+                u_c, g_c, idx_i = coarse_data
+                z0_p = np.zeros((0, 2), dtype=np.float64)
+                z_rhs_p = np.zeros((n_v, 2), dtype=np.float64)
+
+                def _prolong(uv_coarse: np.ndarray) -> np.ndarray:
+                    return igl.min_quad_with_fixed_solve(
+                        mq_p,
+                        z_rhs_p,
+                        np.ascontiguousarray(uv_coarse, dtype=np.float64),
+                        z0_p,
+                    )
+
+                uv_c, _, _, _, _ = self._run_coarse_stages(
+                    u_c,
+                    g_c,
+                    idx_i,
+                    ref_verts,
+                    indptr_f,
+                    indices_f,
+                    g_csr_f.data,
+                    orig_area,
+                    n_threads,
+                    cfg,
+                    snapshot_callback=snapshot_callback,
+                    prolong_fn=_prolong if snapshot_callback is not None else None,
+                    fine_faces=faces,
+                    snapshot_min_interval_s=snapshot_min_interval_s,
+                    should_cancel=should_cancel,
+                    history=history,
+                    t0_wall=t_start,
                 )
 
-            uv_c, _, _, _, _ = self._run_coarse_stages(
-                u_c,
-                g_c,
-                idx_i,
-                ref_verts,
-                indptr_f,
-                indices_f,
-                g_csr_f.data,
-                orig_area,
-                n_threads,
-                cfg,
-                snapshot_callback=snapshot_callback,
-                prolong_fn=_prolong if snapshot_callback is not None else None,
-                fine_faces=faces,
-                history=history,
-                t0_wall=t_start,
-            )
+                if should_cancel is not None and should_cancel():
+                    raise RigaCancelledError()
 
-            # Stage 2: Harmonic positive-cotangent prolongation + soft ARAP + untangle
-            uv = _prolong(uv_c)
-            flips_prolong = count_flipped_triangles_np(uv, faces)
-            if snapshot_callback is not None:
-                cb_pro = _wrap_callback(snapshot_callback, "stage2_prolong")
-                _emit_snapshot(
-                    cb_pro, uv, iteration=0, energy=0.0, n_flipped=flips_prolong
+                # Stage 2: Harmonic positive-cotangent prolongation + soft ARAP + untangle
+                uv = _prolong(uv_c)
+                flips_prolong = count_flipped_triangles_np(uv, faces)
+                if snapshot_callback is not None:
+                    cb_pro = _wrap_callback(snapshot_callback, "stage2_prolong")
+                    _emit_snapshot(
+                        cb_pro, uv, iteration=0, energy=0.0, n_flipped=flips_prolong
+                    )
+
+                uv = self._run_stage2_relax(
+                    uv,
+                    faces,
+                    l_arap_f,
+                    m00,
+                    m01,
+                    m11,
+                    tri_areas,
+                    m_v,
+                    orig_area,
+                    buf_chunks,
+                    cfg,
+                    _wrap_callback(snapshot_callback, "stage2_local"),
+                    should_cancel=should_cancel,
+                    history=history,
+                    t0_wall=t_start,
                 )
-
-            uv = self._run_stage2_relax(
-                uv,
-                faces,
-                l_arap_f,
-                m00,
-                m01,
-                m11,
-                tri_areas,
-                m_v,
-                orig_area,
-                buf_chunks,
-                cfg,
-                _wrap_callback(snapshot_callback, "stage2_local"),
-                history=history,
-                t0_wall=t_start,
-            )
-            flips_pre_untangle = count_flipped_triangles_np(uv, faces)
-            uv = untangle_garanzha_all(
-                uv,
-                faces,
-                m00,
-                m01,
-                m11,
-                tri_areas,
-                max_passes=cfg.untangle_max_passes,
-            )
-            if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
+                if should_cancel is not None and should_cancel():
+                    raise RigaCancelledError()
+                flips_pre_untangle = count_flipped_triangles_np(uv, faces)
+                uv = untangle_garanzha_all(
+                    uv,
+                    faces,
+                    m00,
+                    m01,
+                    m11,
+                    tri_areas,
+                    max_passes=cfg.untangle_max_passes,
+                )
+                if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
+                    uv = _tutte_init_positive_cot(
+                        v3d,
+                        faces,
+                        bnd,
+                        l_pos_f,
+                        orig_area,
+                        ref_verts=ref_verts if cfg.align_orientation else None,
+                    )
+                flips_post_untangle = count_flipped_triangles_np(uv, faces)
+                if history is not None:
+                    history.append(
+                        {
+                            "stage": "stage2_untangle",
+                            "iter": 0,
+                            "elapsed_s": time.perf_counter() - t_start,
+                            "flips_prolong": int(flips_prolong),
+                            "flips_pre_untangle": int(flips_pre_untangle),
+                            "flips_post_untangle": int(flips_post_untangle),
+                            "min_det_j": _min_normalized_det(uv, faces, tri_areas),
+                        }
+                    )
+                if snapshot_callback is not None:
+                    cb_unt = _wrap_callback(snapshot_callback, "untangle")
+                    _emit_snapshot(
+                        cb_unt, uv, iteration=0, n_flipped=int(flips_post_untangle)
+                    )
+            else:
+                # Direct-mesh path for small synthetic meshes or non-disk coarse fallback
                 uv = _tutte_init_positive_cot(
                     v3d,
                     faces,
@@ -1964,92 +2184,73 @@ class RigaFlattener:
                     orig_area,
                     ref_verts=ref_verts if cfg.align_orientation else None,
                 )
-            flips_post_untangle = count_flipped_triangles_np(uv, faces)
-            if history is not None:
-                history.append(
-                    {
-                        "stage": "stage2_untangle",
-                        "iter": 0,
-                        "elapsed_s": time.perf_counter() - t_start,
-                        "flips_prolong": int(flips_prolong),
-                        "flips_pre_untangle": int(flips_pre_untangle),
-                        "flips_post_untangle": int(flips_post_untangle),
-                        "min_det_j": _min_normalized_det(uv, faces, tri_areas),
-                    }
-                )
-            if snapshot_callback is not None:
-                cb_unt = _wrap_callback(snapshot_callback, "untangle")
-                _emit_snapshot(
-                    cb_unt, uv, iteration=0, n_flipped=int(flips_post_untangle)
-                )
-        else:
-            # Direct-mesh path for small synthetic meshes or non-disk coarse fallback
-            uv = _tutte_init_positive_cot(
-                v3d,
-                faces,
-                bnd,
-                l_pos_f,
-                orig_area,
-                ref_verts=ref_verts if cfg.align_orientation else None,
-            )
-            uv_tutte = uv.copy()
-            n_flipped_init = count_flipped_triangles_np(uv, faces)
-            if snapshot_callback is not None:
-                cb_init = _wrap_callback(snapshot_callback, "initial")
-                _emit_snapshot(cb_init, uv, iteration=0, n_flipped=n_flipped_init)
+                uv_tutte = uv.copy()
+                n_flipped_init = count_flipped_triangles_np(uv, faces)
+                if snapshot_callback is not None:
+                    cb_init = _wrap_callback(snapshot_callback, "initial")
+                    _emit_snapshot(cb_init, uv, iteration=0, n_flipped=n_flipped_init)
 
-            eu_f, ev_f, ed_f = build_kring_fast(
-                indptr_f,
-                indices_f,
-                g_csr_f.data,
-                int(cfg.fine_k_ring),
-                float(cfg.graph_distance_correction),
-                n_threads,
-            )
-            ew_base = _degree_balanced_weights(eu_f, ev_f, ed_f, n_v, orig_area, 1.0)
-            uv, e_s1 = _run_smacof_loop(
-                uv,
-                eu_f,
-                ev_f,
-                ed_f,
-                ew_base,
-                faces,
-                m00,
-                m01,
-                m11,
-                tri_areas,
-                l_arap_f,
-                float(cfg.coarse_arap_weight),
-                min(int(cfg.coarse_smacof_iters), 80),
-                cfg.anderson_memory,
-                orig_area=orig_area,
-                tol=float(cfg.smacof_tol),
-                cb=_wrap_callback(snapshot_callback, "stage1_global"),
-                history=history,
-                stage_name="stage1_global",
-                t0_wall=t_start,
-            )
-            if cfg.verbose:
-                print(f"  Stage 1 (Direct k-ring SMACOF): E={e_s1:.4f}")
-
-            uv = untangle_garanzha_all(
-                uv,
-                faces,
-                m00,
-                m01,
-                m11,
-                tri_areas,
-                max_passes=cfg.untangle_max_passes,
-                uv_fallback=uv_tutte,
-            )
-            if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
-                uv = uv_tutte.copy()
-            flips_post_untangle = count_flipped_triangles_np(uv, faces)
-            if snapshot_callback is not None:
-                cb_unt = _wrap_callback(snapshot_callback, "untangle")
-                _emit_snapshot(
-                    cb_unt, uv, iteration=0, n_flipped=int(flips_post_untangle)
+                eu_f, ev_f, ed_f = build_kring_fast(
+                    indptr_f,
+                    indices_f,
+                    g_csr_f.data,
+                    int(cfg.fine_k_ring),
+                    float(cfg.graph_distance_correction),
+                    n_threads,
                 )
+                ew_base = _degree_balanced_weights(
+                    eu_f, ev_f, ed_f, n_v, orig_area, 1.0
+                )
+                uv, e_s1 = _run_smacof_loop(
+                    uv,
+                    eu_f,
+                    ev_f,
+                    ed_f,
+                    ew_base,
+                    faces,
+                    m00,
+                    m01,
+                    m11,
+                    tri_areas,
+                    l_arap_f,
+                    float(cfg.coarse_arap_weight),
+                    min(int(cfg.coarse_smacof_iters), 80),
+                    cfg.anderson_memory,
+                    orig_area=orig_area,
+                    tol=float(cfg.smacof_tol),
+                    cb=_wrap_callback(snapshot_callback, "stage1_global"),
+                    snapshot_min_interval_s=snapshot_min_interval_s,
+                    should_cancel=should_cancel,
+                    history=history,
+                    stage_name="stage1_global",
+                    t0_wall=t_start,
+                )
+                if cfg.verbose:
+                    print(f"  Stage 1 (Direct k-ring SMACOF): E={e_s1:.4f}")
+
+                if should_cancel is not None and should_cancel():
+                    raise RigaCancelledError()
+                uv = untangle_garanzha_all(
+                    uv,
+                    faces,
+                    m00,
+                    m01,
+                    m11,
+                    tri_areas,
+                    max_passes=cfg.untangle_max_passes,
+                    uv_fallback=uv_tutte,
+                )
+                if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
+                    uv = uv_tutte.copy()
+                flips_post_untangle = count_flipped_triangles_np(uv, faces)
+                if snapshot_callback is not None:
+                    cb_unt = _wrap_callback(snapshot_callback, "untangle")
+                    _emit_snapshot(
+                        cb_unt, uv, iteration=0, n_flipped=int(flips_post_untangle)
+                    )
+
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
 
         # Stage 3: Untethered fine k-ring geodesic + equiareal flip-free Sobolev L-BFGS
         if eu_f is None or ev_f is None or ed_f is None:
@@ -2061,6 +2262,7 @@ class RigaFlattener:
                 float(cfg.graph_distance_correction),
                 n_threads,
             )
+        self.last_kring = (eu_f, ev_f, ed_f)
         ew_f = _degree_balanced_weights(
             eu_f, ev_f, ed_f, n_v, orig_area, float(cfg.stage3_ring_weight)
         )
@@ -2104,6 +2306,8 @@ class RigaFlattener:
             ftol=float(cfg.lbfgs_ftol),
             cb=_wrap_callback(snapshot_callback, "stage3_polish"),
             snap_stride=1,
+            snapshot_min_interval_s=snapshot_min_interval_s,
+            should_cancel=should_cancel,
             history=history,
             stage_name="stage3",
             t0_wall=t_start,
@@ -2137,6 +2341,7 @@ class RigaFlattener:
             if total_d3 > 0.0
             else 0.0
         )
+        self.last_mean_pct_error = float(mean_pct_error)
 
         if snapshot_callback is not None:
             cb_final = _wrap_callback(snapshot_callback, "final")
@@ -2232,10 +2437,14 @@ class RigaFlattener:
         snapshot_callback: Optional[Callable] = None,
         prolong_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
         fine_faces: Optional[np.ndarray] = None,
+        snapshot_min_interval_s: float = 0.0,
+        should_cancel: Optional[Callable[[], bool]] = None,
         history: Optional[list[dict]] = None,
         t0_wall: Optional[float] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Run Stage 1a (Coarse SMACOF) and Stage 1b (Guarded Coarse L-BFGS)."""
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
         n_vc = len(u_c)
         m00_c, m01_c, m11_c, areas_c = precompute_arap_frames(u_c, g_c)
         rc, cc, vc = build_exact_jacobian_laplacian_coo(
@@ -2337,6 +2546,8 @@ class RigaFlattener:
             cb=_wrap_callback(snapshot_callback, "stage1a_coarse"),
             prolong_fn=prolong_fn,
             snap_stride=1 if cfg.smacof_tol > 0.0 else 4,
+            snapshot_min_interval_s=snapshot_min_interval_s,
+            should_cancel=should_cancel,
             history=history,
             stage_name="stage1a",
             t0_wall=t0_wall,
@@ -2345,6 +2556,9 @@ class RigaFlattener:
             print(
                 f"  Stage 1a (Coarse Exact-Geodesic SMACOF, {n_vc:,}v): E={e_s1a:.4f}"
             )
+
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
 
         # Stage 1b: Guarded Coarse Equiareal Sobolev L-BFGS (local-only untangle)
         flips_c_pre = count_flipped_triangles_np(uv_c, g_c)
@@ -2430,6 +2644,8 @@ class RigaFlattener:
                     cb=_wrap_callback(snapshot_callback, "stage1b_coarse"),
                     prolong_fn=prolong_fn,
                     snap_stride=2,
+                    snapshot_min_interval_s=snapshot_min_interval_s,
+                    should_cancel=should_cancel,
                     history=history,
                     stage_name="stage1b",
                     t0_wall=t0_wall,
@@ -2455,10 +2671,13 @@ class RigaFlattener:
         buf_chunks: np.ndarray,
         cfg: RigaConfig,
         cb: Optional[Callable],
+        should_cancel: Optional[Callable[[], bool]] = None,
         history: Optional[list[dict]] = None,
         t0_wall: Optional[float] = None,
     ) -> np.ndarray:
         """Relax prolonged pin tent-poles with lightly tethered local ARAP solves."""
+        if should_cancel is not None and should_cancel():
+            raise RigaCancelledError()
         n_v = len(uv)
         mu_soft = (float(cfg.prolong_tether_weight) / max(orig_area, 1e-300)) * m_v
         q_s2 = (l_arap_f + sp.diags(mu_soft, format="csc")).tocsc()
@@ -2484,6 +2703,8 @@ class RigaFlattener:
                 }
             )
         for it in range(int(cfg.prolong_arap_iters)):
+            if should_cancel is not None and should_cancel():
+                raise RigaCancelledError()
             uv = igl.min_quad_with_fixed_solve(mq_s2, -r2, z0, z0)
             e_curr, r2 = compute_arap_rhs_parallel(
                 uv, faces, m00, m01, m11, tri_areas, mu_soft, uv_anchor, buf_chunks
