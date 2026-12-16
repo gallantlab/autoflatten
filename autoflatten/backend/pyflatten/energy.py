@@ -14,43 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 
-def prepare_metric_data(k_rings, target_distances):
-    """Prepare padded arrays for vectorized metric energy computation.
-
-    Converts ragged k_rings and target_distances to rectangular arrays
-    with masking. Call this once before optimization.
-
-    Parameters
-    ----------
-    k_rings : list of ndarray
-        k_rings[i] contains neighbor indices for vertex i
-    target_distances : list of ndarray
-        Target distances for each vertex's neighbors
-
-    Returns
-    -------
-    neighbors_padded : ndarray of shape (V, max_neighbors)
-        Int array of neighbor indices
-    targets_padded : ndarray of shape (V, max_neighbors)
-        Float array of target distances
-    mask : ndarray of shape (V, max_neighbors)
-        Bool array (True where valid)
-    """
-    n_vertices = len(k_rings)
-    max_neighbors = max(len(kr) for kr in k_rings)
-
-    # Initialize with zeros (index 0 is valid, will be masked)
-    neighbors_padded = np.zeros((n_vertices, max_neighbors), dtype=np.int32)
-    targets_padded = np.zeros((n_vertices, max_neighbors), dtype=np.float64)
-    mask = np.zeros((n_vertices, max_neighbors), dtype=bool)
-
-    for i, (kr, td) in enumerate(zip(k_rings, target_distances)):
-        n = len(kr)
-        neighbors_padded[i, :n] = kr
-        targets_padded[i, :n] = td
-        mask[i, :n] = True
-
-    return neighbors_padded, targets_padded, mask
+from ...distance import prepare_metric_data  # noqa: F401
 
 
 def prepare_undirected_metric_edges(

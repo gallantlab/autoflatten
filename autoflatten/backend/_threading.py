@@ -45,7 +45,7 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
 
     Examples
     --------
-    >>> from autoflatten.flatten.threading import configure_threading
+    >>> from autoflatten.backend._threading import configure_threading
     >>> configure_threading(4)  # Limit to 4 threads
     >>> # Now import JAX and other libraries
     >>> import jax
