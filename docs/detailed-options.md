@@ -2,7 +2,7 @@
 
 This page describes all available CLI commands and options.
 
-autoflatten provides a CLI with seven commands:
+autoflatten provides a CLI with eight commands:
 
 | Command | Description |
 |---------|-------------|
