@@ -7,7 +7,10 @@ import numpy as np
 import pytest
 
 from autoflatten.core import (
+    _build_surface_csr,
+    _dijkstra_csr_nb,
     _find_trapped_vertices,
+    _shortest_path_csr,
     ensure_continuous_cuts,
     fill_holes_in_patch,
     map_cuts_to_subject,
@@ -801,3 +804,134 @@ def test_fill_holes_in_patch_simple_hole():
     assert (
         result & inner_ring
     ), f"Expected inner ring vertices {inner_ring} to be in result, got {result}"
+
+
+def test_build_surface_csr_and_shortest_path_edge_cases():
+    """Verify CSR edge deduplication, bounds checks, and Dijkstra paths."""
+    pts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 10.0, 0.0],  # long bypass makes 0-2-1 shorter or 0-1 direct
+        ],
+        dtype=np.float64,
+    )
+    # Empty faces produce valid zero-edge CSR
+    empty_csr = _build_surface_csr(pts, np.empty((0, 3), dtype=np.int64))
+    assert empty_csr.shape == (4, 4)
+    assert empty_csr.nnz == 0
+
+    # Shared interior edge [0, 1] appears in two faces; must keep 1x distance = 1.0
+    faces = np.array([[0, 1, 2], [1, 0, 3], [0, 0, 0]], dtype=np.int64)
+    csr = _build_surface_csr(pts, faces)
+    assert csr[0, 1] == pytest.approx(1.0)
+    assert _shortest_path_csr(csr, 1, 1) == [1]
+    assert _shortest_path_csr(csr, 0, 1) == [0, 1]
+
+    # Disconnected node (add isolated vertex 4) returns None
+    pts5 = np.vstack([pts, [[5.0, 5.0, 0.0]]])
+    csr5 = _build_surface_csr(pts5, faces)
+    assert _shortest_path_csr(csr5, 0, 4) is None
+
+    # Bounds checks raise IndexError (never wrap negative or return [src])
+    with pytest.raises(IndexError):
+        _shortest_path_csr(csr5, -1, 0)
+    with pytest.raises(IndexError):
+        _shortest_path_csr(csr5, 5, 5)
+    with pytest.raises(IndexError):
+        _build_surface_csr(pts, np.array([[0, -1, 2]]))
+
+    # Exercise Numba/pure-Python heap growth past initial cap=1024 on a path graph
+    n = 1100
+    line_edges = np.arange(n - 1, dtype=np.int32)
+    pts_line = np.column_stack(
+        [np.arange(n, dtype=np.float64), np.zeros((n, 2), dtype=np.float64)]
+    )
+    line_faces = np.column_stack([line_edges, line_edges + 1, line_edges])
+    csr_line = _build_surface_csr(pts_line, line_faces)
+    path_raw = _dijkstra_csr_nb(
+        csr_line.indptr.astype(np.int32),
+        csr_line.indices.astype(np.int32),
+        csr_line.data,
+        0,
+        n - 1,
+        n,
+    )
+    assert path_raw[0] == 0 and path_raw[-1] == n - 1 and len(path_raw) == n
+
+
+def test_ensure_continuous_cuts_preloaded_partial_and_refine(monkeypatch):
+    """Preloaded kwargs avoid duplicate load_surface reads without clobbering."""
+    pts = np.array(
+        [[x, y, 0.0] for y in range(3) for x in range(3)],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 1, 3],
+            [1, 4, 3],
+            [1, 2, 4],
+            [2, 5, 4],
+            [3, 4, 6],
+            [4, 7, 6],
+            [4, 5, 7],
+            [5, 8, 7],
+        ],
+        dtype=np.int64,
+    )
+    calls = []
+
+    def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
+        calls.append(surf_type)
+        return pts, faces
+
+    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+
+    # Partial kwargs: pts_inflated provided, polys is None -> keeps custom pts_inflated
+    custom_pts = pts * 2.0
+    vdict = {"mwall": np.array([], dtype=np.int64), "cut1": np.array([0, 8])}
+    res = ensure_continuous_cuts(
+        vdict, "sub", "lh", pts_inflated=custom_pts, pts_fiducial=pts
+    )
+    assert len(res["cut1"]) > 2
+    assert calls == ["inflated"]
+
+    # Both pts_inflated and polys provided -> zero load_surface calls
+    calls.clear()
+    res2 = ensure_continuous_cuts(
+        vdict, "sub", "lh", pts_inflated=pts, polys=faces, pts_fiducial=pts
+    )
+    assert np.array_equal(res2["cut1"], res["cut1"])
+    assert calls == []
+
+    # Out-of-range cut index raises IndexError
+    with pytest.raises(IndexError):
+        ensure_continuous_cuts(
+            {"cut1": np.array([-1, 0])},
+            "sub",
+            "lh",
+            pts_inflated=pts,
+            polys=faces,
+            pts_fiducial=pts,
+        )
+
+    # refine_cuts_with_geodesic also accepts preloaded arrays without loading
+    refined = refine_cuts_with_geodesic(
+        {"cut1": np.array([0, 1, 2, 5, 8])},
+        "sub",
+        "lh",
+        pts_inflated=pts,
+        polys=faces,
+        pts_fiducial=pts,
+    )
+    assert len(refined["cut1"]) >= 2
+    assert calls == []
+
+
+def test_fill_holes_in_patch_list_and_invalid_faces():
+    """fill_holes_in_patch accepts Python lists and rejects negative face indices."""
+    faces_list = [[0, 1, 5], [1, 2, 5], [2, 3, 5], [3, 4, 5], [4, 0, 5]]
+    assert fill_holes_in_patch(faces_list, {-1, 999}) == set()
+    with pytest.raises(ValueError):
+        fill_holes_in_patch([[-1, 0, 1]], set())

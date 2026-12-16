@@ -18,6 +18,7 @@ from autoflatten.backends import (
 )
 from autoflatten.backends.base import FlattenBackend
 from autoflatten.backends.pyflatten import PyflattenBackend
+from autoflatten.backends.riga import RigaBackend
 from autoflatten.backends.freesurfer import FreeSurferBackend
 
 
@@ -32,8 +33,9 @@ class TestBackendRegistry:
         """Test that available_backends returns a list."""
         backends = available_backends()
         assert isinstance(backends, list)
-        # At minimum, pyflatten should be available (it's always installed now)
+        # At minimum, pyflatten and riga should be available (installed dependencies)
         assert "pyflatten" in backends
+        assert "riga" in backends
 
     def test_get_backend_pyflatten(self):
         """Test getting the pyflatten backend."""
@@ -156,6 +158,21 @@ class TestPyflattenBackendConfigResolution:
             assert self._capture_config(tmpdir).line_search.n_coarse_steps == 15
             fast = self._capture_config(tmpdir, n_coarse_steps=7)
             assert fast.line_search.n_coarse_steps == 7
+
+    def test_print_every_defaults_and_config_preservation(self):
+        """``print_every`` defaults to FlattenConfig (100) and respects config JSON."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            assert self._capture_config(tmpdir).print_every == 100
+            config_path = self._config_file(tmpdir, print_every=25)
+            assert (
+                self._capture_config(tmpdir, config_path=config_path).print_every == 25
+            )
+            assert (
+                self._capture_config(
+                    tmpdir, config_path=config_path, print_every=1
+                ).print_every
+                == 1
+            )
 
 
 class TestFreeSurferBackend:
@@ -329,3 +346,132 @@ class TestBackendBaseClass:
     def test_freesurfer_inherits_from_base(self):
         """Test that FreeSurferBackend inherits from FlattenBackend."""
         assert issubclass(FreeSurferBackend, FlattenBackend)
+
+
+class TestCoarseToFineBackend:
+    """Tests for coarse_to_fine resolution in PyflattenBackend."""
+
+    def test_coarse_to_fine_selects_presets(self):
+        helper = TestPyflattenBackendConfigResolution()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_def = helper._capture_config(tmpdir, coarse_to_fine=True)
+            assert cfg_def.coarse_to_fine.enabled is True
+            assert cfg_def.kring.n_neighbors_per_ring == 12
+            assert cfg_def.line_search.n_coarse_steps == 15
+            assert [p.name for p in cfg_def.phases] == ["epoch_2", "epoch_3"]
+
+            cfg_fast = helper._capture_config(
+                tmpdir,
+                coarse_to_fine=True,
+                fast=True,
+                n_neighbors_per_ring=8,
+            )
+            assert cfg_fast.coarse_to_fine.enabled is True
+            assert cfg_fast.kring.n_neighbors_per_ring == 8
+            assert cfg_fast.line_search.n_coarse_steps == 7
+            assert cfg_fast.distance_optimal_scale.n_sources == 80
+            assert [p.name for p in cfg_fast.phases] == ["epoch_3"]
+
+            with pytest.warns(UserWarning, match="init_method='freesurfer'"):
+                helper._capture_config(
+                    tmpdir, coarse_to_fine=True, init_method="freesurfer"
+                )
+
+            cfg_json = helper._config_file(tmpdir)
+            with pytest.warns(UserWarning, match="config_path"):
+                helper._capture_config(
+                    tmpdir, config_path=cfg_json, coarse_to_fine=True
+                )
+
+
+class TestRigaBackend:
+    """Tests for the RigaBackend class and config/preset resolution."""
+
+    def test_registry_and_metadata(self):
+        """RIGA backend is registered, inherits FlattenBackend, and keeps DEFAULT_BACKEND."""
+        assert DEFAULT_BACKEND == "pyflatten"
+        assert issubclass(RigaBackend, FlattenBackend)
+        backend = get_backend("riga")
+        assert isinstance(backend, RigaBackend)
+        assert backend.name == "riga"
+        assert backend.is_available() is True
+        assert "pip install" in backend.get_install_instructions().lower()
+
+    def test_config_json_and_fast_preset(self):
+        """RigaBackend resolves config JSON, --fast preset, and overrides cleanly."""
+        from autoflatten.flatten import RigaConfig
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            patch_path = os.path.join(tmpdir, "lh.patch.3d")
+            surface_path = os.path.join(tmpdir, "lh.fiducial")
+            output_path = os.path.join(tmpdir, "lh.flat.patch.3d")
+            for p in (patch_path, surface_path):
+                with open(p, "wb") as f:
+                    f.write(b"\x00" * 10)
+
+            with mock.patch("autoflatten.flatten.RigaFlattener") as cls_def:
+                RigaBackend().flatten(
+                    patch_path, surface_path, output_path, verbose=False
+                )
+            cfg_def = cls_def.call_args[0][0]
+            assert isinstance(cfg_def, RigaConfig)
+            assert cfg_def.coarse_target_faces == 6500
+            assert cfg_def.fine_k_ring == 5
+            assert cfg_def.stage3_iters == 30
+
+            with mock.patch("autoflatten.flatten.RigaFlattener") as cls_fast:
+                RigaBackend().flatten(
+                    patch_path, surface_path, output_path, verbose=False, fast=True
+                )
+            cfg_fast = cls_fast.call_args[0][0]
+            assert cfg_fast.coarse_target_faces == 4500
+            assert cfg_fast.fine_k_ring == 4
+            assert cfg_fast.stage3_iters == 18
+
+            cfg_path = os.path.join(tmpdir, "riga.json")
+            RigaConfig(
+                coarse_smacof_iters=100, stage3_area_weight=0.25, n_jobs=2
+            ).to_json_file(cfg_path)
+            with (
+                mock.patch("autoflatten.flatten.RigaFlattener") as cls_json,
+                mock.patch(
+                    "autoflatten.backends.riga.configure_threading"
+                ) as mock_thread,
+            ):
+                RigaBackend().flatten(
+                    patch_path,
+                    surface_path,
+                    output_path,
+                    verbose=False,
+                    config_path=cfg_path,
+                    stage3_iters=12,
+                )
+            cfg_json = cls_json.call_args[0][0]
+            assert cfg_json.coarse_smacof_iters == 100
+            assert cfg_json.stage3_area_weight == 0.25
+            assert cfg_json.stage3_iters == 12
+            assert cfg_json.n_jobs == 2
+            mock_thread.assert_called_once_with(2)
+
+            for explicit_jobs in (4, -1):
+                with (
+                    mock.patch("autoflatten.flatten.RigaFlattener") as cls_ov,
+                    mock.patch(
+                        "autoflatten.backends.riga.configure_threading"
+                    ) as mock_thread_ov,
+                ):
+                    RigaBackend().flatten(
+                        patch_path,
+                        surface_path,
+                        output_path,
+                        verbose=False,
+                        config_path=cfg_path,
+                        n_jobs=explicit_jobs,
+                    )
+                assert cls_ov.call_args[0][0].n_jobs == explicit_jobs
+                mock_thread_ov.assert_called_once_with(explicit_jobs)
+
+            cfg_compat = RigaConfig.from_dict(
+                {"legacy_unknown_key": 99, "stage3_iters": 15}
+            )
+            assert cfg_compat.stage3_iters == 15

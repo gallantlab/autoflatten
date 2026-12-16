@@ -208,6 +208,9 @@ class FinalNegativeAreaRemovalConfig:
         Convergence tolerance (tighter than initial NAR).
     iters_per_level : int
         Maximum iterations per smoothing level.
+    min_area_pct : float or None
+        Target negative area threshold below which final NAR is skipped. When None
+        (default), inherits ``config.negative_area_removal.min_area_pct``.
     """
 
     enabled: bool = True
@@ -219,6 +222,7 @@ class FinalNegativeAreaRemovalConfig:
     )
     base_tol: float = 0.01  # Tighter than initial 0.5
     iters_per_level: int = 30
+    min_area_pct: Optional[float] = None
 
 
 @dataclass
@@ -247,6 +251,44 @@ class DistanceOptimalScaleConfig:
     enabled: bool = True
     n_sources: int = 200
     seed: int = 0
+
+
+@dataclass
+class CoarseToFineConfig:
+    """Configuration for coarse-to-fine multigrid initialization.
+
+    Decimates the cut patch mesh, runs a fast coarse-scale optimization, and
+    intrinsically prolongs the converged layout onto the full-resolution
+    patch before fine local refinement.
+
+    Attributes
+    ----------
+    enabled : bool
+        Whether to initialize via coarse-to-fine multigrid flattening.
+    target_faces : int
+        Target face count for the coarse proxy mesh.
+    coarse_k_ring : int
+        K-ring neighborhood size on the coarse proxy mesh.
+    coarse_n_neighbors_per_ring : int or None
+        Angular samples per ring on the coarse proxy mesh.
+    coarse_n_coarse_steps : int
+        Line-search step count on the coarse proxy mesh.
+    coarse_max_smooth : int
+        Maximum gradient averaging count on the coarse proxy mesh.
+    coarse_iters_per_level : int
+        Iterations per smoothing level for epoch_3 on the coarse proxy mesh.
+    prolongation_jacobi_iters : int
+        Number of intrinsic fine-graph Jacobi harmonic smoothing steps.
+    """
+
+    enabled: bool = False
+    target_faces: int = 16000
+    coarse_k_ring: int = 3
+    coarse_n_neighbors_per_ring: Optional[int] = 6
+    coarse_n_coarse_steps: int = 7
+    coarse_max_smooth: int = 64
+    coarse_iters_per_level: int = 25
+    prolongation_jacobi_iters: int = 30
 
 
 def _default_phases() -> list[PhaseConfig]:
@@ -302,6 +344,10 @@ class FlattenConfig:
         Final negative area removal config (runs after main epochs).
     spring_smoothing : SpringSmoothingConfig
         Final spring smoothing phase config.
+    distance_optimal_scale : DistanceOptimalScaleConfig
+        Post-optimization distance-optimal global rescaling config.
+    coarse_to_fine : CoarseToFineConfig
+        Coarse-to-fine multigrid initialization config.
     phases : list of PhaseConfig
         List of optimization phase configurations.
     print_every : int
@@ -311,6 +357,10 @@ class FlattenConfig:
     strict_topology : bool
         If True, raise error for non-disk topology (chi != 1).
         If False, warn but continue (flattening will likely fail).
+    initial_scale : float
+        Scale factor applied after ``init_method="freesurfer"``.
+    align_orientation : bool
+        Whether to align final 2D map chirality/rotation to FreeSurfer projection.
     init_method : {"tutte", "lscm", "freesurfer"}
         Initial 2D projection used by ``SurfaceFlattener.initial_projection``.
         ``"tutte"`` (default) — harmonic map with the boundary pinned to a circle,
@@ -319,6 +369,21 @@ class FlattenConfig:
         guaranteed flip-free.
         ``"freesurfer"`` — the legacy normal-axis projection. ``initial_scale``
         applies only to this method.
+    boundary_degree_balance : bool
+        Whether to boost under-constrained boundary/corner vertices' incident
+        metric weight toward the interior median topological degree before
+        optimization (default: True). Compensates for missing exterior angular
+        sectors along patch borders under global ``1 / avg_neighbors`` scaling.
+    metric_length_power : float
+        Exponent ``p`` in static spring-length weighting ``L_e^{-p}`` (default:
+        0.0, keeping ``L^0`` 7-ring fold averaging for a smooth, stripe-free
+        interior; ``1.5``–``2.0`` switches to relative-strain weighting).
+    stretch_stiffening : float
+        One-sided quartic over-stretch stiffening coefficient ``b >= 0`` in
+        ``w_e (d_e - L_e)^2 [1 + b * max(0, (d_e - L_e) / L_e)^2]`` (default:
+        4.0; ``0.0`` disables stiffening). Suppresses extreme positive stretching
+        at concave boundary hinges and the insula without penalizing interior
+        compression.
     """
 
     kring: KRingConfig = field(default_factory=KRingConfig)
@@ -336,6 +401,7 @@ class FlattenConfig:
     distance_optimal_scale: DistanceOptimalScaleConfig = field(
         default_factory=DistanceOptimalScaleConfig
     )
+    coarse_to_fine: CoarseToFineConfig = field(default_factory=CoarseToFineConfig)
     phases: list[PhaseConfig] = field(default_factory=_default_phases)
     print_every: int = 100
     verbose: bool = True
@@ -347,6 +413,10 @@ class FlattenConfig:
     align_orientation: bool = True
     # Initial 2D projection method; see the class docstring for the three choices.
     init_method: str = "tutte"
+    # Hotspot suppression defaults (smooth interior L^0 + TopDeg + b=4.0).
+    boundary_degree_balance: bool = True
+    metric_length_power: float = 0.0
+    stretch_stiffening: float = 4.0
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for serialization."""
@@ -382,6 +452,7 @@ class FlattenConfig:
                 "l_dist_ratios": self.final_negative_area_removal.l_dist_ratios,
                 "base_tol": self.final_negative_area_removal.base_tol,
                 "iters_per_level": self.final_negative_area_removal.iters_per_level,
+                "min_area_pct": self.final_negative_area_removal.min_area_pct,
             },
             "spring_smoothing": {
                 "n_iterations": self.spring_smoothing.n_iterations,
@@ -393,6 +464,20 @@ class FlattenConfig:
                 "enabled": self.distance_optimal_scale.enabled,
                 "n_sources": self.distance_optimal_scale.n_sources,
                 "seed": self.distance_optimal_scale.seed,
+            },
+            "coarse_to_fine": {
+                "enabled": self.coarse_to_fine.enabled,
+                "target_faces": self.coarse_to_fine.target_faces,
+                "coarse_k_ring": self.coarse_to_fine.coarse_k_ring,
+                "coarse_n_neighbors_per_ring": (
+                    self.coarse_to_fine.coarse_n_neighbors_per_ring
+                ),
+                "coarse_n_coarse_steps": self.coarse_to_fine.coarse_n_coarse_steps,
+                "coarse_max_smooth": self.coarse_to_fine.coarse_max_smooth,
+                "coarse_iters_per_level": self.coarse_to_fine.coarse_iters_per_level,
+                "prolongation_jacobi_iters": (
+                    self.coarse_to_fine.prolongation_jacobi_iters
+                ),
             },
             "phases": [
                 {
@@ -412,6 +497,9 @@ class FlattenConfig:
             "initial_scale": self.initial_scale,
             "align_orientation": self.align_orientation,
             "init_method": self.init_method,
+            "boundary_degree_balance": self.boundary_degree_balance,
+            "metric_length_power": self.metric_length_power,
+            "stretch_stiffening": self.stretch_stiffening,
         }
 
     def to_json(self, indent: int = 2) -> str:
@@ -421,23 +509,27 @@ class FlattenConfig:
     @classmethod
     def from_dict(cls, data: dict) -> "FlattenConfig":
         """Create config from dictionary."""
-        kring = KRingConfig(**data.get("kring", {}))
-        convergence = ConvergenceConfig(**data.get("convergence", {}))
-        line_search = LineSearchConfig(**data.get("line_search", {}))
+        kring = KRingConfig(**(data.get("kring") or {}))
+        convergence = ConvergenceConfig(**(data.get("convergence") or {}))
+        line_search = LineSearchConfig(**(data.get("line_search") or {}))
         negative_area_removal = NegativeAreaRemovalConfig(
-            **data.get("negative_area_removal", {})
+            **(data.get("negative_area_removal") or {})
         )
         final_negative_area_removal = FinalNegativeAreaRemovalConfig(
-            **data.get("final_negative_area_removal", {})
+            **(data.get("final_negative_area_removal") or {})
         )
-        spring_smoothing = SpringSmoothingConfig(**data.get("spring_smoothing", {}))
+        spring_smoothing = SpringSmoothingConfig(**(data.get("spring_smoothing") or {}))
         distance_optimal_scale = DistanceOptimalScaleConfig(
-            **data.get("distance_optimal_scale", {})
+            **(data.get("distance_optimal_scale") or {})
         )
-        phases_data = data.get("phases", _default_phases())
+        coarse_to_fine = CoarseToFineConfig(**(data.get("coarse_to_fine") or {}))
+        phases_data = data.get("phases")
+        if phases_data is None:
+            phases_data = _default_phases()
         phases = [
             p if isinstance(p, PhaseConfig) else PhaseConfig(**p) for p in phases_data
         ]
+        print_every = data.get("print_every")
         return cls(
             kring=kring,
             convergence=convergence,
@@ -446,14 +538,89 @@ class FlattenConfig:
             final_negative_area_removal=final_negative_area_removal,
             spring_smoothing=spring_smoothing,
             distance_optimal_scale=distance_optimal_scale,
+            coarse_to_fine=coarse_to_fine,
             phases=phases,
-            print_every=data.get("print_every", 100),
+            print_every=100 if print_every is None else print_every,
             verbose=data.get("verbose", True),
             strict_topology=data.get("strict_topology", True),
             initial_scale=data.get("initial_scale", 3.0),
             align_orientation=data.get("align_orientation", True),
             init_method=data.get("init_method", "tutte"),
+            boundary_degree_balance=data.get("boundary_degree_balance", True),
+            metric_length_power=data.get("metric_length_power", 0.0),
+            stretch_stiffening=data.get("stretch_stiffening", 4.0),
         )
+
+    @classmethod
+    def coarse_to_fine_default(cls, **kwargs) -> "FlattenConfig":
+        """Quality-first coarse-to-fine preset preserving default 7-ring fidelity."""
+        defaults = {
+            "kring": KRingConfig(k_ring=7, n_neighbors_per_ring=12),
+            "line_search": LineSearchConfig(n_coarse_steps=15),
+            "final_negative_area_removal": FinalNegativeAreaRemovalConfig(
+                enabled=True,
+                base_averages=16,
+                l_dist_ratios=[1e-5, 1e-3, 1e-2, 1e-1],
+                iters_per_level=20,
+                min_area_pct=0.0,
+            ),
+            "distance_optimal_scale": DistanceOptimalScaleConfig(
+                enabled=True,
+                n_sources=200,
+                seed=0,
+            ),
+            "coarse_to_fine": CoarseToFineConfig(enabled=True),
+            "phases": [
+                PhaseConfig(
+                    name="epoch_2",
+                    l_nlarea=1.0,
+                    l_dist=1.0,
+                    smoothing_schedule=[32, 8],
+                    iters_per_level=15,
+                ),
+                PhaseConfig(
+                    name="epoch_3",
+                    l_nlarea=0.1,
+                    l_dist=1.0,
+                    smoothing_schedule=[16, 4, 1, 0],
+                    iters_per_level=30,
+                ),
+            ],
+        }
+        defaults.update(kwargs)
+        return cls(**defaults)
+
+    @classmethod
+    def coarse_to_fine_fast(cls, **kwargs) -> "FlattenConfig":
+        """Speed-first coarse-to-fine preset with 6 neighbors/ring and 7 line-search."""
+        defaults = {
+            "kring": KRingConfig(k_ring=7, n_neighbors_per_ring=6),
+            "line_search": LineSearchConfig(n_coarse_steps=7),
+            "final_negative_area_removal": FinalNegativeAreaRemovalConfig(
+                enabled=True,
+                base_averages=16,
+                l_dist_ratios=[1e-5, 1e-3, 1e-2, 1e-1],
+                iters_per_level=15,
+                min_area_pct=0.0,
+            ),
+            "distance_optimal_scale": DistanceOptimalScaleConfig(
+                enabled=True,
+                n_sources=80,
+                seed=0,
+            ),
+            "coarse_to_fine": CoarseToFineConfig(enabled=True),
+            "phases": [
+                PhaseConfig(
+                    name="epoch_3",
+                    l_nlarea=0.1,
+                    l_dist=1.0,
+                    smoothing_schedule=[16, 4, 1, 0],
+                    iters_per_level=20,
+                ),
+            ],
+        }
+        defaults.update(kwargs)
+        return cls(**defaults)
 
     @classmethod
     def from_json(cls, json_str: str) -> "FlattenConfig":

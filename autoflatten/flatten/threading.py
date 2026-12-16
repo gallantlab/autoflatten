@@ -11,6 +11,7 @@ for XLA thread limits to take effect.
 """
 
 import os
+import sys
 from typing import Optional
 
 
@@ -51,6 +52,16 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
     """
     # None or -1 or 0 means use all CPUs (no limit)
     if n_threads is None or n_threads <= 0:
+        if "numba" in sys.modules:
+            import numba
+
+            default_threads = int(
+                getattr(numba.config, "NUMBA_NUM_THREADS", numba.get_num_threads())
+            )
+            try:
+                numba.set_num_threads(max(1, default_threads))
+            except ValueError:
+                pass
         return
 
     def _append_xla_flag(current: str, flag: str) -> str:
@@ -104,8 +115,10 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
     try:
         import numba
 
-        max_threads = numba.get_num_threads()
-        numba.set_num_threads(min(n_threads, max_threads))
+        max_threads = int(
+            getattr(numba.config, "NUMBA_NUM_THREADS", numba.get_num_threads())
+        )
+        numba.set_num_threads(max(1, min(n_threads, max_threads)))
     except ImportError:
         pass  # Numba not installed
     except ValueError:

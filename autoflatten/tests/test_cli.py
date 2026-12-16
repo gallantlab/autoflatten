@@ -14,6 +14,7 @@ from autoflatten.cli import (
     add_freesurfer_args,
     add_projection_args,
     add_pyflatten_args,
+    add_riga_args,
     check_freesurfer_environment,
     cmd_plot_flatmap,
     cmd_plot_projection,
@@ -99,12 +100,12 @@ class TestArgumentParsers:
         assert args.backend == "pyflatten"
 
     def test_add_backend_args_choices(self):
-        """backend should only accept pyflatten or freesurfer."""
+        """backend should accept pyflatten, riga, and freesurfer."""
         parser = argparse.ArgumentParser()
         add_backend_args(parser)
 
         # Valid choices
-        for backend in ["pyflatten", "freesurfer"]:
+        for backend in ["pyflatten", "riga", "freesurfer"]:
             args = parser.parse_args(["--backend", backend])
             assert args.backend == backend
 
@@ -123,13 +124,14 @@ class TestArgumentParsers:
         # defaults (7 / 12, or 6 with --fast).
         assert args.k_ring is None
         assert args.n_neighbors is None
-        assert args.print_every == 1
+        assert args.print_every is None
         assert args.skip_phase is None
         assert args.skip_spring_smoothing is False
         assert args.skip_neg_area is False
         assert args.neg_area is False
         assert args.init_method is None
         assert args.fast is False
+        assert args.coarse_to_fine is False
         assert args.pyflatten_config is None
         assert args.n_cores == -1
         assert args.debug_save_distances is False
@@ -627,3 +629,65 @@ class TestMainFunction:
                 assert args.subject_dir == str(subject_dir)
                 assert args.hemispheres == "lh"
                 assert args.refine_geodesic is True
+
+    def test_coarse_to_fine_cli_flag(self):
+        """--coarse-to-fine and --fast should populate backend_kwargs cleanly."""
+        from autoflatten.cli import _build_backend_kwargs
+
+        parser = argparse.ArgumentParser()
+        add_backend_args(parser)
+        add_pyflatten_args(parser)
+
+        args = parser.parse_args(["--coarse-to-fine", "--fast", "--n-neighbors", "8"])
+        assert args.coarse_to_fine is True
+        assert args.fast is True
+        kwargs = _build_backend_kwargs(args)
+        assert kwargs["coarse_to_fine"] is True
+        assert kwargs["fast"] is True
+        assert kwargs["n_neighbors_per_ring"] == 8
+
+    def test_riga_cli_backend_kwargs(self):
+        """--backend riga with --fast, --n-cores, and --riga-config forwards cleanly."""
+        from autoflatten.cli import _build_backend_kwargs
+
+        parser = argparse.ArgumentParser()
+        add_backend_args(parser)
+        add_pyflatten_args(parser)
+        add_riga_args(parser)
+
+        args = parser.parse_args(
+            [
+                "--backend",
+                "riga",
+                "--fast",
+                "--n-cores",
+                "4",
+                "--riga-config",
+                "/tmp/riga.json",
+                "--save-snapshots",
+                "/tmp/snaps.npz",
+                "--snapshot-every",
+                "2",
+            ]
+        )
+        kwargs = _build_backend_kwargs(args)
+        assert kwargs == {
+            "config_path": "/tmp/riga.json",
+            "fast": True,
+            "n_jobs": 4,
+            "snapshot_path": "/tmp/snaps.npz",
+            "snapshot_every": 2,
+        }
+
+        # Omitted --n-cores must yield n_jobs=None so --riga-config n_jobs is kept
+        args_default = parser.parse_args(
+            ["--backend", "riga", "--riga-config", "/tmp/riga.json"]
+        )
+        assert args_default.n_cores == -1
+        assert _build_backend_kwargs(args_default)["n_jobs"] is None
+
+        # Explicit --n-cores -1 must override JSON n_jobs
+        args_explicit_all = parser.parse_args(
+            ["--backend", "riga", "--riga-config", "/tmp/riga.json", "--n-cores", "-1"]
+        )
+        assert _build_backend_kwargs(args_explicit_all)["n_jobs"] == -1

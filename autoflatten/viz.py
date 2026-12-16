@@ -17,6 +17,7 @@ import nibabel
 from autoflatten.freesurfer import read_patch, read_surface, extract_patch_faces
 from autoflatten.backends import find_base_surface
 from autoflatten.flatten.distance import (
+    _optimal_scale_grid,
     compute_kring_geodesic_distances,
     compute_kring_geodesic_distances_angular,
 )
@@ -244,10 +245,7 @@ def compute_kring_distortion(
     if optimal_scale and d_2d.size:
         pos = tgt > 0
         if pos.any():
-            d, t = d_2d[pos], tgt[pos]
-            scales = np.linspace(0.85, 1.20, 71)
-            errs = np.array([np.mean(np.abs(s * d - t) / t) for s in scales])
-            opt_scale = float(scales[int(np.argmin(errs))])
+            opt_scale = _optimal_scale_grid(d_2d[pos], tgt[pos])
     d_scaled = opt_scale * d_2d
 
     sum_tgt = np.bincount(src, weights=tgt, minlength=n_patch_vertices)
