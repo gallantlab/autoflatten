@@ -14,12 +14,16 @@ import numpy as np
 
 import nibabel
 
-from autoflatten.freesurfer import read_patch, read_surface, extract_patch_faces
-from autoflatten.backends import find_base_surface
-from autoflatten.flatten.distance import (
+from autoflatten.distance import (
     _optimal_scale_grid,
     compute_kring_geodesic_distances,
     compute_kring_geodesic_distances_angular,
+)
+from autoflatten.io import (
+    extract_patch_faces,
+    find_base_surface,
+    read_patch,
+    read_surface,
 )
 
 

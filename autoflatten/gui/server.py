@@ -29,7 +29,8 @@ except ImportError as exc:
         "Install it with: pip install tornado"
     ) from exc
 
-from autoflatten.flatten.mesh_utils import TopologyError
+from autoflatten.backend import normalize_backend_name, registered_backends
+from autoflatten.mesh import TopologyError
 from autoflatten.gui.engine import (
     _MAX_PATCH_UPLOAD_BYTES,
     RealtimeFlattenEngine,
@@ -83,7 +84,9 @@ def _allowed_hosts_for_bind(bind_host: str) -> frozenset[str]:
 
 
 def _safe_error_message(exc: Exception) -> str:
-    if isinstance(exc, (ValueError, KeyError, FileNotFoundError, TopologyError, RuntimeError)):
+    if isinstance(
+        exc, (ValueError, KeyError, FileNotFoundError, TopologyError, RuntimeError)
+    ):
         return str(exc)
     return "Internal server error."
 
@@ -321,7 +324,9 @@ class SafeStaticFileHandler(_SecurityMixin, tornado.web.StaticFileHandler):
 
     _require_auth = False
 
-    def initialize(self, path: str, state: ServerState, default_filename: str | None = None) -> None:
+    def initialize(
+        self, path: str, state: ServerState, default_filename: str | None = None
+    ) -> None:
         super().initialize(path=path, default_filename=default_filename)
         self.state = state
 
@@ -336,13 +341,11 @@ class HealthHandler(_SecurityMixin, tornado.web.RequestHandler):
         # Read lightweight per-engine summaries without taking the worker job lock
         # so /api/health stays instant and accurately reports busy=True during solves.
         eng = self.state.engine
-        per_hemi = {
-            h: e.get_health_summary() for h, e in self.state.engines.items()
-        }
+        per_hemi = {h: e.get_health_summary() for h, e in self.state.engines.items()}
         primary = per_hemi[eng.hemi]
         payload = {
             "status": "ok",
-            "solver": "riga",
+            "solver": eng._backend.name,
             "subject": eng.subject,
             "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
             "hemis": list(self.state.hemis),
@@ -508,10 +511,9 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
             )
             return
 
-        raw_name = (
-            self.request.headers.get("X-Patch-Filename")
-            or self.get_query_argument("filename", default="uploaded.patch.3d")
-        )
+        raw_name = self.request.headers.get(
+            "X-Patch-Filename"
+        ) or self.get_query_argument("filename", default="uploaded.patch.3d")
         safe_name = Path(str(raw_name)).name[:96] or "uploaded.patch.3d"
 
         if not self.state.try_acquire_job_slot():
@@ -681,7 +683,10 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
         if not isinstance(msg, dict):
             self._safe_write(
                 json.dumps(
-                    {"type": "error", "message": "WebSocket payload must be a JSON object."}
+                    {
+                        "type": "error",
+                        "message": "WebSocket payload must be a JSON object.",
+                    }
                 )
             )
             return
@@ -1865,6 +1870,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Optional default filename suffix for exported patches and flatmaps (e.g. v2)",
     )
+    parser.add_argument(
+        "--backend",
+        type=normalize_backend_name,
+        choices=registered_backends(),
+        default="riga",
+        help="Flattening backend for interactive preview and full-res export (default: riga)",
+    )
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
     resolved = args.subject_dir_opt or args.subject_dir
@@ -2009,6 +2021,7 @@ async def _serve(
     patches: list[str] | str | None = None,
     export_suffix: str = "",
     auto_port: bool = False,
+    backend: str = "riga",
 ) -> None:
     if not (0 <= int(port) <= 65535):
         raise ValueError(f"port must be between 0 and 65535, got {port}.")
@@ -2038,6 +2051,7 @@ async def _serve(
             template_path=template_path,
             parcellation=parc_h,
             patch_path=patch_map.get(h),
+            backend=backend,
         )
 
     first_eng = next(iter(engines.values()))
@@ -2102,6 +2116,7 @@ def run_gui_server(
     patches: list[str] | str | None = None,
     export_suffix: str = "",
     auto_port: bool = False,
+    backend: str = "riga",
 ) -> int:
     """Launch the interactive cut-and-flatten web server.
 
@@ -2156,6 +2171,7 @@ def run_gui_server(
                 patches=patches,
                 export_suffix=export_suffix,
                 auto_port=auto_port,
+                backend=backend,
             )
         )
     except KeyboardInterrupt:
@@ -2179,6 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
         patches=args.patches,
         export_suffix=args.export_suffix,
         auto_port=args.port is None,
+        backend=args.backend,
     )
 
 

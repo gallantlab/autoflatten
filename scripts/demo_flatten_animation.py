@@ -8,8 +8,8 @@ import nibabel.freesurfer
 import numpy as np
 
 from autoflatten.animation import SnapshotCollector, render_snapshot_frames
-from autoflatten.flatten import FlattenConfig, SurfaceFlattener
-from autoflatten.freesurfer import write_patch
+from autoflatten.backend.pyflatten import PyflattenConfig, SurfaceFlattener
+from autoflatten.io import write_patch
 
 
 def make_half_sphere(n_subdivisions=20):
@@ -111,7 +111,7 @@ def main():
     snapshot_path = os.path.join(tmpdir, "snapshots.npz")
     output_path = os.path.join(surf_dir, "lh.autoflatten.flat.patch.3d")
 
-    config = FlattenConfig()
+    config = PyflattenConfig()
     # Use fast settings for the demo
     config.kring.k_ring = 3
     config.kring.n_neighbors_per_ring = 8

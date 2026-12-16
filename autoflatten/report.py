@@ -21,22 +21,24 @@ from typing import Any
 import igl
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
 
 from autoflatten import __version__ as AUTOFLATTEN_VERSION
-from autoflatten.backends import find_base_surface
-from autoflatten.flatten.distance import compute_kring_geodesic_distances
-from autoflatten.flatten.mesh_utils import count_boundary_loops
-from autoflatten.freesurfer import extract_patch_faces, read_patch, read_surface
-from autoflatten.viz import compute_triangle_areas, load_curvature
-
-# Human-readable labels for flattening backends
-BACKEND_LABELS = {
-    "pyflatten": "pyflatten (JAX-accelerated)",
-    "riga": "RIGA (Multiscale Geodesic-ARAP)",
-    "freesurfer": "FreeSurfer (mris_flatten)",
-    "projection": "Projection only",
-}
+from autoflatten.backend import get_backend_metadata, normalize_backend_name
+from autoflatten.io import (
+    extract_patch_faces,
+    find_base_surface,
+    read_patch,
+    read_surface,
+)
+from autoflatten.metrics import (
+    compute_boundary_self_intersections as _compute_boundary_self_intersections,  # noqa: F401
+    compute_flatmap_metrics,
+    compute_jacobian_and_angle_metrics as _compute_jacobian_and_angle_metrics,  # noqa: F401
+    compute_topology_metrics as _compute_topology_metrics,
+    evaluate_qc_checks,
+    read_metrics_sidecar,
+)
+from autoflatten.viz import load_curvature
 
 # Default decimation target for interactive 3D/2D meshes (~4k vertices -> ~60-90 KB)
 DEFAULT_TARGET_FACES = 8000
@@ -116,11 +118,10 @@ def parse_flatten_log(log_path: str | None) -> dict[str, Any]:
         )
         return info
 
-    # Detect backend
-    if "Running pyflatten backend" in content:
-        info["backend"] = "pyflatten"
-    elif "Running riga backend" in content:
-        info["backend"] = "riga"
+    # Detect backend generically from unified log header ("Running <name> backend")
+    backend_m = re.search(r"^\s*Running\s+(\S+)\s+backend\b", content, re.MULTILINE)
+    if backend_m:
+        info["backend"] = normalize_backend_name(backend_m.group(1))
     elif (
         "Running FreeSurfer mris_flatten backend" in content
         or "mris_flatten" in content
@@ -288,575 +289,6 @@ def parse_projection_log(log_path: str | None) -> dict[str, Any]:
         )
     info["log_path"] = log_path
     return info
-
-
-# =============================================================================
-# QC Metrics Computation
-# =============================================================================
-
-
-def _compute_boundary_self_intersections(
-    xy: np.ndarray, boundary_loops: list[np.ndarray], max_points: int = 500
-) -> tuple[int, np.ndarray]:
-    """Count 2D self-intersections among boundary loop edges.
-
-    Uses a vectorized bounding-box prefilter in chunks so checking ~1,500
-    boundary segments takes a few milliseconds with low memory usage.
-
-    Returns
-    -------
-    n_intersections : int
-        Number of intersecting non-adjacent boundary segment pairs.
-    points : ndarray of shape (K, 2)
-        Coordinates of intersection points (capped at ``max_points``).
-    """
-    seg_a_list = []
-    seg_b_list = []
-    vid_a_list = []
-    vid_b_list = []
-
-    for loop in boundary_loops:
-        if len(loop) < 3:
-            continue
-        loop = np.asarray(loop, dtype=np.int64)
-        nxt = np.roll(loop, -1)
-        seg_a_list.append(xy[loop])
-        seg_b_list.append(xy[nxt])
-        vid_a_list.append(loop)
-        vid_b_list.append(nxt)
-
-    if not seg_a_list:
-        return 0, np.empty((0, 2), dtype=np.float64)
-
-    p1 = np.vstack(seg_a_list).astype(np.float64)
-    p2 = np.vstack(seg_b_list).astype(np.float64)
-    va = np.concatenate(vid_a_list)
-    vb = np.concatenate(vid_b_list)
-    n_seg = len(p1)
-    if n_seg < 4:
-        return 0, np.empty((0, 2), dtype=np.float64)
-
-    xmin = np.minimum(p1[:, 0], p2[:, 0])
-    xmax = np.maximum(p1[:, 0], p2[:, 0])
-    ymin = np.minimum(p1[:, 1], p2[:, 1])
-    ymax = np.maximum(p1[:, 1], p2[:, 1])
-
-    total_hits = 0
-    hit_pts: list[np.ndarray] = []
-    chunk = 512
-
-    for i0 in range(0, n_seg, chunk):
-        i1 = min(i0 + chunk, n_seg)
-        # Only test pairs (i, j) with j > i
-        j0 = i0 + 1
-        if j0 >= n_seg:
-            break
-        # Bounding box overlap mask: shape (i1-i0, n_seg-j0)
-        ix = np.arange(i0, i1)[:, None]
-        jx = np.arange(j0, n_seg)[None, :]
-        mask = (
-            (jx > ix)
-            & (xmin[i0:i1, None] <= xmax[None, j0:])
-            & (xmax[i0:i1, None] >= xmin[None, j0:])
-            & (ymin[i0:i1, None] <= ymax[None, j0:])
-            & (ymax[i0:i1, None] >= ymin[None, j0:])
-        )
-        ii, jj = np.nonzero(mask)
-        if ii.size == 0:
-            continue
-        ii = ii + i0
-        jj = jj + j0
-
-        # Exclude segments sharing an endpoint
-        shared = (
-            (va[ii] == va[jj])
-            | (va[ii] == vb[jj])
-            | (vb[ii] == va[jj])
-            | (vb[ii] == vb[jj])
-        )
-        ii = ii[~shared]
-        jj = jj[~shared]
-        if ii.size == 0:
-            continue
-
-        # Proper segment-segment intersection test via parametric solve:
-        # p1[i] + t * r == p1[j] + u * s
-        r = p2[ii] - p1[ii]
-        s = p2[jj] - p1[jj]
-        qp = p1[jj] - p1[ii]
-        denom = r[:, 0] * s[:, 1] - r[:, 1] * s[:, 0]
-        non_par = np.abs(denom) > 1e-12
-        if not np.any(non_par):
-            continue
-        r = r[non_par]
-        s = s[non_par]
-        qp = qp[non_par]
-        denom = denom[non_par]
-        p1_sel = p1[ii[non_par]]
-
-        t = (qp[:, 0] * s[:, 1] - qp[:, 1] * s[:, 0]) / denom
-        u = (qp[:, 0] * r[:, 1] - qp[:, 1] * r[:, 0]) / denom
-        eps = 1e-9
-        cross = (t > eps) & (t < 1.0 - eps) & (u > eps) & (u < 1.0 - eps)
-        n_cross = int(np.sum(cross))
-        if n_cross > 0:
-            total_hits += n_cross
-            if len(hit_pts) < max_points:
-                pts = p1_sel[cross] + t[cross, None] * r[cross]
-                for pt in pts[: max_points - len(hit_pts)]:
-                    hit_pts.append(pt)
-
-    pts_arr = (
-        np.asarray(hit_pts, dtype=np.float64)
-        if hit_pts
-        else np.empty((0, 2), dtype=np.float64)
-    )
-    return total_hits, pts_arr
-
-
-def _compute_jacobian_and_angle_metrics(
-    verts_3d: np.ndarray,
-    xy: np.ndarray,
-    faces: np.ndarray,
-    areas_3d: np.ndarray,
-    areas_2d: np.ndarray,
-) -> dict[str, Any]:
-    """Compute per-triangle Jacobian singular values, conformal ratio,
-    Symmetric Dirichlet energy, and corner angle errors (vectorized).
-    """
-    n_verts = len(xy)
-    n_faces = len(faces)
-    if n_faces == 0:
-        return {
-            "median_conformal_ratio": 1.0,
-            "p95_conformal_ratio": 1.0,
-            "mean_symmetric_dirichlet": 2.0,
-            "mean_angle_error_deg": 0.0,
-            "median_angle_error_deg": 0.0,
-            "p95_angle_error_deg": 0.0,
-            "vertex_angle_err": np.zeros(n_verts, dtype=np.float64),
-            "corner_angle_errors": np.empty(0, dtype=np.float64),
-        }
-
-    # Local orthonormal 2D frame for each 3D triangle
-    p0 = verts_3d[faces[:, 0]].astype(np.float64)
-    p1 = verts_3d[faces[:, 1]].astype(np.float64)
-    p2 = verts_3d[faces[:, 2]].astype(np.float64)
-
-    e1 = p1 - p0
-    e2 = p2 - p0
-    l1 = np.linalg.norm(e1, axis=1)
-    safe_l1 = np.where(l1 > 1e-12, l1, 1.0)
-    x_hat = e1 / safe_l1[:, None]
-    x2 = np.sum(e2 * x_hat, axis=1)
-    e2_perp = e2 - x2[:, None] * x_hat
-    y2 = np.linalg.norm(e2_perp, axis=1)
-
-    u0 = xy[faces[:, 0]].astype(np.float64)
-    u1 = xy[faces[:, 1]].astype(np.float64)
-    u2 = xy[faces[:, 2]].astype(np.float64)
-    du1 = u1 - u0
-    du2 = u2 - u0
-
-    valid = (l1 > 1e-12) & (y2 > 1e-12) & (areas_2d > 1e-12) & (areas_3d > 1e-12)
-
-    if np.any(valid):
-        inv_l1 = 1.0 / l1[valid]
-        inv_y2 = 1.0 / y2[valid]
-        x2_v = x2[valid]
-        du1_v = du1[valid]
-        du2_v = du2[valid]
-
-        # J = D2 @ D3^{-1}
-        a = du1_v[:, 0] * inv_l1
-        c = du1_v[:, 1] * inv_l1
-        b = (du2_v[:, 0] - du1_v[:, 0] * x2_v * inv_l1) * inv_y2
-        d = (du2_v[:, 1] - du1_v[:, 1] * x2_v * inv_l1) * inv_y2
-
-        frob2 = a * a + b * b + c * c + d * d
-        det = a * d - b * c
-        pos_det = np.maximum(det, 1e-12)
-
-        s_plus = np.sqrt(np.maximum(0.0, frob2 + 2.0 * pos_det))
-        s_minus = np.sqrt(np.maximum(0.0, frob2 - 2.0 * pos_det))
-        sigma1 = 0.5 * (s_plus + s_minus)
-        sigma2 = np.maximum(0.5 * (s_plus - s_minus), 1e-12)
-
-        conformal = sigma1 / sigma2
-        # Symmetric Dirichlet energy density (clamped against near-singular spikes)
-        sym_dir = 0.5 * frob2 * (1.0 + 1.0 / (pos_det * pos_det))
-        sym_dir_clamped = np.minimum(sym_dir, 1e6)
-        w = areas_3d[valid]
-        mean_sd = float(np.sum(w * sym_dir_clamped) / np.sum(w))
-
-        median_conf = float(np.median(conformal))
-        p95_conf = float(np.percentile(conformal, 95))
-    else:
-        median_conf = float("nan")
-        p95_conf = float("nan")
-        mean_sd = float("nan")
-
-    # Corner angles in 3D and 2D (3 angles per face)
-    def _triangle_angles(v0: np.ndarray, v1: np.ndarray, v2: np.ndarray) -> np.ndarray:
-        a_e = v1 - v0
-        b_e = v2 - v0
-        c_e = v2 - v1
-
-        def _ang(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-            nx = np.linalg.norm(x, axis=1)
-            ny = np.linalg.norm(y, axis=1)
-            denom = np.maximum(nx * ny, 1e-15)
-            cos_v = np.clip(np.sum(x * y, axis=1) / denom, -1.0, 1.0)
-            return np.arccos(cos_v)
-
-        ang0 = _ang(a_e, b_e)
-        ang1 = _ang(-a_e, c_e)
-        ang2 = np.maximum(0.0, np.pi - ang0 - ang1)
-        return np.column_stack([ang0, ang1, ang2])
-
-    ang_3d = _triangle_angles(p0, p1, p2)
-    ang_2d = _triangle_angles(u0, u1, u2)
-    corner_err_deg = np.degrees(np.abs(ang_2d - ang_3d))  # (F, 3)
-
-    # Per-vertex mean absolute angle error
-    v_sum = np.zeros(n_verts, dtype=np.float64)
-    v_cnt = np.zeros(n_verts, dtype=np.float64)
-    for c_idx in range(3):
-        np.add.at(v_sum, faces[:, c_idx], corner_err_deg[:, c_idx])
-        np.add.at(v_cnt, faces[:, c_idx], 1.0)
-    vertex_angle_err = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1.0), 0.0)
-
-    flat_err = corner_err_deg.ravel()
-    return {
-        "median_conformal_ratio": median_conf,
-        "p95_conformal_ratio": p95_conf,
-        "mean_symmetric_dirichlet": mean_sd,
-        "mean_angle_error_deg": float(np.mean(flat_err)),
-        "median_angle_error_deg": float(np.median(flat_err)),
-        "p95_angle_error_deg": float(np.percentile(flat_err, 95)),
-        "vertex_angle_err": vertex_angle_err,
-        "corner_angle_errors": flat_err,
-    }
-
-
-def _compute_kring_both(
-    xy: np.ndarray,
-    patch_vertices_3d: np.ndarray,
-    patch_faces: np.ndarray,
-    k: int = 2,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute both signed and magnitude k-ring geodesic distortion in one pass."""
-    n_verts = len(xy)
-    if n_verts == 0 or len(patch_faces) == 0:
-        zeros = np.zeros(n_verts, dtype=np.float64)
-        return zeros, zeros, 0.0
-
-    k_rings, target_distances = compute_kring_geodesic_distances(
-        patch_vertices_3d,
-        patch_faces,
-        k=k,
-        use_numba=True,
-        tqdm_position=0,
-    )
-
-    counts = np.fromiter((len(r) for r in k_rings), dtype=np.int64, count=n_verts)
-    total_pairs = int(counts.sum())
-    if total_pairs == 0:
-        zeros = np.zeros(n_verts, dtype=np.float64)
-        return zeros, zeros, 0.0
-
-    src = np.repeat(np.arange(n_verts), counts)
-    nbr = np.concatenate(k_rings).astype(np.int64)
-    tgt = np.concatenate(target_distances).astype(np.float64)
-
-    d_2d = np.linalg.norm(xy[nbr] - xy[src], axis=1)
-
-    sum_tgt = np.bincount(src, weights=tgt, minlength=n_verts)
-    sum_abs = np.bincount(src, weights=np.abs(d_2d - tgt), minlength=n_verts)
-    sum_d = np.bincount(src, weights=d_2d, minlength=n_verts)
-
-    valid = sum_tgt > 0.0
-    total_target = float(sum_tgt[valid].sum())
-    mean_abs = (
-        100.0 * float(sum_abs[valid].sum()) / total_target if total_target > 0 else 0.0
-    )
-
-    abs_dist = np.zeros(n_verts, dtype=np.float64)
-    signed_dist = np.zeros(n_verts, dtype=np.float64)
-    abs_dist[valid] = 100.0 * sum_abs[valid] / sum_tgt[valid]
-    signed_dist[valid] = 100.0 * (sum_d[valid] - sum_tgt[valid]) / sum_tgt[valid]
-
-    return signed_dist, abs_dist, mean_abs
-
-
-def _compute_topology_metrics(
-    n_vertices: int,
-    faces: np.ndarray,
-    n_full_vertices: int | None = None,
-    n_full_faces: int | None = None,
-) -> tuple[dict[str, Any], list[np.ndarray]]:
-    """Compute mesh topology metrics (Euler characteristic, components, boundary loops)."""
-    n_faces = len(faces)
-    if n_faces > 0:
-        edges = igl.edges(faces.astype(np.int64))
-        n_edges = int(edges.shape[0])
-        row = np.concatenate([edges[:, 0], edges[:, 1]])
-        col = np.concatenate([edges[:, 1], edges[:, 0]])
-        adj = csr_matrix(
-            (np.ones(len(row), dtype=np.int8), (row, col)),
-            shape=(n_vertices, n_vertices),
-        )
-        n_components, _ = connected_components(adj, directed=False)
-        n_loops, loops = count_boundary_loops(faces)
-    else:
-        n_edges = 0
-        n_components = 0
-        n_loops = 0
-        loops = []
-
-    euler = int(n_vertices - n_edges + n_faces)
-    n_boundary_vertices = int(sum(len(lp) for lp in loops))
-
-    metrics: dict[str, Any] = {
-        "n_vertices": int(n_vertices),
-        "n_faces": int(n_faces),
-        "n_edges": int(n_edges),
-        "euler_characteristic": euler,
-        "n_components": int(n_components),
-        "n_boundary_loops": int(n_loops),
-        "n_boundary_vertices": n_boundary_vertices,
-    }
-    if n_full_vertices is not None:
-        metrics["n_full_vertices"] = int(n_full_vertices)
-        metrics["n_removed_vertices"] = int(max(0, n_full_vertices - n_vertices))
-        metrics["pct_retained"] = (
-            100.0 * n_vertices / n_full_vertices if n_full_vertices > 0 else 0.0
-        )
-    if n_full_faces is not None:
-        metrics["n_full_faces"] = int(n_full_faces)
-    return metrics, loops
-
-
-def evaluate_qc_checks(
-    metrics: dict[str, Any], has_flatmap: bool = True
-) -> tuple[str, list[dict[str, str]]]:
-    """Evaluate transparent scientific QC gates and compute overall status.
-
-    Returns
-    -------
-    overall_status : {"pass", "warn", "fail"}
-        Worst status across all evaluated checks.
-    checks : list of dict
-        Each item has keys ``name``, ``status``, ``value``, ``detail``.
-    """
-    checks: list[dict[str, str]] = []
-
-    euler = metrics.get("euler_characteristic")
-    if euler is not None:
-        if euler == 1:
-            checks.append(
-                {
-                    "name": "Disk Topology",
-                    "status": "pass",
-                    "value": f"χ = {euler}",
-                    "detail": "Euler characteristic is 1 (topological disk).",
-                    "what": "Euler characteristic χ = V − E + F verifies the cut cortical patch is homeomorphic to a topological disk.",
-                    "thresholds": "PASS: χ = 1  ·  FAIL: χ ≠ 1",
-                    "guidance": "A surface must be a topological disk (no handles, holes, or disconnected islands) to flatten cleanly onto a plane.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "name": "Disk Topology",
-                    "status": "fail",
-                    "value": f"χ = {euler}",
-                    "detail": "Expected χ = 1 for a disk; check cuts or holes.",
-                    "what": "Euler characteristic χ = V − E + F verifies the cut cortical patch is homeomorphic to a topological disk.",
-                    "thresholds": "PASS: χ = 1  ·  FAIL: χ ≠ 1",
-                    "guidance": "χ ≠ 1 indicates topological holes, handles, or disconnected pieces. Inspect the 3D cuts for incomplete connections or stray islands.",
-                }
-            )
-
-    n_loops = metrics.get("n_boundary_loops")
-    if n_loops is not None:
-        if n_loops == 1:
-            checks.append(
-                {
-                    "name": "Boundary Loops",
-                    "status": "pass",
-                    "value": "1 loop",
-                    "detail": "Single continuous outer boundary.",
-                    "what": "Counts closed boundary edge loops along the patch perimeter.",
-                    "thresholds": "PASS: 1 loop  ·  WARN: > 1 loops  ·  FAIL: 0 loops",
-                    "guidance": "A valid disk patch has exactly 1 outer boundary loop formed by the medial wall and cuts.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "name": "Boundary Loops",
-                    "status": "warn" if n_loops > 1 else "fail",
-                    "value": f"{n_loops} loops",
-                    "detail": "Expected 1 loop; extra loops indicate holes.",
-                    "what": "Counts closed boundary edge loops along the patch perimeter.",
-                    "thresholds": "PASS: 1 loop  ·  WARN: > 1 loops  ·  FAIL: 0 loops",
-                    "guidance": "Multiple loops mean internal holes remain inside the patch (e.g., an unattached cut or tiny puncture).",
-                }
-            )
-
-    n_comp = metrics.get("n_components")
-    if n_comp is not None and n_comp != 1:
-        checks.append(
-            {
-                "name": "Connectivity",
-                "status": "fail",
-                "value": f"{n_comp} components",
-                "detail": "Patch is disconnected.",
-                "what": "Counts graph-connected components of the patch mesh.",
-                "thresholds": "PASS: 1 component  ·  FAIL: ≠ 1",
-                "guidance": "One of the cuts completely severed a piece of cortex. Check the 3D cut overlay to find where the patch split.",
-            }
-        )
-
-    if has_flatmap:
-        n_flipped = metrics.get("n_flipped", 0)
-        flipped_pct = metrics.get("flipped_pct", 0.0)
-        if n_flipped == 0:
-            checks.append(
-                {
-                    "name": "Injectivity (Flips)",
-                    "status": "pass",
-                    "value": "0 flips",
-                    "detail": "Strictly flip-free (bijective locally).",
-                    "what": "Counts 2D triangles whose signed area is negative (inverted / folded over).",
-                    "thresholds": "PASS: ≤ 0.05%  ·  WARN: 0.05–0.5%  ·  FAIL: > 0.5%",
-                    "guidance": "Zero flipped triangles guarantees a strictly locally injective 2D parameterization with no local folds.",
-                }
-            )
-        elif flipped_pct <= 0.05:
-            checks.append(
-                {
-                    "name": "Injectivity (Flips)",
-                    "status": "pass",
-                    "value": f"{n_flipped} ({flipped_pct:.3f}%)",
-                    "detail": "Negligible flipped faces (≤ 0.05%).",
-                    "what": "Counts 2D triangles whose signed area is negative (inverted / folded over).",
-                    "thresholds": "PASS: ≤ 0.05%  ·  WARN: 0.05–0.5%  ·  FAIL: > 0.5%",
-                    "guidance": "Very few isolated flips (≤ 0.05%). Click 'Focus Flip' in the interactive 2D viewer to inspect their location.",
-                }
-            )
-        elif flipped_pct <= 0.5:
-            checks.append(
-                {
-                    "name": "Injectivity (Flips)",
-                    "status": "warn",
-                    "value": f"{n_flipped} ({flipped_pct:.2f}%)",
-                    "detail": "Moderate flipped triangles (0.05–0.5%).",
-                    "what": "Counts 2D triangles whose signed area is negative (inverted / folded over).",
-                    "thresholds": "PASS: ≤ 0.05%  ·  WARN: 0.05–0.5%  ·  FAIL: > 0.5%",
-                    "guidance": "Clustered flips may distort local maps. Use 'Focus Flip' to inspect; consider running --backend riga for guaranteed flip-free output.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "name": "Injectivity (Flips)",
-                    "status": "fail",
-                    "value": f"{n_flipped} ({flipped_pct:.2f}%)",
-                    "detail": "High flipped-triangle rate (> 0.5%).",
-                    "what": "Counts 2D triangles whose signed area is negative (inverted / folded over).",
-                    "thresholds": "PASS: ≤ 0.05%  ·  WARN: 0.05–0.5%  ·  FAIL: > 0.5%",
-                    "guidance": "Large folded region detected. Verify cut topology and re-run with flip-free initialization or --backend riga.",
-                }
-            )
-
-        n_cross = metrics.get("n_boundary_self_intersections", 0)
-        if n_cross == 0:
-            checks.append(
-                {
-                    "name": "Boundary Overlap",
-                    "status": "pass",
-                    "value": "0 crossings",
-                    "detail": "No 2D boundary self-intersections detected.",
-                    "what": "Detects pairs of non-adjacent outer boundary edges that cross each other in 2D.",
-                    "thresholds": "PASS: 0 crossings  ·  WARN: 1–5  ·  FAIL: > 5",
-                    "guidance": "Zero crossings confirms no global lobe overlap or boundary pinch in the 2D flatmap.",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "name": "Boundary Overlap",
-                    "status": "warn" if n_cross <= 5 else "fail",
-                    "value": f"{n_cross} crossings",
-                    "detail": "Boundary self-intersects (global overlap).",
-                    "what": "Detects pairs of non-adjacent outer boundary edges that cross each other in 2D.",
-                    "thresholds": "PASS: 0 crossings  ·  WARN: 1–5  ·  FAIL: > 5",
-                    "guidance": "Even with 0 flipped triangles, opposite banks of a tight cut notch can touch or slightly overlap (marked with magenta × on the flatmap). Usually benign if 1–2 at a cut tip; check the full-res view.",
-                }
-            )
-
-        dist_err = metrics.get("log_distance_error")
-        dist_label = "Log Distance Err"
-        dist_what = "Mean relative % error between 2D Euclidean and 3D geodesic distances reported by the flattening backend."
-        if dist_err is None:
-            dist_err = metrics.get("mean_abs_distortion")
-            dist_label = "2-ring Distance Err"
-            dist_what = "Mean relative % error 100·|d₂D − d₃D|/d₃D measured across all 2-ring vertex neighborhoods."
-        if dist_err is not None and np.isfinite(dist_err):
-            if dist_err < 18.0:
-                st = "pass"
-                det = "Good geodesic distance preservation (< 18%)."
-            elif dist_err < 25.0:
-                st = "warn"
-                det = "Elevated distance distortion (18–25%)."
-            else:
-                st = "fail"
-                det = "High distance distortion (≥ 25%)."
-            checks.append(
-                {
-                    "name": dist_label,
-                    "status": st,
-                    "value": f"{dist_err:.2f}%",
-                    "detail": det,
-                    "what": dist_what,
-                    "thresholds": "PASS: < 18%  ·  WARN: 18–25%  ·  FAIL: ≥ 25%",
-                    "guidance": "Typical whole-hemisphere cortical flatmaps achieve ~10–16% mean geodesic distance error due to intrinsic Gaussian curvature.",
-                }
-            )
-
-        med_area = metrics.get("median_abs_log2_area_ratio")
-        if med_area is not None and np.isfinite(med_area):
-            if med_area < 0.5:
-                st = "pass"
-                det = "Well-preserved local surface area (median |log₂| < 0.5)."
-            elif med_area < 1.0:
-                st = "warn"
-                det = "Moderate local area distortion (0.5–1.0)."
-            else:
-                st = "fail"
-                det = "Severe local area distortion (≥ 1.0, >2× median)."
-            checks.append(
-                {
-                    "name": "Area Preservation",
-                    "status": st,
-                    "value": f"{med_area:.2f} |log₂|",
-                    "detail": det,
-                    "what": "Median |log₂(A₂D / A₃D)| across all triangles; 0.0 is exact area preservation and 1.0 means a 2× expansion or ½× compression.",
-                    "thresholds": "PASS: < 0.5  ·  WARN: 0.5–1.0  ·  FAIL: ≥ 1.0",
-                    "guidance": "Low |log₂| ensures cortical regions occupy faithful relative surface area on the 2D flatmap.",
-                }
-            )
-
-    statuses = {c["status"] for c in checks}
-    if "fail" in statuses:
-        overall = "fail"
-    elif "warn" in statuses:
-        overall = "warn"
-    else:
-        overall = "pass"
-    return overall, checks
 
 
 # =============================================================================
@@ -2142,7 +1574,9 @@ def build_hemisphere_report_data(
         verbose=verbose,
     )
 
-    # Parse logs
+    # Parse logs and sidecar metrics
+    has_flatmap = flat_patch_path is not None and os.path.isfile(flat_patch_path)
+    sidecar = read_metrics_sidecar(flat_patch_path) if has_flatmap else None
     flatten_log_info = (
         parse_flatten_log(find_flatten_log(flat_patch_path)) if flat_patch_path else {}
     )
@@ -2154,11 +1588,14 @@ def build_hemisphere_report_data(
         )
     )
 
-    resolved_backend = backend or flatten_log_info.get("backend")
+    resolved_backend = (
+        backend
+        or (sidecar.get("backend") if sidecar else None)
+        or flatten_log_info.get("backend")
+    )
     if resolved_backend is None:
         resolved_backend = "projection" if flat_patch_path is None else "unknown"
-
-    has_flatmap = flat_patch_path is not None and os.path.isfile(flat_patch_path)
+    backend_meta = get_backend_metadata(resolved_backend)
 
     # Read primary patch data
     if has_flatmap:
@@ -2199,149 +1636,52 @@ def build_hemisphere_report_data(
     histograms: dict[str, str] = {}
     convergence_svg = ""
 
+    qc_status = "pass"
+    qc_checks: list[dict[str, str]] = []
+
     if has_flatmap and xy is not None:
-        patch_vertices_3d = base_vertices[orig_indices].astype(np.float64)
-
-        # Triangle areas (2D signed & 3D)
-        areas_2d = compute_triangle_areas(xy, patch_faces)
-        if len(patch_faces) > 0:
-            e1_3d = (
-                patch_vertices_3d[patch_faces[:, 1]]
-                - patch_vertices_3d[patch_faces[:, 0]]
-            )
-            e2_3d = (
-                patch_vertices_3d[patch_faces[:, 2]]
-                - patch_vertices_3d[patch_faces[:, 0]]
-            )
-            areas_3d = 0.5 * np.linalg.norm(np.cross(e1_3d, e2_3d), axis=1)
-        else:
-            areas_3d = np.empty(0, dtype=np.float64)
-
-        flipped_mask = areas_2d < 0
-        n_flipped = int(np.sum(flipped_mask))
-        n_faces = len(patch_faces)
-        flipped_pct = 100.0 * n_flipped / n_faces if n_faces > 0 else 0.0
-        mean_a2d = float(np.mean(np.abs(areas_2d))) if n_faces > 0 else 0.0
-        n_degenerate = int(
-            np.sum((areas_2d >= 0) & (areas_2d <= max(1e-12, 1e-8 * mean_a2d)))
-        )
-
-        area_3d_total = float(np.sum(areas_3d))
-        area_2d_total = float(np.sum(areas_2d[areas_2d > 0]))
-        global_area_ratio = (
-            area_2d_total / area_3d_total if area_3d_total > 0 else float("nan")
-        )
-
-        # Per-face log2 area ratio & per-vertex area-weighted log2 area ratio
-        valid_area = (areas_2d > 1e-12) & (areas_3d > 1e-12)
-        if np.any(valid_area):
-            log2_area = np.log2(areas_2d[valid_area] / areas_3d[valid_area])
-            med_log2_area = float(np.median(log2_area))
-            med_abs_log2_area = float(np.median(np.abs(log2_area)))
-            p95_abs_log2_area = float(np.percentile(np.abs(log2_area), 95))
-            pct_within_2x = float(100.0 * np.mean(np.abs(log2_area) <= 1.0))
-        else:
-            log2_area = np.empty(0, dtype=np.float64)
-            med_log2_area = float("nan")
-            med_abs_log2_area = float("nan")
-            p95_abs_log2_area = float("nan")
-            pct_within_2x = 0.0
-
-        face_log2 = np.zeros(n_faces, dtype=np.float64)
-        face_log2[valid_area] = np.clip(log2_area, -4.0, 4.0)
-        v_ar_num = np.zeros(len(xy), dtype=np.float64)
-        v_ar_den = np.zeros(len(xy), dtype=np.float64)
-        w_f = np.where(valid_area, areas_3d, 0.0)
-        for c_idx in range(3):
-            np.add.at(v_ar_num, patch_faces[:, c_idx], w_f * face_log2)
-            np.add.at(v_ar_den, patch_faces[:, c_idx], w_f)
-        vertex_area_log2 = np.where(
-            v_ar_den > 0, v_ar_num / np.maximum(v_ar_den, 1e-12), 0.0
-        )
-
-        # 1-ring edge length ratios
-        if n_faces > 0:
-            u_edges = igl.edges(patch_faces.astype(np.int64))
-            l3 = np.linalg.norm(
-                patch_vertices_3d[u_edges[:, 1]] - patch_vertices_3d[u_edges[:, 0]],
-                axis=1,
-            )
-            l2 = np.linalg.norm(xy[u_edges[:, 1]] - xy[u_edges[:, 0]], axis=1)
-            pos_e = l3 > 1e-12
-            if np.any(pos_e):
-                e_ratio = l2[pos_e] / l3[pos_e]
-                e_med = float(np.median(e_ratio))
-                e_p05, e_p25, e_p75, e_p95 = [
-                    float(x) for x in np.percentile(e_ratio, [5, 25, 75, 95])
-                ]
-                e_iqr = e_p75 - e_p25
-            else:
-                e_med = e_iqr = e_p05 = e_p95 = float("nan")
-        else:
-            e_med = e_iqr = e_p05 = e_p95 = float("nan")
-
-        # 2-ring geodesic distance distortion (signed + magnitude)
         if verbose:
-            print(f"[{hemi}] Computing 2-ring geodesic distortion...")
-        signed_dist, abs_dist, mean_abs_dist = _compute_kring_both(
-            xy, patch_vertices_3d, patch_faces, k=2
-        )
-
-        # Conformal, Symmetric Dirichlet, and Angle Error metrics
-        jac = _compute_jacobian_and_angle_metrics(
-            patch_vertices_3d, xy, patch_faces, areas_3d, areas_2d
-        )
-
-        # Boundary self-intersections
-        n_cross, crossing_pts = _compute_boundary_self_intersections(xy, boundary_loops)
-
-        metrics.update(
-            {
-                "n_flipped": n_flipped,
-                "flipped_pct": flipped_pct,
-                "n_degenerate": n_degenerate,
-                "n_boundary_self_intersections": n_cross,
-                "area_3d": area_3d_total,
-                "area_2d": area_2d_total,
-                "global_area_ratio": global_area_ratio,
-                "median_log2_area_ratio": med_log2_area,
-                "median_abs_log2_area_ratio": med_abs_log2_area,
-                "p95_abs_log2_area_ratio": p95_abs_log2_area,
-                "pct_within_2x_area": pct_within_2x,
-                "mean_abs_distortion": float(mean_abs_dist),
-                "median_abs_distortion": float(np.median(abs_dist))
-                if abs_dist.size
-                else 0.0,
-                "p95_abs_distortion": float(np.percentile(abs_dist, 95))
-                if abs_dist.size
-                else 0.0,
-                "mean_signed_distortion": float(np.mean(signed_dist))
-                if signed_dist.size
-                else 0.0,
-                "median_signed_distortion": float(np.median(signed_dist))
-                if signed_dist.size
-                else 0.0,
-                "edge_ratio_median": e_med,
-                "edge_ratio_iqr": e_iqr,
-                "edge_ratio_p05": e_p05,
-                "edge_ratio_p95": e_p95,
-                "median_conformal_ratio": jac["median_conformal_ratio"],
-                "p95_conformal_ratio": jac["p95_conformal_ratio"],
-                "mean_symmetric_dirichlet": jac["mean_symmetric_dirichlet"],
-                "mean_angle_error_deg": jac["mean_angle_error_deg"],
-                "median_angle_error_deg": jac["median_angle_error_deg"],
-                "p95_angle_error_deg": jac["p95_angle_error_deg"],
-            }
-        )
-
+            print(f"[{hemi}] Computing flatmap metrics and 2-ring distortion...")
+        solver_extra: dict[str, Any] = {}
         if "distance_error" in flatten_log_info:
-            metrics["log_distance_error"] = flatten_log_info["distance_error"]
+            solver_extra["log_distance_error"] = flatten_log_info["distance_error"]
         if "flipped_init" in flatten_log_info:
-            metrics["flipped_init"] = flatten_log_info["flipped_init"]
+            solver_extra["flipped_init"] = flatten_log_info["flipped_init"]
         if "distance_optimal_scale" in flatten_log_info:
-            metrics["distance_optimal_scale"] = flatten_log_info[
+            solver_extra["distance_optimal_scale"] = flatten_log_info[
                 "distance_optimal_scale"
             ]
+        if sidecar and isinstance(sidecar.get("metrics"), dict):
+            for sk in (
+                "solver_distance_error",
+                "log_distance_error",
+                "flipped_init",
+                "distance_optimal_scale",
+            ):
+                if sk not in solver_extra and sidecar["metrics"].get(sk) is not None:
+                    solver_extra[sk] = sidecar["metrics"][sk]
+
+        mres = compute_flatmap_metrics(
+            flat_patch_path,
+            base_surface_path,
+            xy_override=xy,
+            solver_metrics=solver_extra or None,
+            return_arrays=True,
+        )
+        metrics = mres["metrics"]
+        qc_status = mres["qc_status"]
+        qc_checks = mres["qc_checks"]
+        arr = mres["arrays"]
+
+        flipped_mask = arr["flipped_mask"]
+        log2_area = arr["log2_area"]
+        vertex_area_log2 = arr["vertex_area_log2"]
+        signed_dist = arr["signed_dist"]
+        abs_dist = arr["abs_dist"]
+        vertex_angle_err = arr["vertex_angle_err"]
+        ang_vals = arr["corner_angle_errors"]
+        crossing_pts = arr["crossing_pts"]
+        med_log2_area = metrics["median_log2_area_ratio"]
 
         # Shared canonical full-mesh color scales used identically across
         # full-res flatmaps, interactive 2D flatmap, and SVG histograms
@@ -2365,7 +1705,6 @@ def build_hemisphere_report_data(
             if vertex_area_log2.size
             else 2.0
         )
-        ang_vals = jac["corner_angle_errors"]
         ang_max_full = (
             min(60.0, max(15.0, float(np.percentile(ang_vals, 98))))
             if ang_vals.size
@@ -2390,7 +1729,7 @@ def build_hemisphere_report_data(
             signed_dist=signed_dist,
             abs_dist=abs_dist,
             vertex_area_log2=vertex_area_log2,
-            vertex_angle_err=jac["vertex_angle_err"],
+            vertex_angle_err=vertex_angle_err,
             flipped_mask=flipped_mask,
             curv=curv,
             surface_vertices_3d=inflated_vertices,
@@ -2496,32 +1835,44 @@ def build_hemisphere_report_data(
                 flatten_log_info["convergence_trace"]
             )
 
-    qc_status, qc_checks = evaluate_qc_checks(metrics, has_flatmap=has_flatmap)
+    if not (has_flatmap and xy is not None):
+        qc_status, qc_checks = evaluate_qc_checks(metrics, has_flatmap=False)
 
-    # Merge backend parameters cleanly
+    # Merge backend parameters cleanly (sidecar -> log -> explicit)
     merged_params: dict[str, str] = {}
+    if sidecar:
+        if sidecar.get("preset"):
+            merged_params["preset"] = str(sidecar["preset"])
+        if isinstance(sidecar.get("config"), dict):
+            for k, v in sidecar["config"].items():
+                if v is not None and v is not False and not isinstance(v, dict):
+                    merged_params[str(k)] = str(v)
     for k, v in flatten_log_info.get("params", {}).items():
         merged_params[str(k)] = str(v)
     if backend_params:
         for k, v in backend_params.items():
-            if v is not None and v is not False and k not in ("tqdm_position",):
+            if v is not None and v is not False and not isinstance(v, dict):
                 merged_params[str(k)] = str(v)
 
     elapsed_str = flatten_log_info.get("elapsed_time")
-    if elapsed_str is None and elapsed_time is not None:
-        if elapsed_time >= 60:
-            elapsed_str = f"{int(elapsed_time // 60)}m {elapsed_time % 60:.1f}s"
-        else:
-            elapsed_str = f"{elapsed_time:.2f}s"
-    elif elapsed_str is None and "elapsed_seconds" in proj_log_info:
-        sec = proj_log_info["elapsed_seconds"]
-        elapsed_str = f"{sec:.2f}s"
+    if elapsed_str is None:
+        sec_val = elapsed_time
+        if sec_val is None and sidecar is not None:
+            sec_val = sidecar.get("elapsed_seconds")
+        if sec_val is None and "elapsed_seconds" in proj_log_info:
+            sec_val = proj_log_info["elapsed_seconds"]
+        if sec_val is not None:
+            if sec_val >= 60:
+                elapsed_str = f"{int(sec_val // 60)}m {sec_val % 60:.1f}s"
+            else:
+                elapsed_str = f"{sec_val:.2f}s"
 
     return {
         "hemi": hemi,
         "has_flatmap": has_flatmap,
-        "backend": resolved_backend,
-        "backend_label": BACKEND_LABELS.get(resolved_backend, resolved_backend),
+        "backend": backend_meta["name"],
+        "backend_label": backend_meta["label"],
+        "backend_tone": backend_meta["badge_tone"],
         "backend_params": merged_params,
         "elapsed_time": elapsed_str,
         "qc_status": qc_status,

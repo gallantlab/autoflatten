@@ -33,38 +33,39 @@ from numba import njit
 from scipy.sparse import csgraph, csr_matrix
 from scipy.spatial import cKDTree
 
-from autoflatten.config import fsaverage_cut_template
-from autoflatten.core import (
-    _build_surface_csr,
-    _shortest_path_csr,
-    ensure_continuous_cuts,
-    fill_holes_in_patch,
-    map_cuts_to_subject,
-)
-from autoflatten.flatten.mesh_utils import (
-    TopologyError,
-    count_boundary_loops,
-    remove_isolated_vertices,
-    remove_small_components,
-)
-from autoflatten.flatten.riga import (
-    RigaCancelledError,
-    RigaConfig,
-    RigaFlattener,
-    count_flipped_triangles_np,
-    warmup_riga_numba,
-)
-from autoflatten.freesurfer import (
+from autoflatten.backend import FlattenCancelledError, get_backend, get_backend_class
+from autoflatten.io import (
     create_patch_file,
     extract_patch_faces,
+    load_json,
     parse_patch_bytes,
     read_freesurfer_annot,
     read_freesurfer_label,
     read_freesurfer_lut,
     read_patch,
     read_surface,
+    save_json,
 )
-from autoflatten.utils import load_json, save_json
+from autoflatten.mesh import (
+    TopologyError,
+    count_boundary_loops,
+    count_flipped_triangles_np,
+    remove_isolated_vertices,
+    remove_small_components,
+)
+from autoflatten.metrics import (
+    compute_flatmap_metrics,
+    compute_kring_distortion,
+    write_metrics_sidecars,
+)
+from autoflatten.project import (
+    _build_surface_csr,
+    _shortest_path_csr,
+    ensure_continuous_cuts,
+    fill_holes_in_patch,
+    fsaverage_cut_template,
+    map_cuts_to_subject,
+)
 
 TEMPLATE_CUT_SPECS: list[tuple[str, str, str]] = [
     ("calcarine", "Calcarine", "#ef4444"),
@@ -106,7 +107,7 @@ _PARCELLATION_PRIORITY: dict[str, int] = {
     "aparc.a2009s": 3,
 }
 
-_RIGA_WARMED_UP: bool = False
+_WARMED_BACKENDS: set[str] = set()
 
 RESOLUTION_PRESETS: list[dict[str, Any]] = [
     {
@@ -557,9 +558,18 @@ class RealtimeFlattenEngine:
         template_path: str | None = None,
         parcellation: str | None = None,
         patch_path: str | None = None,
+        backend: str = "riga",
     ):
         if hemi not in ("lh", "rh"):
             raise ValueError(f"hemi must be 'lh' or 'rh', got {hemi!r}")
+
+        backend_cls = get_backend_class(backend)
+        if not backend_cls.supports_in_memory:
+            raise ValueError(
+                f"Backend {backend_cls.name!r} does not support interactive "
+                "in-memory flattening."
+            )
+        self._backend = get_backend(backend)
 
         t0 = time.perf_counter()
         self._read_lock = threading.Lock()
@@ -678,12 +688,11 @@ class RealtimeFlattenEngine:
         self.fine_inf_csr = _build_surface_csr(self.pts_inf, self.polys)
         self.normals_fine_inf = self._compute_outward_normals(self.pts_inf, self.polys)
 
-        # Per-resolution coarse mesh cache + one-time RIGA Numba kernel warmup
+        # Per-resolution coarse mesh cache + one-time backend warmup
         self._resolution_cache: dict[int, dict[str, Any]] = {}
-        global _RIGA_WARMED_UP
-        if not _RIGA_WARMED_UP:
-            warmup_riga_numba()
-            _RIGA_WARMED_UP = True
+        if self._backend.name not in _WARMED_BACKENDS:
+            self._backend.warmup()
+            _WARMED_BACKENDS.add(self._backend.name)
 
         self._activate_coarse_level(self.target_coarse_faces)
         self._refresh_mwall_loop_and_waypoints(n_waypoints=12)
@@ -1052,7 +1061,9 @@ class RealtimeFlattenEngine:
 
             for cut, fine_wps in zip(self.cuts, saved_cut_wps_fine):
                 rerouted = False
-                if (cut["source"] == "custom" or cut.get("edited")) and len(fine_wps) >= 2:
+                if (cut["source"] == "custom" or cut.get("edited")) and len(
+                    fine_wps
+                ) >= 2:
                     try:
                         (
                             wp_clean,
@@ -1073,15 +1084,19 @@ class RealtimeFlattenEngine:
                     except ValueError:
                         rerouted = False
                 if not rerouted:
-                    coarse_raw = self._project_unordered_cut_to_coarse(cut["fine_indices"])
+                    coarse_raw = self._project_unordered_cut_to_coarse(
+                        cut["fine_indices"]
+                    )
                     coarse_verts, wps, snap_mw = (
                         self._extract_ordered_coarse_spine_and_waypoints(coarse_raw)
                     )
                     cut["coarse_indices"] = coarse_verts
                     cut["waypoints_coarse"] = wps
                     if "fine_path" not in cut or "waypoints_fine" not in cut:
-                        f_spine, f_wps, _ = self._extract_ordered_fine_spine_and_waypoints(
-                            cut["fine_indices"]
+                        f_spine, f_wps, _ = (
+                            self._extract_ordered_fine_spine_and_waypoints(
+                                cut["fine_indices"]
+                            )
                         )
                         cut["fine_path"] = f_spine
                         cut["waypoints_fine"] = f_wps
@@ -1161,25 +1176,10 @@ class RealtimeFlattenEngine:
 
         return np.array([], dtype=np.int64)
 
-    def _make_interactive_riga_config(self, warm_start: bool = False) -> RigaConfig:
-        """Return a tuned interactive RIGA config for the active coarse resolution."""
-        is_hi = self.v_max >= 12000
-        return RigaConfig(
-            coarse_target_faces=3500 if is_hi else 3000,
-            coarse_k_ring=5,
-            coarse_smacof_iters=65 if is_hi else 60,
-            coarse_polish_iters=20 if is_hi else 18,
-            prolong_arap_iters=2,
-            fine_k_ring=3,
-            stage3_iters=(22 if warm_start else 18)
-            if is_hi
-            else (20 if warm_start else 15),
-            smacof_tol=1e-4,
-            lbfgs_gtol=1e-5,
-            lbfgs_ftol=1e-5,
-            align_orientation=False,
-            distance_optimal_scale=True,
-            verbose=False,
+    def _make_interactive_config(self, warm_start: bool = False):
+        """Return a tuned interactive backend config for the active coarse resolution."""
+        return self._backend.interactive_config(
+            n_vertices=self.v_max, warm_start=warm_start
         )
 
     def get_health_summary(self) -> dict[str, Any]:
@@ -1187,7 +1187,7 @@ class RealtimeFlattenEngine:
         with self._read_lock:
             return {
                 "hemi": self.hemi,
-                "solver": "riga",
+                "solver": self._backend.name,
                 "n_fine_verts": int(len(self.pts_inf)),
                 "n_fine_faces": int(len(self.polys)),
                 "n_coarse_verts": int(self.v_max),
@@ -1219,7 +1219,9 @@ class RealtimeFlattenEngine:
                 0,
                 0,
             )
-            verts_f32 = np.ascontiguousarray(self.pts_inf - self.inf_center, dtype="<f4")
+            verts_f32 = np.ascontiguousarray(
+                self.pts_inf - self.inf_center, dtype="<f4"
+            )
             faces_u32 = np.ascontiguousarray(self.polys, dtype="<u4")
             curv_f32 = np.ascontiguousarray(self.curv, dtype="<f4")
             f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
@@ -2352,7 +2354,9 @@ class RealtimeFlattenEngine:
                 "fine_path": np.asarray(
                     c.get("fine_path", c["fine_indices"]), dtype=np.int64
                 ).copy(),
-                "coarse_indices": np.asarray(c["coarse_indices"], dtype=np.int64).copy(),
+                "coarse_indices": np.asarray(
+                    c["coarse_indices"], dtype=np.int64
+                ).copy(),
                 "waypoints_coarse": [int(x) for x in c.get("waypoints_coarse", [])],
                 "waypoints_fine": [int(x) for x in c.get("waypoints_fine", [])],
                 "snap_to_mwall": bool(c.get("snap_to_mwall", False)),
@@ -2478,7 +2482,9 @@ class RealtimeFlattenEngine:
             self.patch_border_coarse = border_c
             self.patch_border_fine = border_f
             self.patch_boundary_path_coarse = (
-                border_c.copy() if len(self.patch_boundary_path_fine) > 0 else np.array([], dtype=np.int64)
+                border_c.copy()
+                if len(self.patch_boundary_path_fine) > 0
+                else np.array([], dtype=np.int64)
             )
 
         # 3. Cuts list
@@ -2743,7 +2749,7 @@ class RealtimeFlattenEngine:
     def get_init_payload(self) -> dict[str, Any]:
         return {
             "type": "init_mesh",
-            "solver": "riga",
+            "solver": self._backend.name,
             "subject": self.subject,
             "hemi": self.hemi,
             "n_fine_verts": int(len(self.pts_inf)),
@@ -2931,7 +2937,13 @@ class RealtimeFlattenEngine:
                     self._parcellation_fine_cache.pop(pid, None)
                 return pid
         else:
-            if len(raw) > 256 or "/" in raw or "\\" in raw or "\x00" in raw or ".." in raw:
+            if (
+                len(raw) > 256
+                or "/" in raw
+                or "\\" in raw
+                or "\x00" in raw
+                or ".." in raw
+            ):
                 raise ValueError("Invalid parcellation identifier.")
 
         cleaned = raw
@@ -3216,7 +3228,10 @@ class RealtimeFlattenEngine:
                     elif not p.is_file():
                         continue
                     st = p.stat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_PATCH_UPLOAD_BYTES:
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_size > _MAX_PATCH_UPLOAD_BYTES
+                    ):
                         continue
                 except OSError:
                     continue
@@ -4520,7 +4535,7 @@ class RealtimeFlattenEngine:
                 {
                     "type": "flatten_start",
                     "hemi": self.hemi,
-                    "solver": "riga",
+                    "solver": self._backend.name,
                     "warm_start": warm_uv_sub is not None,
                     "active_faces": active_faces.astype(int).tolist(),
                     "n_active_verts": int(len(v_sub)),
@@ -4528,26 +4543,25 @@ class RealtimeFlattenEngine:
                 }
             )
 
-        # 3. Run RIGA (multiscale SMACOF + guarded Sobolev L-BFGS + flip-free polish)
+        # 3. Run active flattening backend
         t_solve = time.perf_counter()
-        cfg = self._make_interactive_riga_config(warm_start=warm_uv_sub is not None)
-        flattener = RigaFlattener(cfg)
-        flattener.load_arrays(v_sub, f_sub, ref_vertices=v_ref)
+        cfg = self._make_interactive_config(warm_start=warm_uv_sub is not None)
+        solver_tag = self._backend.label.split()[0]
 
         _PHASE_LABELS = {
-            "initial": ("RIGA Tutte Init", 0.05, 0.08),
-            "warm_start": ("RIGA Warm Start", 0.10, 0.15),
-            "stage1a_coarse": ("RIGA Global Unfold", 0.10, 0.45),
-            "stage1_global": ("RIGA Global Unfold", 0.10, 0.55),
-            "stage1b_coarse": ("RIGA Coarse Polish", 0.45, 0.62),
-            "stage2_prolong": ("RIGA Prolongation", 0.65, 0.68),
-            "stage2_local": ("RIGA Local ARAP", 0.68, 0.74),
-            "untangle": ("RIGA Untangle", 0.74, 0.76),
-            "stage3_polish": ("RIGA Sobolev Polish", 0.76, 0.96),
-            "final": ("RIGA Complete", 0.98, 1.0),
+            "initial": ("Tutte Init", 0.05, 0.08),
+            "warm_start": ("Warm Start", 0.10, 0.15),
+            "stage1a_coarse": ("Global Unfold", 0.10, 0.45),
+            "stage1_global": ("Global Unfold", 0.10, 0.55),
+            "stage1b_coarse": ("Coarse Polish", 0.45, 0.62),
+            "stage2_prolong": ("Prolongation", 0.65, 0.68),
+            "stage2_local": ("Local ARAP", 0.68, 0.74),
+            "untangle": ("Untangle", 0.74, 0.76),
+            "stage3_polish": ("Sobolev Polish", 0.76, 0.96),
+            "final": ("Complete", 0.98, 1.0),
         }
 
-        def _on_riga_snapshot(
+        def _on_snapshot(
             uv_snap: np.ndarray, metadata: dict[str, Any] | None = None
         ) -> None:
             if on_event is None:
@@ -4556,11 +4570,12 @@ class RealtimeFlattenEngine:
             phase_key = str(meta.get("phase", "stage3_polish"))
             if phase_key == "final":
                 return
-            label, p0, p1 = _PHASE_LABELS.get(phase_key, ("RIGA Solving", 0.2, 0.9))
+            base_label, p0, p1 = _PHASE_LABELS.get(phase_key, ("Solving", 0.2, 0.9))
+            label = f"{solver_tag} {base_label}"
             it = int(meta.get("iteration", 0))
             max_it = max(int(meta.get("max_iters", 1)), 1)
             frac = min(1.0, max(0.0, it / max_it)) if it > 0 else 0.0
-            if phase_key == "stage3_polish" and flattener.used_warm_start:
+            if phase_key == "stage3_polish" and warm_uv_sub is not None:
                 p0, p1 = 0.15, 0.96
             progress = p0 + (p1 - p0) * frac
 
@@ -4586,24 +4601,28 @@ class RealtimeFlattenEngine:
             )
 
         try:
-            uv_out = flattener.run(
-                snapshot_callback=_on_riga_snapshot if on_event is not None else None,
+            mesh_res = self._backend.flatten_mesh(
+                v_sub,
+                f_sub,
+                config=cfg,
+                ref_vertices=v_ref,
                 uv_init=warm_uv_sub,
-                should_cancel=should_cancel,
+                snapshot_callback=_on_snapshot if on_event is not None else None,
                 snapshot_min_interval_s=0.06,
+                should_cancel=should_cancel,
             )
-        except RigaCancelledError:
+        except FlattenCancelledError:
             if on_event is not None:
                 on_event({"type": "flatten_cancelled", "hemi": self.hemi})
             return {"cancelled": True}
 
+        uv_out = mesh_res.uv
         solve_ms = (time.perf_counter() - t_solve) * 1000.0
-        actual_warm = bool(flattener.used_warm_start)
+        actual_warm = bool(mesh_res.used_warm_start)
         timings["solve_ms"] = float(round(solve_ms, 2))
-        timings["riga_solve_ms"] = float(round(solve_ms, 2))
         timings["cut_and_topology_ms"] = float(round(timings["cut_and_topology_ms"], 2))
         timings["warm_start"] = actual_warm
-        timings["solver"] = "riga"
+        timings["solver"] = self._backend.name
 
         uv_sub_final = self._align_uv_to_lateral_view(uv_out, sub_to_base)
         uv_full_final = np.zeros((self.v_max, 2), dtype=np.float32)
@@ -4615,31 +4634,14 @@ class RealtimeFlattenEngine:
 
         flips_final, flipped_mask = _compute_flip_stats(uv_sub_final, f_sub)
 
-        # Per-vertex geodesic distance distortion % using RIGA's exact k-ring edges
         v_dist_full = np.zeros(self.v_max, dtype=np.float64)
-        v_dist_active = np.zeros(len(v_sub), dtype=np.float64)
-        mean_pct_err = float(flattener.last_mean_pct_error)
-        if flattener.last_kring is not None:
-            eu_s, ev_s, ed_s = flattener.last_kring
-            valid_e = ed_s > 1e-6
-            if np.any(valid_e):
-                d2d = np.hypot(
-                    uv_sub_final[ev_s, 0] - uv_sub_final[eu_s, 0],
-                    uv_sub_final[ev_s, 1] - uv_sub_final[eu_s, 1],
-                )
-                rel_e = np.zeros_like(ed_s, dtype=np.float64)
-                rel_e[valid_e] = (
-                    100.0 * np.abs(d2d[valid_e] - ed_s[valid_e]) / ed_s[valid_e]
-                )
-                n_sub = len(v_sub)
-                v_sum = np.bincount(
-                    eu_s[valid_e], weights=rel_e[valid_e], minlength=n_sub
-                ) + np.bincount(ev_s[valid_e], weights=rel_e[valid_e], minlength=n_sub)
-                v_cnt = np.bincount(eu_s[valid_e], minlength=n_sub) + np.bincount(
-                    ev_s[valid_e], minlength=n_sub
-                )
-                v_dist_active = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
-                v_dist_full[sub_to_base] = v_dist_active
+        v_dist_active = np.asarray(mesh_res.vertex_distortion_pct, dtype=np.float64)
+        if v_dist_active.size != len(v_sub):
+            _, v_dist_active, _ = compute_kring_distortion(
+                uv_sub_final, v_ref, f_sub, k=2
+            )
+        mean_pct_err = float(mesh_res.mean_pct_error)
+        v_dist_full[sub_to_base] = v_dist_active
 
         hist_max = 60.0
         n_bins = 24
@@ -4674,7 +4676,7 @@ class RealtimeFlattenEngine:
         done_payload = {
             "type": "flatten_done",
             "hemi": self.hemi,
-            "solver": "riga",
+            "solver": self._backend.name,
             "timings": timings,
             "uv": np.round(uv_full_final, 3).tolist(),
             "vertex_distortion_pct": np.round(v_dist_full, 2).tolist(),
@@ -4799,7 +4801,6 @@ class RealtimeFlattenEngine:
             self.pts_fid[orig_idx].astype(np.float64), patch_faces_clean
         )
         orig_idx_clean = orig_idx[used]
-        is_border_clean = is_border[used]
 
         if on_event is not None:
             on_event(
@@ -4813,17 +4814,23 @@ class RealtimeFlattenEngine:
                 }
             )
 
-        cfg = RigaConfig.fast() if fast else RigaConfig()
-        cfg.verbose = False
-        flattener = RigaFlattener(cfg)
-        flattener.load_arrays(
-            v_fid_clean,
-            f_clean,
-            ref_vertices=v_ref_clean,
-            orig_indices=orig_idx_clean,
-            is_border=is_border_clean,
-            validate=True,
-        )
+        fid_path = self.subject_dir / "surf" / f"{self.hemi}.fiducial"
+        temp_fid_path: str | None = None
+        if fid_path.is_file():
+            base_surface_path = str(fid_path)
+        else:
+            tmp_surf_fd, temp_fid_path = tempfile.mkstemp(
+                dir=str(out_path), prefix=".af_surf_", suffix=f".{self.hemi}.fiducial"
+            )
+            os.close(tmp_surf_fd)
+            nib.freesurfer.write_geometry(
+                temp_fid_path,
+                np.asarray(self.pts_fid, dtype=np.float64),
+                np.asarray(self.polys, dtype=np.int32),
+            )
+            base_surface_path = temp_fid_path
+
+        preset_name = "fast" if fast else "default"
 
         _FULLRES_PHASES = {
             "initial": ("Full-Res Init", 0.05, 0.08),
@@ -4865,55 +4872,105 @@ class RealtimeFlattenEngine:
                 }
             )
 
-        try:
-            uv_full = flattener.run(
-                snapshot_callback=_on_fullres_snap if on_event is not None else None,
-                should_cancel=should_cancel,
-                snapshot_min_interval_s=0.2,
-            )
-        except RigaCancelledError:
-            return {"cancelled": True}
-
-        # Write full-res flatmap atomically via temp file in out_path
+        # Flatten into a temp file in out_path, then atomically replace flat_path
         tmp_flat_fd, tmp_flat_name = tempfile.mkstemp(
             dir=str(out_path), prefix=".af_tmp_", suffix=".flat.patch.3d"
         )
         os.close(tmp_flat_fd)
         try:
-            flattener.save_result(uv_full, tmp_flat_name)
+            try:
+                flat_res = self._backend.flatten(
+                    patch_path,
+                    base_surface_path,
+                    tmp_flat_name,
+                    preset=preset_name,
+                    verbose=False,
+                    overwrite=True,
+                    save_metrics=False,
+                    subject=self.subject,
+                    snapshot_callback=_on_fullres_snap
+                    if on_event is not None
+                    else None,
+                    snapshot_min_interval_s=0.2,
+                    should_cancel=should_cancel,
+                )
+            except FlattenCancelledError:
+                if os.path.exists(tmp_flat_name):
+                    os.unlink(tmp_flat_name)
+                tmp_log = f"{tmp_flat_name}.log"
+                if os.path.exists(tmp_log):
+                    os.unlink(tmp_log)
+                return {"cancelled": True}
+
             _apply_export_permissions(tmp_flat_name, flat_path)
             os.replace(tmp_flat_name, flat_path)
+            tmp_log = f"{tmp_flat_name}.log"
+            if os.path.exists(tmp_log):
+                os.replace(tmp_log, f"{flat_path}.log")
+
+            elapsed_s = time.perf_counter() - t_all
+            mres = compute_flatmap_metrics(
+                flat_path,
+                base_surface_path,
+                solver_metrics={
+                    k: flat_res.metrics[k]
+                    for k in (
+                        "solver_distance_error",
+                        "log_distance_error",
+                        "flipped_init",
+                        "distance_optimal_scale",
+                    )
+                    if k in flat_res.metrics
+                }
+                or None,
+                return_arrays=True,
+            )
         except Exception:
             if os.path.exists(tmp_flat_name):
                 os.unlink(tmp_flat_name)
+            tmp_log = f"{tmp_flat_name}.log"
+            if os.path.exists(tmp_log):
+                os.unlink(tmp_log)
             raise
-        n_flips_final = count_flipped_triangles_np(uv_full, f_clean)
-        elapsed_s = time.perf_counter() - t_all
+        finally:
+            if temp_fid_path is not None and os.path.exists(temp_fid_path):
+                os.unlink(temp_fid_path)
 
-        # Compute per-vertex native distortion % and QC histogram for live 2D preview
-        v_dist_full = np.zeros(len(uv_full), dtype=np.float64)
-        if flattener.last_kring is not None:
-            eu_s, ev_s, ed_s = flattener.last_kring
-            valid_e = ed_s > 1e-6
-            if np.any(valid_e):
-                d2d = np.hypot(
-                    uv_full[ev_s, 0] - uv_full[eu_s, 0],
-                    uv_full[ev_s, 1] - uv_full[eu_s, 1],
-                )
-                rel_e = np.zeros_like(ed_s, dtype=np.float64)
-                rel_e[valid_e] = (
-                    100.0 * np.abs(d2d[valid_e] - ed_s[valid_e]) / ed_s[valid_e]
-                )
-                n_v_clean = len(uv_full)
-                v_sum = np.bincount(
-                    eu_s[valid_e], weights=rel_e[valid_e], minlength=n_v_clean
-                ) + np.bincount(
-                    ev_s[valid_e], weights=rel_e[valid_e], minlength=n_v_clean
-                )
-                v_cnt = np.bincount(eu_s[valid_e], minlength=n_v_clean) + np.bincount(
-                    ev_s[valid_e], minlength=n_v_clean
-                )
-                v_dist_full = np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
+        arr = mres["arrays"]
+        uv_full = arr["xy"]
+        f_clean = arr["patch_faces"]
+        orig_idx_clean = arr["orig_indices"]
+        v_dist_full = arr["abs_dist"]
+        n_flips_final = int(mres["metrics"]["n_flipped"])
+        mean_pct_err = float(
+            flat_res.metrics.get("solver_distance_error")
+            or mres["metrics"].get("mean_abs_distortion")
+            or 0.0
+        )
+
+        # Write standardized sidecars next to the final flat_path
+        tsv_sidecar, json_sidecar = write_metrics_sidecars(
+            flat_path,
+            metrics=flat_res.metrics or mres["metrics"],
+            qc_status=mres["qc_status"],
+            qc_checks=mres["qc_checks"],
+            backend=self._backend.name,
+            backend_label=self._backend.label,
+            preset=preset_name,
+            config_dict=flat_res.config.to_dict(),
+            subject=self.subject,
+            hemi=self.hemi,
+            elapsed_seconds=elapsed_s,
+            files={
+                "patch_path": patch_path,
+                "surface_path": str(fid_path)
+                if fid_path.is_file()
+                else base_surface_path,
+                "flat_patch_path": flat_path,
+            },
+        )
+        _apply_export_permissions(tsv_sidecar, flat_path)
+        _apply_export_permissions(json_sidecar, flat_path)
 
         hist_max = 60.0
         n_bins = 24
@@ -4950,7 +5007,7 @@ class RealtimeFlattenEngine:
                 "orig_indices": np.ascontiguousarray(orig_idx_clean, dtype=np.uint32),
                 "vertex_distortion_pct": v_dist_full.astype(np.float32),
                 "flips": int(n_flips_final),
-                "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
+                "mean_pct_err": float(round(mean_pct_err, 3)),
                 "qc": qc_stats,
                 "flat_path": flat_path,
                 "elapsed_s": float(round(elapsed_s, 2)),
@@ -4963,10 +5020,12 @@ class RealtimeFlattenEngine:
             "n_flat_vertices": int(len(uv_full)),
             "n_flat_faces": int(len(f_clean)),
             "flips": int(n_flips_final),
-            "mean_pct_err": float(round(flattener.last_mean_pct_error, 3)),
+            "mean_pct_err": float(round(mean_pct_err, 3)),
             "elapsed_s": float(round(elapsed_s, 2)),
-            "solver": "riga",
+            "solver": self._backend.name,
             "fast": bool(fast),
+            "metrics_tsv_path": tsv_sidecar,
+            "metrics_json_path": json_sidecar,
             "qc": qc_stats,
             "has_fullres_preview": True,
         }
