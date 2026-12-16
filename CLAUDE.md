@@ -82,10 +82,14 @@ autoflatten flatten lh.autoflatten.patch.3d --fast
 # default flip-free Tutte init (also re-enables initial negative-area removal):
 autoflatten flatten lh.autoflatten.patch.3d --init freesurfer --neg-area
 
-# Plot a 3D projection surface with cuts:
+# Generate an interactive HTML QC report from existing outputs:
+autoflatten report /path/to/subjects/sub-01
+autoflatten report lh.autoflatten.flat.patch.3d
+
+# Plot a 3D projection surface with cuts (static PNG):
 autoflatten plot-projection lh.autoflatten.patch.3d --subject-dir /path/to/subject/surf
 
-# Plot a flattened surface:
+# Plot a flattened surface (static PNG):
 autoflatten plot-flatmap lh.autoflatten.flat.patch.3d --subject-dir /path/to/subject/surf
 
 # Capture optimization snapshots for animation:
@@ -108,13 +112,15 @@ autoflatten render-snapshots snapshots.npz --subject-dir /path/to/subject
 ```
 autoflatten/
   animation.py          # Snapshot capture and animation frame rendering
-  cli.py                # CLI with edit/project/flatten/plot-projection/plot-flatmap/render-snapshots subcommands
+  cli.py                # CLI with run/edit/project/flatten/report/plot-projection/plot-flatmap/render-snapshots
   config.py             # Configuration and template paths
   core.py               # Graph algorithms for cut processing
   freesurfer.py         # FreeSurfer I/O (.annot, LUT, labels, patches, surfaces) and wrappers
+  report.py             # Interactive HTML QC report generation and mesh compression
+  _report_template.py   # Self-contained HTML/CSS/WebGL template for QC reports
   template.py           # Template creation utilities
   utils.py              # JSON I/O with NumPy handling
-  viz.py                # Matplotlib-based visualization
+  viz.py                # Matplotlib-based static PNG visualization
 
   gui/                  # Real-time interactive cut-and-flatten web GUI (JAX-free)
     __init__.py         # Exports: RealtimeFlattenEngine, make_app, run_gui_server
@@ -218,7 +224,12 @@ The CLI supports four main modes:
   - `FreeSurferBackend`: mris_flatten wrapper
   - `get_backend()`, `available_backends()`: Registry functions
 
-- **[viz.py](autoflatten/viz.py)**: Matplotlib-based visualization
+- **[report.py](autoflatten/report.py)**: Self-contained interactive HTML QC reports
+  - Generated automatically after `run`, `project`, and `flatten` (skip with `--no-report`)
+  - Standalone `autoflatten report` subcommand to regenerate reports from existing outputs
+  - Displays backend badge (`pyflatten`, `riga`, `freesurfer`, `projection`), QC status gates, topology/injectivity/distance/area/angular metrics, SVG histograms, and low-size compressed interactive WebGL 3D + 2D surface viewers with cross-linked 2D ↔ 3D inspection
+
+- **[viz.py](autoflatten/viz.py)**: Matplotlib-based static PNG visualization
   - `plot_projection()`: 3D surface with cuts highlighted (medial, ventral, frontal views)
   - `plot_flatmap()`: Three-panel plot (flatmap + metric distortion + histogram)
   - Shows flipped triangles in red, boundary vertices in blue
