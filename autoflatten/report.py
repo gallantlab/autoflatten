@@ -191,7 +191,7 @@ def parse_flatten_log(log_path: str | None) -> dict[str, Any]:
     # Extract lightweight convergence trace (pyflatten iteration table rows)
     trace: list[dict[str, Any]] = []
     iter_pattern = re.compile(
-        r"^\s*(\d+)\s+\d+\s+[\d.eE+-]+\s+[\d.eE+-]+\s+[\d.eE+-]+\s+[\d.eE+-]+\s+(\d+)\s+([\d.]+)%\s*$"
+        r"^\s*(\d+)\s+\d+(?:\s+[\d.eE+-]+){4,5}\s+(\d+)\s+([\d.]+)%\s*$"
     )
     step_idx = 0
     for line in content.splitlines():
@@ -1234,16 +1234,53 @@ def _build_convergence_svg(trace: list[dict[str, Any]]) -> str:
 # =============================================================================
 
 
-def _detect_hemi(path: str | None) -> str:
-    """Detect hemisphere ('lh' or 'rh') from a filename."""
-    if not path:
-        return "lh"
-    base = os.path.basename(path)
-    if base.startswith("lh."):
-        return "lh"
-    if base.startswith("rh."):
-        return "rh"
-    return "lh"
+def _detect_hemi(
+    *paths: str | None,
+    sidecar: dict[str, Any] | None = None,
+    log_info: dict[str, Any] | None = None,
+) -> str:
+    """Detect hemisphere (``'lh'`` or ``'rh'``) from paths or metadata."""
+    for path in paths:
+        if not path:
+            continue
+        base = os.path.basename(path)
+        if base.startswith("lh.") or ".lh." in base:
+            return "lh"
+        if base.startswith("rh.") or ".rh." in base:
+            return "rh"
+    for candidate in (
+        (sidecar or {}).get("hemi"),
+        (log_info or {}).get("hemisphere"),
+    ):
+        if candidate in ("lh", "rh"):
+            return str(candidate)
+    raise ValueError(
+        "Could not determine hemisphere ('lh' or 'rh') from file paths or metadata; "
+        "please specify hemi explicitly."
+    )
+
+
+def _read_fresh_metrics_sidecar(
+    flat_patch_path: str | None, log_path: str | None = None
+) -> dict[str, Any] | None:
+    """Load the metrics sidecar unless the flat patch or log is newer than it."""
+    if not flat_patch_path or not os.path.isfile(flat_patch_path):
+        return None
+    from autoflatten.metrics import metrics_sidecar_paths
+
+    _, json_path = metrics_sidecar_paths(flat_patch_path)
+    if not json_path.is_file():
+        return None
+    try:
+        sidecar_mtime = json_path.stat().st_mtime
+        ref_mtime = os.stat(flat_patch_path).st_mtime
+        if log_path and os.path.isfile(log_path):
+            ref_mtime = max(ref_mtime, os.stat(log_path).st_mtime)
+        if ref_mtime > sidecar_mtime + 1.0:
+            return None
+    except OSError:
+        return None
+    return read_metrics_sidecar(flat_patch_path)
 
 
 def compute_surface_curvature(
@@ -1514,6 +1551,33 @@ def build_hemisphere_report_data(
     if not patch_path and not flat_patch_path:
         raise ValueError("At least one of patch_path or flat_patch_path is required.")
 
+    # Parse logs and fresh sidecar metrics before resolving surfaces so recorded
+    # surface_path / base_surface provenance takes priority over heuristic lookup.
+    has_flatmap = flat_patch_path is not None and os.path.isfile(flat_patch_path)
+    flatten_log_path = find_flatten_log(flat_patch_path) if flat_patch_path else None
+    flatten_log_info = parse_flatten_log(flatten_log_path) if flatten_log_path else {}
+    sidecar = (
+        _read_fresh_metrics_sidecar(flat_patch_path, flatten_log_path)
+        if has_flatmap
+        else None
+    )
+    proj_log_info = parse_projection_log(
+        find_projection_log(
+            patch_path=patch_path,
+            output_dir=os.path.dirname(os.path.abspath(flat_patch_path or patch_path)),
+            hemi=hemi,
+        )
+    )
+
+    if base_surface_path is None and sidecar is not None:
+        sidecar_surf = (sidecar.get("files") or {}).get("surface_path")
+        if sidecar_surf and os.path.isfile(sidecar_surf):
+            base_surface_path = sidecar_surf
+    if base_surface_path is None and flatten_log_info.get("base_surface"):
+        log_surf = flatten_log_info["base_surface"]
+        if os.path.isfile(log_surf):
+            base_surface_path = log_surf
+
     # Resolve surf_dir
     surf_dir = None
     if subject_dir:
@@ -1541,6 +1605,10 @@ def build_hemisphere_report_data(
         )
     if base_surface_path is None and patch_path:
         base_surface_path = find_base_surface(patch_path)
+
+    # Derive surf_dir from fallback surface if still unset
+    if surf_dir is None and base_surface_path:
+        surf_dir = os.path.dirname(os.path.abspath(base_surface_path))
 
     # Resolve inflated surface (preferred for 3D visual display of cuts)
     inflated_path = _find_surface_file(surf_dir, hemi, ["inflated"])
@@ -1572,20 +1640,6 @@ def build_hemisphere_report_data(
         base_faces=base_faces,
         base_surface_path=base_surface_path,
         verbose=verbose,
-    )
-
-    # Parse logs and sidecar metrics
-    has_flatmap = flat_patch_path is not None and os.path.isfile(flat_patch_path)
-    sidecar = read_metrics_sidecar(flat_patch_path) if has_flatmap else None
-    flatten_log_info = (
-        parse_flatten_log(find_flatten_log(flat_patch_path)) if flat_patch_path else {}
-    )
-    proj_log_info = parse_projection_log(
-        find_projection_log(
-            patch_path=patch_path,
-            output_dir=os.path.dirname(os.path.abspath(flat_patch_path or patch_path)),
-            hemi=hemi,
-        )
     )
 
     resolved_backend = (
@@ -1992,15 +2046,22 @@ def create_report(
 
     if hemispheres is not None:
         for h_cfg in hemispheres:
+            fp_p = h_cfg.get("flat_patch_path")
+            p_p = h_cfg.get("patch_path")
+            bs_p = h_cfg.get("base_surface_path")
             h_name = h_cfg.get("hemi") or _detect_hemi(
-                h_cfg.get("flat_patch_path") or h_cfg.get("patch_path")
+                fp_p,
+                p_p,
+                bs_p,
+                sidecar=_read_fresh_metrics_sidecar(fp_p),
+                log_info=parse_flatten_log(find_flatten_log(fp_p)) if fp_p else None,
             )
             hemi_data_list.append(
                 build_hemisphere_report_data(
                     hemi=h_name,
-                    patch_path=h_cfg.get("patch_path"),
-                    flat_patch_path=h_cfg.get("flat_patch_path"),
-                    base_surface_path=h_cfg.get("base_surface_path"),
+                    patch_path=p_p,
+                    flat_patch_path=fp_p,
+                    base_surface_path=bs_p,
                     subject_dir=h_cfg.get("subject_dir", subject_dir),
                     backend=h_cfg.get("backend", backend),
                     backend_params=h_cfg.get("backend_params", backend_params),
@@ -2011,7 +2072,15 @@ def create_report(
                 )
             )
     else:
-        h_name = hemi or _detect_hemi(flat_patch_path or patch_path)
+        h_name = hemi or _detect_hemi(
+            flat_patch_path,
+            patch_path,
+            base_surface_path,
+            sidecar=_read_fresh_metrics_sidecar(flat_patch_path),
+            log_info=parse_flatten_log(find_flatten_log(flat_patch_path))
+            if flat_patch_path
+            else None,
+        )
         hemi_data_list.append(
             build_hemisphere_report_data(
                 hemi=h_name,

@@ -81,10 +81,13 @@ def process_hemisphere(
     out_dir_abs = os.path.abspath(output_dir)
     os.makedirs(out_dir_abs, exist_ok=True)
 
+    flatten_result_overwrite = overwrite if overwrite is None else bool(overwrite)
+    proj_overwrite = bool(overwrite) if overwrite is not None else False
+
     proj_cfg = ProjectionConfig(
         template_file=template_file,
         refine_geodesic=refine_geodesic,
-        overwrite=overwrite,
+        overwrite=proj_overwrite,
         verbose=True,
     )
     proj_result = project_hemisphere(
@@ -138,8 +141,8 @@ def process_hemisphere(
         preset=preset,
         overrides=backend_overrides,
         n_jobs=n_jobs,
-        verbose=True,
-        overwrite=overwrite,
+        verbose=None,
+        overwrite=flatten_result_overwrite,
         save_metrics=save_metrics,
         snapshot_path=resolved_snap,
         snapshot_every=snapshot_every,
@@ -150,10 +153,55 @@ def process_hemisphere(
         "patch_path": patch_file,
         "flat_path": flat_result.output_path,
         "base_surface_path": base_surface,
-        "backend": flat_result.backend,
-        "backend_params": flat_result.config.to_dict(),
-        "elapsed_time": flat_result.elapsed_seconds,
+        "backend": None if flat_result.skipped else flat_result.backend,
+        "backend_params": None if flat_result.skipped else flat_result.config.to_dict(),
+        "elapsed_time": None if flat_result.skipped else flat_result.elapsed_seconds,
+        "skipped": bool(flat_result.skipped),
     }
+
+
+def _override_sets_key(
+    backend_config: str | None,
+    backend_overrides: list[str] | None,
+    key: str,
+) -> bool:
+    """Return True if ``backend_config`` JSON or ``--set`` overrides set ``key``."""
+    if backend_overrides:
+        prefix = f"{key}="
+        for item in backend_overrides:
+            if isinstance(item, str) and item.strip().startswith(prefix):
+                return True
+    if backend_config and os.path.isfile(backend_config):
+        try:
+            from autoflatten.io import load_json
+
+            data = load_json(backend_config)
+            if isinstance(data, dict) and key in data and data[key] is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _resolve_base_surface_for_hemi(
+    base_surface: str | None, hemi: str, multi_hemi: bool
+) -> str | None:
+    """Resolve per-hemisphere ``--base-surface`` path in ``cmd_report``."""
+    if not base_surface:
+        return None
+    abs_surf = os.path.abspath(base_surface)
+    if not multi_hemi:
+        return abs_surf
+    bname = os.path.basename(abs_surf)
+    if bname.startswith("lh.") or bname.startswith("rh."):
+        cand = os.path.join(os.path.dirname(abs_surf), f"{hemi}.{bname[3:]}")
+        if not os.path.isfile(cand):
+            raise FileNotFoundError(f"Base surface file for {hemi} not found: {cand}")
+        return cand
+    raise ValueError(
+        "--base-surface must have an 'lh.' or 'rh.' filename prefix when "
+        "generating a multi-hemisphere report (or pass --hemispheres lh / rh)."
+    )
 
 
 def _generate_pipeline_report(
@@ -226,7 +274,8 @@ def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
     backend_config = None
     backend_overrides = None
     n_jobs = None
-    save_metrics = True
+    save_metrics: bool | None = True
+    overwrite_arg: bool | None = True if getattr(args, "overwrite", None) else None
     snapshot_path = None
     snapshot_every = None
 
@@ -242,7 +291,16 @@ def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
         backend_config = getattr(args, "backend_config", None)
         backend_overrides = getattr(args, "backend_overrides", None) or None
         n_jobs = getattr(args, "n_cores", None)
-        save_metrics = not getattr(args, "no_metrics", False)
+        if getattr(args, "no_metrics", None):
+            save_metrics = False
+        elif _override_sets_key(backend_config, backend_overrides, "save_metrics"):
+            save_metrics = None
+        else:
+            save_metrics = True
+        if overwrite_arg is None and not _override_sets_key(
+            backend_config, backend_overrides, "overwrite"
+        ):
+            overwrite_arg = False
         snapshot_path = getattr(args, "snapshot_path", None)
         snapshot_every = getattr(args, "snapshot_every", None)
 
@@ -264,7 +322,12 @@ def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
     print(f"Hemispheres: {', '.join(hemispheres)}")
 
     parallel = bool(getattr(args, "parallel", False))
-    if run_flatten and parallel and len(hemispheres) > 1:
+    if (
+        run_flatten
+        and parallel
+        and len(hemispheres) > 1
+        and not _override_sets_key(backend_config, backend_overrides, "n_jobs")
+    ):
         if n_jobs is not None and n_jobs > 0:
             n_jobs = max(1, n_jobs // len(hemispheres))
         else:
@@ -285,7 +348,7 @@ def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
         "backend_config": backend_config,
         "backend_overrides": backend_overrides,
         "n_jobs": n_jobs,
-        "overwrite": args.overwrite,
+        "overwrite": overwrite_arg,
         "save_metrics": save_metrics,
         "snapshot_path": snapshot_path,
         "snapshot_every": snapshot_every,
@@ -395,17 +458,34 @@ def cmd_flatten(args: argparse.Namespace) -> int:
         output_file = f"{patch_file}.flat.patch.3d"
 
     preset = getattr(args, "preset", "default") or "default"
+    backend_cfg = getattr(args, "backend_config", None)
+    backend_ovs = getattr(args, "backend_overrides", None) or None
     snap_path = _resolve_snapshot_path(
         getattr(args, "snapshot_path", None), output_file
     )
+
+    if getattr(args, "overwrite", None):
+        overwrite_arg: bool | None = True
+    elif _override_sets_key(backend_cfg, backend_ovs, "overwrite"):
+        overwrite_arg = None
+    else:
+        overwrite_arg = True
+
+    if getattr(args, "no_metrics", None):
+        save_metrics_arg: bool | None = False
+    elif _override_sets_key(backend_cfg, backend_ovs, "save_metrics"):
+        save_metrics_arg = None
+    else:
+        save_metrics_arg = True
+
     flatten_kwargs = {
-        "config": getattr(args, "backend_config", None),
+        "config": backend_cfg,
         "preset": preset,
-        "overrides": getattr(args, "backend_overrides", None) or None,
+        "overrides": backend_ovs,
         "n_jobs": getattr(args, "n_cores", None),
-        "verbose": True,
-        "overwrite": getattr(args, "overwrite", False),
-        "save_metrics": not getattr(args, "no_metrics", False),
+        "verbose": None,
+        "overwrite": overwrite_arg,
+        "save_metrics": save_metrics_arg,
         "snapshot_path": snap_path,
         "snapshot_every": getattr(args, "snapshot_every", None),
     }
@@ -429,24 +509,29 @@ def cmd_flatten(args: argparse.Namespace) -> int:
             **flatten_kwargs,
             subject=getattr(args, "subject", None),
         )
-        print(f"Successfully flattened surface: {result.output_path}")
+        if result.skipped:
+            print(f"Skipped flattening (output exists): {result.output_path}")
+        else:
+            print(f"Successfully flattened surface: {result.output_path}")
         if not getattr(args, "no_report", False):
             try:
                 from autoflatten.report import create_report
 
-                report_out = (
-                    re.sub(r"\.3d$", "", result.output_path) + ".report.html"
-                    if result.output_path.endswith(".3d")
-                    else result.output_path + ".report.html"
-                )
+                out_dir = os.path.dirname(result.output_path)
+                out_name = os.path.basename(result.output_path)
+                if out_name.endswith(".3d"):
+                    report_name = re.sub(r"\.3d$", "", out_name) + ".report.html"
+                else:
+                    report_name = out_name + ".report.html"
+                report_out = os.path.join(out_dir, report_name)
                 report_file = create_report(
                     output_path=report_out,
                     patch_path=patch_file,
                     flat_patch_path=result.output_path,
                     base_surface_path=base_surface,
-                    backend=result.backend,
-                    backend_params=result.config.to_dict(),
-                    elapsed_time=result.elapsed_seconds,
+                    backend=None if result.skipped else result.backend,
+                    backend_params=None if result.skipped else result.config.to_dict(),
+                    elapsed_time=None if result.skipped else result.elapsed_seconds,
                     overwrite=True,
                     verbose=True,
                 )
@@ -498,6 +583,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             )
 
             hemi_specs = []
+            raw_base_surface = getattr(args, "base_surface", None)
+            multi_report_hemis = len(hemis) > 1
             for h in hemis:
                 p_path = os.path.join(patch_dir, f"{h}.autoflatten.patch.3d")
                 f_path = os.path.join(patch_dir, f"{h}.autoflatten.flat.patch.3d")
@@ -505,12 +592,15 @@ def cmd_report(args: argparse.Namespace) -> int:
                 has_f = os.path.isfile(f_path)
                 if not has_p and not has_f:
                     continue
+                resolved_surf = _resolve_base_surface_for_hemi(
+                    raw_base_surface, h, multi_report_hemis
+                )
                 hemi_specs.append(
                     {
                         "hemi": h,
                         "patch_path": p_path if has_p else None,
                         "flat_patch_path": f_path if has_f else None,
-                        "base_surface_path": getattr(args, "base_surface", None),
+                        "base_surface_path": resolved_surf,
                         "subject_dir": getattr(args, "subject_dir", None)
                         or subject_dir,
                         "backend": getattr(args, "backend", None),
@@ -804,7 +894,7 @@ def add_flatten_args(parser: argparse.ArgumentParser) -> None:
         default="default",
         help=(
             "Named parameter preset for the chosen backend "
-            "(e.g., default, fast, coarse, fine, interactive)"
+            "(e.g., default, fast, interactive, legacy_freesurfer)"
         ),
     )
     group.add_argument(
@@ -819,7 +909,7 @@ def add_flatten_args(parser: argparse.ArgumentParser) -> None:
         metavar="KEY=VALUE",
         help=(
             "Override a backend configuration parameter (repeatable; "
-            "supports dotted keys such as optimizer.iters=100 or n_rings=10)"
+            "supports dotted keys such as kring.k_ring=5 or stage3_iters=20)"
         ),
     )
     group.add_argument(
@@ -852,6 +942,7 @@ def add_flatten_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--no-metrics",
         action="store_true",
+        default=None,
         help="Skip writing <stem>.metrics.tsv and <stem>.metrics.json sidecar files",
     )
 
@@ -865,6 +956,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--overwrite",
         action="store_true",
+        default=None,
         help="Overwrite existing files",
     )
     parser.add_argument(
@@ -897,7 +989,7 @@ Examples:
 
   # Use coarse-to-fine PyFlatten or RIGA with a named preset and overrides:
   autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f --preset fast
-  autoflatten /path/to/subjects/sub-01 --backend riga --set n_rings=10
+  autoflatten /path/to/subjects/sub-01 --backend riga --set coarse_target_faces=4500
 
   # Interactively inspect/edit cuts in the browser:
   autoflatten edit /path/to/subjects/sub-01
@@ -969,7 +1061,8 @@ Examples:
     parser_flatten.add_argument(
         "--overwrite",
         action="store_true",
-        help="Overwrite existing flat patch file",
+        default=None,
+        help="Overwrite existing flat patch file (default: True)",
     )
     parser_flatten.add_argument(
         "--no-report",

@@ -720,3 +720,27 @@ class TestRigaAdversarialFixes:
                 should_cancel=lambda: len(seen) >= 2,
             )
         assert len(seen) >= 2
+
+    def test_lbfgs_memory_zero_validation_and_coincident_vertex(self):
+        """lbfgs_memory=0 runs cleanly, fine_k_ring<1 raises ValueError, zero-len target safe."""
+        with pytest.raises(ValueError, match="fine_k_ring"):
+            RigaConfig(fine_k_ring=0)
+        with pytest.raises(ValueError, match="lbfgs_memory"):
+            RigaConfig(lbfgs_memory=-1)
+
+        v, f = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.5)
+        rf = RigaFlattener(RigaConfig(lbfgs_memory=0, stage3_iters=4, verbose=False))
+        rf.load_arrays(v, f)
+        uv = rf.run()
+        assert np.all(np.isfinite(uv))
+        assert count_flipped_triangles_np(uv, f) == 0
+
+        # Coincident vertices sharing edge still produce finite energy in stage 3
+        v_dup = v.copy()
+        v_dup[1] = v_dup[0]
+        rf_dup = RigaFlattener(
+            RigaConfig(coarse_target_faces=100, stage3_iters=3, verbose=False)
+        )
+        rf_dup.load_arrays(v_dup, f)
+        uv_dup = rf_dup.run()
+        assert np.all(np.isfinite(uv_dup))

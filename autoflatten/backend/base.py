@@ -10,7 +10,7 @@ import typing
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -18,7 +18,12 @@ import numpy as np
 
 from ..io import load_json
 from ..logging import restore_logging, setup_logging
-from ..metrics import compute_flatmap_metrics, write_metrics_sidecars
+from ..metrics import (
+    compute_flatmap_metrics,
+    metrics_sidecar_paths,
+    read_metrics_sidecar,
+    write_metrics_sidecars,
+)
 from ._threading import configure_threading
 
 
@@ -123,6 +128,70 @@ def _parse_override_sequence(items: Sequence[str]) -> dict[str, Any]:
     return parsed
 
 
+def _resolve_phase_elem_index(seq: Sequence[Any], token: str) -> int:
+    """Resolve a numeric index or phase ``.name`` token into a list index."""
+    if token.isdigit() or (token.startswith("-") and token[1:].isdigit()):
+        idx = int(token)
+        if -len(seq) <= idx < len(seq):
+            return idx if idx >= 0 else len(seq) + idx
+        raise ValueError(f"List index {idx} out of range for phases (len={len(seq)}).")
+    for idx, item in enumerate(seq):
+        if is_dataclass(item) and getattr(item, "name", None) == token:
+            return idx
+    raise ValueError(f"No phase named or indexed {token!r}.")
+
+
+def _build_dataclass_item(
+    elem_cls: type, item: Mapping[str, Any], *, strict: bool = True
+) -> Any:
+    """Construct a dataclass list element (e.g., PhaseConfig) with strict validation."""
+    type_hints = typing.get_type_hints(elem_cls)
+    field_map = {f.name: f for f in fields(elem_cls)}
+
+    if strict:
+        for key in item:
+            if "." in key:
+                raise ValueError(
+                    f"Unexpected dotted key {key!r} inside {elem_cls.__name__} dict."
+                )
+            if key not in field_map:
+                raise ValueError(f"Unknown {elem_cls.__name__} option: {key!r}")
+
+    ctor_kwargs: dict[str, Any] = {}
+    for f_info in fields(elem_cls):
+        fname = f_info.name
+        from dataclasses import MISSING as _DC_MISSING
+
+        needs_value = (
+            f_info.default is _DC_MISSING and f_info.default_factory is _DC_MISSING
+        )
+        if fname in item:
+            f_type = type_hints.get(fname, f_info.type)
+            raw_v = item[fname]
+            if raw_v is None:
+                _, allows_none = _unwrap_optional(f_type)
+                if not allows_none:
+                    continue
+                ctor_kwargs[fname] = None
+            else:
+                ctor_kwargs[fname] = _coerce_value(raw_v, f_type, None)
+        elif needs_value:
+            raise ValueError(
+                f"Missing required field {fname!r} when constructing {elem_cls.__name__}."
+            )
+
+    if not strict:
+        for key in item:
+            if key not in field_map:
+                warnings.warn(
+                    f"Unknown {elem_cls.__name__} option: {key!r}",
+                    UserWarning,
+                    stacklevel=4,
+                )
+
+    return elem_cls(**ctor_kwargs)
+
+
 def _apply_dataclass_updates(
     obj: Any, updates: Mapping[str, Any], *, strict: bool = True
 ) -> None:
@@ -140,6 +209,27 @@ def _apply_dataclass_updates(
                 warnings.warn(msg, UserWarning, stacklevel=3)
                 continue
             sub_obj = getattr(obj, head)
+            if isinstance(sub_obj, list) and "." in tail:
+                idx_tok, sub_tail = tail.split(".", 1)
+                try:
+                    elem_idx = _resolve_phase_elem_index(sub_obj, idx_tok)
+                except ValueError as exc:
+                    msg = f"Invalid override {raw_key!r}: {exc}"
+                    if strict:
+                        raise ValueError(msg) from exc
+                    warnings.warn(msg, UserWarning, stacklevel=3)
+                    continue
+                target_elem = sub_obj[elem_idx]
+                if not is_dataclass(target_elem):
+                    msg = f"Element {raw_key!r} is not a nested config"
+                    if strict:
+                        raise ValueError(msg)
+                    warnings.warn(msg, UserWarning, stacklevel=3)
+                    continue
+                _apply_dataclass_updates(
+                    target_elem, {sub_tail: raw_val}, strict=strict
+                )
+                continue
             if not is_dataclass(sub_obj):
                 msg = f"Option {head!r} on {type(obj).__name__} is not a nested config"
                 if strict:
@@ -161,34 +251,61 @@ def _apply_dataclass_updates(
         _, allows_none = _unwrap_optional(field_type)
         if raw_val is None and (is_dataclass(current_val) or not allows_none):
             continue
-        if is_dataclass(current_val) and isinstance(raw_val, Mapping):
-            _apply_dataclass_updates(current_val, raw_val, strict=strict)
+        if is_dataclass(current_val):
+            if isinstance(raw_val, str):
+                try:
+                    decoded = json.loads(raw_val.strip())
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Expected JSON object or dotted key for nested config {raw_key!r}, got {raw_val!r}"
+                    ) from exc
+                if not isinstance(decoded, Mapping):
+                    raise ValueError(
+                        f"Expected JSON object for nested config {raw_key!r}, got {type(decoded).__name__}"
+                    )
+                _apply_dataclass_updates(current_val, decoded, strict=strict)
+            elif isinstance(raw_val, Mapping):
+                _apply_dataclass_updates(current_val, raw_val, strict=strict)
+            elif isinstance(raw_val, type(current_val)):
+                setattr(obj, raw_key, copy.deepcopy(raw_val))
+            else:
+                raise ValueError(
+                    f"Cannot assign {type(raw_val).__name__} to nested config {raw_key!r} "
+                    f"({type(current_val).__name__}); pass a dict or dotted key."
+                )
         elif is_dataclass(raw_val):
             setattr(obj, raw_key, copy.deepcopy(raw_val))
-        elif raw_key == "phases" and isinstance(raw_val, list):
-            # Support list of dicts for PhaseConfig lists
+        elif raw_key == "phases":
+            # Support list or JSON array string for PhaseConfig lists
+            raw_seq = raw_val
+            if isinstance(raw_val, str):
+                try:
+                    raw_seq = json.loads(raw_val.strip())
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON for phases: {exc}") from exc
+            if not isinstance(raw_seq, (list, tuple)):
+                raise ValueError(
+                    f"Expected list or JSON array for 'phases', got {type(raw_seq).__name__}."
+                )
             inner, _ = _unwrap_optional(field_type)
             elem_args = typing.get_args(inner)
             elem_cls = elem_args[0] if elem_args else None
             if elem_cls is not None and is_dataclass(elem_cls):
                 new_list = []
-                for item in raw_val:
-                    if is_dataclass(item):
+                for item in raw_seq:
+                    if isinstance(item, elem_cls):
                         new_list.append(copy.deepcopy(item))
                     elif isinstance(item, Mapping):
-                        inst = elem_cls(
-                            **{
-                                f.name: item[f.name]
-                                for f in fields(elem_cls)
-                                if f.name in item
-                            }
+                        new_list.append(
+                            _build_dataclass_item(elem_cls, item, strict=strict)
                         )
-                        new_list.append(inst)
                     else:
-                        new_list.append(item)
+                        raise ValueError(
+                            f"Invalid phase entry {item!r}; expected {elem_cls.__name__} or dict."
+                        )
                 setattr(obj, raw_key, new_list)
             else:
-                setattr(obj, raw_key, raw_val)
+                setattr(obj, raw_key, list(raw_seq))
         else:
             coerced = _coerce_value(raw_val, field_type, current_val)
             setattr(obj, raw_key, coerced)
@@ -368,6 +485,49 @@ def _infer_subject_from_surface(surface_path: str | Path) -> str | None:
     return None
 
 
+def _invoke_snapshot_callback(
+    cb: Callable[..., Any], uv: np.ndarray, metadata: dict[str, Any]
+) -> None:
+    """Call a snapshot callback with ``(uv, metadata)`` or keyword ``metadata=...``."""
+    try:
+        cb(uv, metadata)
+    except TypeError as exc:
+        msg = str(exc)
+        if "keyword-only" in msg or "positional argument" in msg:
+            cb(uv, metadata=metadata)
+        else:
+            raise
+
+
+def _throttle_snapshot_callback(
+    cb: Callable[..., Any] | None, min_interval_s: float
+) -> Callable[..., Any] | None:
+    """Wrap a snapshot callback so intermediate emissions stay >= ``min_interval_s`` apart."""
+    if cb is None or min_interval_s <= 0.0:
+        return cb
+    if getattr(cb, "_af_throttled_interval", None) == min_interval_s:
+        return cb
+
+    state: dict[str, Any] = {"last_t": 0.0, "last_phase": None}
+
+    def _throttled(uv: np.ndarray, metadata: dict[str, Any] | None = None) -> None:
+        meta = dict(metadata) if metadata is not None else {}
+        phase = meta.get("phase")
+        now = time.perf_counter()
+        is_boundary = (
+            phase in ("initial", "final", "warm_start")
+            or phase != state["last_phase"]
+            or meta.get("iteration") == 0
+        )
+        if is_boundary or (now - state["last_t"]) >= min_interval_s:
+            state["last_t"] = now
+            state["last_phase"] = phase
+            _invoke_snapshot_callback(cb, uv, meta)
+
+    _throttled._af_throttled_interval = min_interval_s  # type: ignore[attr-defined]
+    return _throttled
+
+
 class FlattenBackend(ABC):
     """Abstract base class for cortical surface flattening backends."""
 
@@ -376,6 +536,7 @@ class FlattenBackend(ABC):
     badge_tone: ClassVar[str] = "neutral"
     config_class: ClassVar[type[BackendConfig]] = BackendConfig
     supports_in_memory: ClassVar[bool] = False
+    uses_jax: ClassVar[bool] = False
     default_snapshot_every: ClassVar[int] = 10
 
     @abstractmethod
@@ -509,53 +670,61 @@ class FlattenBackend(ABC):
         if out_parent:
             os.makedirs(out_parent, exist_ok=True)
 
+        if cfg.snapshot_path is not None:
+            norm_snap = (
+                cfg.snapshot_path
+                if cfg.snapshot_path.endswith(".npz")
+                else f"{cfg.snapshot_path}.npz"
+            )
+            if norm_snap != cfg.snapshot_path:
+                cfg = replace(cfg, snapshot_path=norm_snap)
+
         if os.path.exists(output_str) and not cfg.overwrite:
             if cfg.verbose:
                 print(
                     f"Flat file {output_str} already exists, skipping "
                     "(use overwrite=True / --overwrite to force)"
                 )
+            existing_sidecar = read_metrics_sidecar(output_str)
+            tsv_p, json_p = metrics_sidecar_paths(output_str)
             existing_metrics: dict[str, Any] = {}
-            tsv_path_str: str | None = None
-            json_path_str: str | None = None
-            if cfg.save_metrics and os.path.isfile(surface_str):
+            if existing_sidecar and isinstance(existing_sidecar.get("metrics"), dict):
+                existing_metrics = dict(existing_sidecar["metrics"])
+            elif cfg.save_metrics and os.path.isfile(surface_str):
                 mres = compute_flatmap_metrics(output_str, surface_str)
                 existing_metrics = mres["metrics"]
-                tsv_path_str, json_path_str = write_metrics_sidecars(
-                    output_str,
-                    metrics=existing_metrics,
-                    qc_status=mres["qc_status"],
-                    qc_checks=mres["qc_checks"],
-                    backend=self.name,
-                    backend_label=self.label,
-                    preset=preset,
-                    config_dict=cfg.to_dict(),
-                    subject=inferred_subject,
-                    hemi=inferred_hemi,
-                    elapsed_seconds=0.0,
-                    files={
-                        "patch_path": patch_str,
-                        "surface_path": surface_str,
-                        "flat_patch_path": output_str,
-                    },
-                )
+
+            tsv_path_str: str | None = str(tsv_p) if tsv_p.is_file() else None
+            json_path_str: str | None = str(json_p) if json_p.is_file() else None
             log_candidate = f"{output_str}.log"
+            existing_snap = (
+                cfg.snapshot_path
+                if (cfg.snapshot_path and os.path.isfile(cfg.snapshot_path))
+                else None
+            )
             return FlattenResult(
                 output_path=output_str,
-                backend=self.name,
-                preset=preset,
+                backend=str((existing_sidecar or {}).get("backend") or self.name),
+                preset=str((existing_sidecar or {}).get("preset") or preset),
                 config=cfg,
                 metrics=existing_metrics,
-                elapsed_seconds=0.0,
+                elapsed_seconds=float(
+                    (existing_sidecar or {}).get("elapsed_seconds") or 0.0
+                ),
                 log_path=log_candidate if os.path.isfile(log_candidate) else None,
                 metrics_tsv_path=tsv_path_str,
                 metrics_json_path=json_path_str,
-                snapshot_path=cfg.snapshot_path,
+                snapshot_path=existing_snap,
                 skipped=True,
             )
 
+        if cfg.snapshot_path is not None:
+            snap_parent = os.path.dirname(os.path.abspath(cfg.snapshot_path))
+            if snap_parent:
+                os.makedirs(snap_parent, exist_ok=True)
+
         # Configure threading BEFORE any lazy JAX/Numba initialization inside solver
-        configure_threading(cfg.n_jobs)
+        configure_threading(cfg.n_jobs, configure_xla=self.uses_jax)
 
         original_stdout, log_file = setup_logging(output_str, verbose=cfg.verbose)
         log_path = f"{output_str}.log"
@@ -570,7 +739,11 @@ class FlattenBackend(ABC):
                 print(f"  Base surface: {surface_str}")
                 print(f"  Output: {output_str}")
 
-            combined_cb = snapshot_callback
+            throttled_user_cb = _throttle_snapshot_callback(
+                snapshot_callback, snapshot_min_interval_s
+            )
+            combined_cb = throttled_user_cb
+            effective_interval = snapshot_min_interval_s
             if cfg.snapshot_path is not None:
                 from ..animation import SnapshotCollector
 
@@ -580,17 +753,31 @@ class FlattenBackend(ABC):
                     else self.default_snapshot_every
                 )
                 collector = SnapshotCollector(every_n=stride)
-                if snapshot_callback is not None:
+                if throttled_user_cb is not None:
+                    user_cb_ref: list[Callable[..., Any] | None] = [throttled_user_cb]
 
                     def _both(
                         uv: np.ndarray, metadata: dict[str, Any] | None = None
                     ) -> None:
-                        collector(uv, metadata=metadata)
-                        snapshot_callback(uv, metadata=metadata)
+                        meta = dict(metadata) if metadata is not None else {}
+                        collector(uv, metadata=meta)
+                        ucb = user_cb_ref[0]
+                        if ucb is not None:
+                            try:
+                                _invoke_snapshot_callback(ucb, uv, meta)
+                            except Exception as exc:
+                                print(
+                                    f"Warning: User snapshot callback failed: {exc}. "
+                                    "Disabling callback."
+                                )
+                                user_cb_ref[0] = None
 
                     combined_cb = _both
+                    # Do not throttle collector frames at the solver level
+                    effective_interval = 0.0
                 else:
                     combined_cb = collector
+                    effective_interval = 0.0
 
             solver_out = (
                 self._flatten_file(
@@ -600,12 +787,13 @@ class FlattenBackend(ABC):
                     cfg,
                     subject=inferred_subject,
                     snapshot_callback=combined_cb,
-                    snapshot_min_interval_s=snapshot_min_interval_s,
+                    snapshot_min_interval_s=effective_interval,
                     should_cancel=should_cancel,
                 )
                 or {}
             )
 
+            saved_snapshot_path: str | None = None
             if (
                 collector is not None
                 and collector.n_snapshots > 0
@@ -614,14 +802,20 @@ class FlattenBackend(ABC):
                 snap_mesh = solver_out.get("snapshot_mesh")
                 if snap_mesh is not None:
                     verts_3d, faces_arr, orig_idx = snap_mesh
-                    collector.save(
+                    saved_snapshot_path = collector.save(
                         cfg.snapshot_path,
                         vertices_3d=verts_3d,
                         faces=faces_arr,
                         orig_indices=orig_idx,
                     )
                 else:
-                    collector.save(cfg.snapshot_path)
+                    if cfg.verbose:
+                        print(
+                            f"Warning: Backend '{self.name}' produced snapshots without "
+                            "snapshot_mesh; skipping .npz save."
+                        )
+            elif cfg.snapshot_path is not None and os.path.isfile(cfg.snapshot_path):
+                saved_snapshot_path = cfg.snapshot_path
 
         finally:
             restore_logging(original_stdout, log_file)
@@ -658,6 +852,14 @@ class FlattenBackend(ABC):
                         "flat_patch_path": output_str,
                     },
                 )
+            else:
+                tsv_p, json_p = metrics_sidecar_paths(output_str)
+                for stale_p in (tsv_p, json_p):
+                    if stale_p.is_symlink() or stale_p.exists():
+                        try:
+                            stale_p.unlink()
+                        except OSError:
+                            pass
 
         return FlattenResult(
             output_path=output_str,
@@ -669,7 +871,7 @@ class FlattenBackend(ABC):
             log_path=log_path if os.path.isfile(log_path) else None,
             metrics_tsv_path=tsv_path_str,
             metrics_json_path=json_path_str,
-            snapshot_path=cfg.snapshot_path,
+            snapshot_path=saved_snapshot_path,
             skipped=False,
         )
 

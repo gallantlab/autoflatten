@@ -4,6 +4,7 @@ This module provides the SurfaceFlattener class for cortical surface flattening
 using FreeSurfer-style gradient descent with vectorized line search.
 """
 
+import inspect
 import os
 import time
 from typing import Callable, Optional
@@ -52,6 +53,8 @@ from .energy import (
     smooth_gradient_compact,
 )
 from .init import flipfree_init
+
+_LAX_MAP_HAS_BATCH_SIZE = "batch_size" in inspect.signature(jax.lax.map).parameters
 
 
 @jax.jit
@@ -544,7 +547,10 @@ class _FusedOptimizerBundle:
                 return l_dist * jd + l_nlarea * ja, (jd, ja)
 
             energy_0, (J_d_0, J_a_0) = _eval_ray(jnp.float32(0.0))
-            energies, (jds, jas) = jax.lax.map(_eval_ray, alphas, batch_size=3)
+            if _LAX_MAP_HAS_BATCH_SIZE:
+                energies, (jds, jas) = jax.lax.map(_eval_ray, alphas, batch_size=3)
+            else:
+                energies, (jds, jas) = jax.vmap(_eval_ray)(alphas)
 
             best_idx = jnp.argmin(energies)
             best_e = energies[best_idx]
@@ -851,6 +857,8 @@ def run_smoothed_optimization(
     snapshot_callback: Callable | None = None,
     _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    max_mm: float = 1000.0,
+    min_mm: float = 0.001,
 ) -> np.ndarray:
     bundle = _get_optimizer_bundle(
         neighbors_jax,
@@ -892,7 +900,13 @@ def run_smoothed_optimization(
         if use_single_step:
             for i in range(iters_per_level):
                 uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
-                    uv, lambda_d, lambda_a, n_avg, n_coarse_steps
+                    uv,
+                    lambda_d,
+                    lambda_a,
+                    n_avg,
+                    n_coarse_steps,
+                    max_mm=max_mm,
+                    min_mm=min_mm,
                 )
 
                 iteration += 1
@@ -1003,6 +1017,8 @@ def run_smoothed_optimization(
                     total_small,
                     old_sse,
                     old_sse is not None,
+                    max_mm=max_mm,
+                    min_mm=min_mm,
                 )
 
                 steps_done_i = int(steps_done)
@@ -1123,6 +1139,8 @@ def remove_negative_area(
     snapshot_callback: Callable | None = None,
     _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    max_mm: float = 1000.0,
+    min_mm: float = 0.001,
 ) -> np.ndarray:
     """FreeSurfer-style negative area removal with vectorized line search.
 
@@ -1247,7 +1265,13 @@ def remove_negative_area(
                         uv = _apply_area_preserving_scale(uv, faces_jax, orig_area)
 
                     uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
-                        uv, lambda_d, lambda_a, n_avg, n_coarse_steps
+                        uv,
+                        lambda_d,
+                        lambda_a,
+                        n_avg,
+                        n_coarse_steps,
+                        max_mm=max_mm,
+                        min_mm=min_mm,
                     )
 
                     iteration += 1
@@ -1332,6 +1356,8 @@ def remove_negative_area(
                         total_small,
                         old_sse,
                         old_sse is not None,
+                        max_mm=max_mm,
+                        min_mm=min_mm,
                     )
 
                     steps_done_i = int(steps_done)
@@ -2067,6 +2093,8 @@ class SurfaceFlattener:
                 snapshot_callback=_wrap_callback(snapshot_callback, "nar"),
                 _optimizer_bundle=self._optimizer_bundle,
                 should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
         # Main optimization phases
@@ -2126,6 +2154,8 @@ class SurfaceFlattener:
                 snapshot_callback=phase_callback,
                 _optimizer_bundle=self._optimizer_bundle,
                 should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
         # Final negative area removal (FreeSurfer step 3)
@@ -2179,6 +2209,8 @@ class SurfaceFlattener:
                 snapshot_callback=_wrap_callback(snapshot_callback, "final_nar"),
                 _optimizer_bundle=self._optimizer_bundle,
                 should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
             # Safety unflip polish: when stretch_stiffening > 0 and Final NAR's last
@@ -2225,6 +2257,8 @@ class SurfaceFlattener:
                     ),
                     _optimizer_bundle=self._optimizer_bundle,
                     should_cancel=should_cancel,
+                    max_mm=config.line_search.max_mm,
+                    min_mm=config.line_search.min_mm,
                 )
 
         # Final spring smoothing

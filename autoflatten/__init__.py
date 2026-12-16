@@ -15,7 +15,8 @@ from .backend import (
     registered_backends,
     set_backend,
 )
-from .flatten import flatten, flatten_mesh
+from . import flatten
+from .flatten import flatten_mesh
 from .project import ProjectionConfig, ProjectionResult, project_hemisphere
 
 __all__ = [

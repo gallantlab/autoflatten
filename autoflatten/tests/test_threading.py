@@ -28,8 +28,25 @@ class TestConfigureThreading:
 
         assert "XLA_FLAGS" in os.environ
         assert "--xla_force_host_platform_device_count=4" in os.environ["XLA_FLAGS"]
-        assert "--xla_cpu_multi_thread_eigen_thread_count=4" in os.environ["XLA_FLAGS"]
+        assert (
+            "--xla_cpu_multi_thread_eigen_thread_count" not in os.environ["XLA_FLAGS"]
+        )
         assert "--xla_cpu_multi_thread_eigen=true" in os.environ["XLA_FLAGS"]
+
+    def test_single_thread_disables_eigen_multithread_and_respects_configure_xla(
+        self, monkeypatch
+    ):
+        """n_threads=1 sets eigen=false; configure_xla=False leaves XLA_FLAGS untouched."""
+        monkeypatch.delenv("XLA_FLAGS", raising=False)
+
+        from autoflatten.backend._threading import configure_threading
+
+        configure_threading(1, configure_xla=False)
+        assert "XLA_FLAGS" not in os.environ
+
+        configure_threading(1, configure_xla=True)
+        assert "--xla_force_host_platform_device_count=1" in os.environ["XLA_FLAGS"]
+        assert "--xla_cpu_multi_thread_eigen=false" in os.environ["XLA_FLAGS"]
 
     def test_xla_flags_are_not_duplicated(self, monkeypatch):
         """Ensure repeated calls do not duplicate XLA flags."""
@@ -48,8 +65,7 @@ class TestConfigureThreading:
         """Existing eigen flags should not be duplicated or overridden."""
         monkeypatch.setenv(
             "XLA_FLAGS",
-            "--xla_cpu_multi_thread_eigen=false "
-            "--xla_cpu_multi_thread_eigen_thread_count=8",
+            "--xla_cpu_multi_thread_eigen=false",
         )
 
         from autoflatten.backend._threading import configure_threading
@@ -59,12 +75,9 @@ class TestConfigureThreading:
         xla_flags = os.environ["XLA_FLAGS"]
         tokens = xla_flags.split()
         assert sum(t.startswith("--xla_cpu_multi_thread_eigen=") for t in tokens) == 1
-        assert (
-            sum(
-                t.startswith("--xla_cpu_multi_thread_eigen_thread_count")
-                for t in tokens
-            )
-            == 1
+        assert "--xla_cpu_multi_thread_eigen=false" in tokens
+        assert not any(
+            t.startswith("--xla_cpu_multi_thread_eigen_thread_count") for t in tokens
         )
 
     def test_sets_omp_num_threads(self, monkeypatch):

@@ -168,7 +168,7 @@ autoflatten /path/to/subjects/sub-01 --save-snapshots snapshots.npz
 autoflatten flatten lh.autoflatten.patch.3d --save-snapshots snapshots.npz --snapshot-every 5
 ```
 
-When processing both hemispheres, snapshot paths are automatically suffixed (e.g., `snapshots_lh.npz`, `snapshots_rh.npz`).
+When processing both hemispheres, snapshot paths are automatically prefixed per hemisphere (e.g., `lh.snapshots.npz`, `rh.snapshots.npz`).
 ### Step 2: Render Frames
 
 ```bash

@@ -113,3 +113,43 @@ def test_compute_metrics_and_combine_subject_tsvs(tmp_path):
     assert len(combined) == 3
     assert [r["subject"] for r in combined] == ["sub-01", "sub-01", "sub-02"]
     assert [r["backend"] for r in combined] == ["pyflatten", "riga", "pyflatten_c2f"]
+
+
+def test_isometric_planar_kring_distortion_unbiased_and_symlink_safe(tmp_path):
+    """Exact 2D isometry has low 2-ring distortion and symlinks are refused on write."""
+    import pytest
+    from autoflatten.metrics import compute_kring_distortion
+
+    pts = []
+    for x in range(8):
+        for y in range(8):
+            pts.append((float(x * 5), float(y * 5)))
+    xy = np.asarray(pts, dtype=np.float64)
+    faces = Delaunay(xy).simplices.astype(np.int32)
+    verts_3d = np.column_stack([xy, np.zeros(len(xy))]).astype(np.float64)
+
+    _, _, mean_abs = compute_kring_distortion(xy, verts_3d, faces, k=2)
+    assert mean_abs < 8.0
+
+    # Refuses symlink sidecar targets
+    surf_dir = tmp_path / "sub-sym" / "surf"
+    surf_dir.mkdir(parents=True)
+    flat_p = surf_dir / "lh.autoflatten.flat.patch.3d"
+    write_patch(
+        str(flat_p),
+        np.column_stack([xy, np.zeros(len(xy))]),
+        np.arange(len(xy), dtype=np.int32),
+    )
+    target = tmp_path / "outside.txt"
+    target.write_text("keep")
+    (surf_dir / "lh.autoflatten.flat.metrics.json").symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        write_metrics_sidecars(
+            flat_p,
+            metrics={"n_flipped": 0},
+            qc_status="pass",
+            qc_checks=[],
+            backend="riga",
+            backend_label="RIGA",
+        )
+    assert target.read_text() == "keep"

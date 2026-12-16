@@ -868,13 +868,15 @@ def fine_coupled_fg(
             j = ev[e]
             w = ew[e]
             tgt = ed[e]
+            if tgt <= 1e-12:
+                continue
             dx = uv[i, 0] - uv[j, 0]
             dy = uv[i, 1] - uv[j, 1]
             d = np.sqrt(dx * dx + dy * dy)
             diff = d - tgt
-            d_min_valid = 1e-15 * max(tgt, 1e-300)
+            d_min_valid = 1e-15 * tgt
             if diff > 0.0 and beta_stiff > 0.0:
-                rel = diff / max(tgt, 1e-300)
+                rel = diff / tgt
                 eg += 0.5 * w * diff * diff * (1.0 + beta_stiff * rel * rel)
                 if want_grad and d > d_min_valid:
                     gf = w * diff * (1.0 + 2.0 * beta_stiff * rel * rel) / d
@@ -1507,7 +1509,7 @@ def _run_sobolev_lbfgs(
         y_vec = grad_new - grad
         sy = float(np.sum(s_vec * y_vec))
         s_q_s = float(np.sum(s_vec * q_prec.dot(s_vec)))
-        if s_q_s > eps_area and sy > 1e-8 * s_q_s:
+        if lbfgs_mem > 0 and s_q_s > eps_area and sy > 1e-8 * s_q_s:
             gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 25.0))
             if len(s_list) >= lbfgs_mem:
                 s_list.pop(0)
@@ -1516,6 +1518,8 @@ def _run_sobolev_lbfgs(
             s_list.append(s_vec)
             y_list.append(y_vec)
             rho_list.append(1.0 / sy)
+        elif s_q_s > eps_area and sy > 1e-8 * s_q_s:
+            gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 25.0))
 
         rel_f = (f_val - f_try) / max(abs(f_val), area_scale * 1e-12)
         uv = uv_try
@@ -1562,13 +1566,17 @@ def _run_sobolev_lbfgs(
             ):
                 last_snap_t = now_t
                 uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
+                snap_kwargs: dict = {
+                    "iteration": it + 1,
+                    "max_iters": int(n_iters),
+                    "energy": float(f_val),
+                }
+                if prolong_fn is None:
+                    snap_kwargs["n_flipped"] = 0
                 cb = _emit_snapshot(
                     cb,
                     uv_snap,
-                    iteration=it + 1,
-                    max_iters=int(n_iters),
-                    energy=float(f_val),
-                    n_flipped=0,
+                    **snap_kwargs,
                 )
 
         if small_f_streak >= 2:
@@ -1795,6 +1803,11 @@ class RigaFlattener:
         """Execute RIGA solver stages inside configured threading scope."""
         t_start = time.perf_counter()
         cfg = self.config
+        cfg.validate()
+        if not hasattr(igl, "min_quad_with_fixed_data"):
+            raise RuntimeError(
+                "RIGA requires libigl>=2.6.0 (missing igl.min_quad_with_fixed_data)."
+            )
         self.history = []
         self.last_kring = None
         self.last_mean_pct_error = 0.0
@@ -1896,7 +1909,6 @@ class RigaFlattener:
                 )
                 if float(np.sum(signed_w)) < 0.0:
                     cand[:, 0] = -cand[:, 0]
-                n_flipped_init = count_flipped_triangles_np(cand, faces)
                 if _min_normalized_det(cand, faces, tri_areas) <= 1e-12:
                     cand_unt = untangle_garanzha_all(
                         cand,
@@ -1917,6 +1929,7 @@ class RigaFlattener:
                         cand = cand_unt
                 if _min_normalized_det(cand, faces, tri_areas) > 1e-12:
                     uv = cand
+                    n_flipped_init = count_flipped_triangles_np(cand, faces)
                     self.used_warm_start = True
                     if snapshot_callback is not None:
                         cb_init = _wrap_callback(snapshot_callback, "warm_start")
@@ -1939,13 +1952,16 @@ class RigaFlattener:
             if coarse_data is not None:
                 u_c, g_c, idx_i = coarse_data
                 mq_p = igl.min_quad_with_fixed_data()
-                ok_p = igl.min_quad_with_fixed_precompute(
-                    l_pos_f,
-                    idx_i.astype(np.int64),
-                    sp.csc_matrix((0, n_v)),
-                    True,
-                    mq_p,
-                )
+                try:
+                    ok_p = igl.min_quad_with_fixed_precompute(
+                        l_pos_f,
+                        idx_i.astype(np.int64),
+                        sp.csc_matrix((0, n_v)),
+                        True,
+                        mq_p,
+                    )
+                except RuntimeError:
+                    ok_p = False
                 if ok_p is False:
                     coarse_data = None
 
@@ -2353,6 +2369,10 @@ class RigaFlattener:
             _emit_snapshot(
                 cb_init, uv_init_p, iteration=0, energy=0.0, n_flipped=n_fl_init
             )
+        elif snapshot_callback is not None:
+            n_fl_c = count_flipped_triangles_np(uv_c, g_c)
+            cb_init = _wrap_callback(snapshot_callback, "initial")
+            _emit_snapshot(cb_init, uv_c, iteration=0, energy=0.0, n_flipped=n_fl_c)
 
         g_csr_c = _build_edge_graph_csr(u_c, g_c)
         eu_c0, ev_c0, ed_c_approx = build_kring_fast(

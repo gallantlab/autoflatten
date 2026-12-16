@@ -402,3 +402,66 @@ class TestCLICommands:
         ):
             assert main() == 0
         assert mock_gui.call_args.kwargs["backend"] == "pyflatten"
+
+    def test_pr91_cli_set_overrides_flatten_overwrite_and_report_base_surface(
+        self, tmp_path
+    ):
+        from autoflatten.cli import _resolve_base_surface_for_hemi
+
+        surf_dir = tmp_path / "sub-05" / "surf"
+        surf_dir.mkdir(parents=True)
+        patch = surf_dir / "lh.autoflatten.patch.3d"
+        fid = surf_dir / "lh.fiducial"
+        rh_fid = surf_dir / "rh.fiducial"
+        out_flat = surf_dir / "lh.autoflatten.flat.patch.3d"
+        for p in (patch, fid, rh_fid):
+            p.write_text("x")
+
+        # --set verbose=false / overwrite=false / save_metrics=false are not clobbered
+        fake_res = FlattenResult(
+            output_path=str(out_flat),
+            backend="riga",
+            preset="default",
+            config=RigaConfig(verbose=False, overwrite=False, save_metrics=False),
+            metrics={},
+            elapsed_seconds=0.1,
+            skipped=True,
+        )
+        with (
+            mock.patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            mock.patch.object(
+                RigaBackend, "flatten", return_value=fake_res
+            ) as mock_flat,
+            mock.patch("autoflatten.report.create_report") as mock_rep,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "flatten",
+                    str(patch),
+                    "--backend",
+                    "riga",
+                    "--set",
+                    "verbose=false",
+                    "--set",
+                    "overwrite=false",
+                    "--set",
+                    "save_metrics=false",
+                ],
+            ),
+        ):
+            assert main() == 0
+        _, f_kw = mock_flat.call_args
+        assert f_kw["verbose"] is None
+        assert f_kw["overwrite"] is None
+        assert f_kw["save_metrics"] is None
+        # Skipped run does not overwrite report provenance with new backend/params
+        assert mock_rep.call_args.kwargs["backend"] is None
+        assert mock_rep.call_args.kwargs["backend_params"] is None
+
+        # Multi-hemi --base-surface resolves per hemisphere and errors if unprefixed
+        assert _resolve_base_surface_for_hemi(str(fid), "rh", True) == str(rh_fid)
+        unprefixed = surf_dir / "custom_surface"
+        unprefixed.write_text("x")
+        with pytest.raises(ValueError, match="prefix"):
+            _resolve_base_surface_for_hemi(str(unprefixed), "lh", True)

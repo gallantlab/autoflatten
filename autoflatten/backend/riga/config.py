@@ -44,6 +44,18 @@ class RigaConfig(BackendConfig):
     align_orientation: bool = True
     distance_optimal_scale: bool = True
 
+    def validate(self) -> None:
+        """Validate RIGA hyperparameters."""
+        if int(self.coarse_k_ring) < 1:
+            raise ValueError(f"coarse_k_ring must be >= 1, got {self.coarse_k_ring!r}.")
+        if int(self.fine_k_ring) < 1:
+            raise ValueError(f"fine_k_ring must be >= 1, got {self.fine_k_ring!r}.")
+        if int(self.lbfgs_memory) < 0:
+            raise ValueError(f"lbfgs_memory must be >= 0, got {self.lbfgs_memory!r}.")
+
+    def __post_init__(self) -> None:
+        self.validate()
+
     @classmethod
     def _presets(cls):
         return {

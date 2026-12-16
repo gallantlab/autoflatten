@@ -130,6 +130,9 @@ class SnapshotCollector:
             )
         snapshots = np.stack(self._snapshots, axis=0)  # (M, V, 2)
         metadata_json = np.array(json.dumps(self._metadata))
+        parent_dir = os.path.dirname(os.path.abspath(path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         np.savez_compressed(
             path,
             snapshots=snapshots,
@@ -614,7 +617,7 @@ def _auto_detect_curv(subject_dir, orig_indices, npz_path=None):
         Mapping from patch vertices to full-surface vertex indices.
     npz_path : str, optional
         Path to the snapshot .npz file. If provided, the hemisphere is
-        inferred from the filename (e.g., ``snapshots_lh.npz`` → ``lh``).
+        inferred from the filename (e.g., ``lh.snapshots.npz`` → ``lh``).
     """
     from pathlib import Path
 

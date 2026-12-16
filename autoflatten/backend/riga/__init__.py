@@ -16,7 +16,7 @@ from .solver import RigaCancelledError, RigaFlattener, warmup_riga_numba
 
 
 def _check_riga_available() -> bool:
-    """Check if RIGA dependencies are available."""
+    """Check if RIGA dependencies (including libigl>=2.6.0 API) are available."""
     logger = logging.getLogger(__name__)
     missing = []
     for module in ("numpy", "scipy", "igl", "numba"):
@@ -26,6 +26,13 @@ def _check_riga_available() -> bool:
             missing.append(f"{module}: {exc}")
     if missing:
         logger.debug("RIGA dependencies unavailable: %s", "; ".join(missing))
+        return False
+    import igl
+
+    if not hasattr(igl, "min_quad_with_fixed_data"):
+        logger.debug(
+            "RIGA requires libigl>=2.6.0 (missing igl.min_quad_with_fixed_data)."
+        )
         return False
     return True
 
@@ -71,7 +78,7 @@ class RigaBackend(FlattenBackend):
 
     def get_install_instructions(self) -> str:
         return (
-            "RIGA backend requires numpy, scipy, libigl, and numba.\n"
+            "RIGA backend requires numpy, scipy, libigl>=2.6.0, and numba.\n"
             "Install with: pip install autoflatten"
         )
 
@@ -154,6 +161,7 @@ class RigaBackend(FlattenBackend):
             n_jobs=n_jobs,
             verbose=verbose,
         )
+        self.validate_environment()
         t0 = time.perf_counter()
 
         flattener = RigaFlattener(cfg)

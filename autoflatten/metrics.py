@@ -12,6 +12,8 @@ import csv
 import json
 import math
 import os
+import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -374,6 +376,7 @@ def compute_kring_distortion(
         patch_vertices_3d,
         patch_faces,
         k=k,
+        correction=1.0 if k <= 2 else None,
         use_numba=True,
         tqdm_position=0,
     )
@@ -897,7 +900,18 @@ def write_metrics_sidecars(
 ) -> tuple[str, str]:
     """Write ``<stem>.metrics.tsv`` and ``<stem>.metrics.json`` next to a flat patch."""
     tsv_path, json_path = metrics_sidecar_paths(flat_patch_path)
+    if tsv_path.is_symlink() or json_path.is_symlink():
+        raise ValueError(
+            f"Refusing to write metrics sidecar through symlink: {tsv_path} / {json_path}"
+        )
     tsv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    target_mode: int | None = None
+    try:
+        if os.path.isfile(flat_patch_path):
+            target_mode = stat.S_IMODE(os.stat(flat_patch_path).st_mode)
+    except OSError:
+        target_mode = None
 
     row_data: dict[str, Any] = {
         "subject": subject,
@@ -908,13 +922,6 @@ def write_metrics_sidecars(
         "elapsed_seconds": elapsed_seconds,
         **metrics,
     }
-
-    with open(tsv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-        writer.writerow(METRICS_TSV_COLUMNS)
-        writer.writerow(
-            [_format_tsv_value(row_data.get(col)) for col in METRICS_TSV_COLUMNS]
-        )
 
     payload = {
         "autoflatten_version": AUTOFLATTEN_VERSION,
@@ -931,8 +938,31 @@ def write_metrics_sidecars(
         "metrics": metrics,
         "qc_checks": qc_checks,
     }
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(_json_safe(payload), f, indent=2)
+
+    def _atomic_write_text(dest: Path, writer_fn) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+                writer_fn(f)
+            if target_mode is not None:
+                os.chmod(tmp_name, target_mode)
+            os.replace(tmp_name, dest)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _write_tsv(f) -> None:
+        writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+        writer.writerow(METRICS_TSV_COLUMNS)
+        writer.writerow(
+            [_format_tsv_value(row_data.get(col)) for col in METRICS_TSV_COLUMNS]
+        )
+
+    _atomic_write_text(tsv_path, _write_tsv)
+    _atomic_write_text(json_path, lambda f: json.dump(_json_safe(payload), f, indent=2))
 
     return str(tsv_path), str(json_path)
 

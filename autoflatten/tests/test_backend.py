@@ -322,3 +322,160 @@ class TestUnifiedFlattenContract:
 
     def test_flatten_cancelled_error_alias(self):
         assert riga.RigaCancelledError is FlattenCancelledError
+
+
+class TestPR91ReviewRegressions:
+    """Regression tests covering PR #91 review fixes."""
+
+    def test_callable_flatten_submodule_and_mock_patch(self):
+        import types
+        import autoflatten.flatten as flatten_mod
+
+        assert isinstance(flatten_mod, types.ModuleType)
+        assert callable(autoflatten.flatten)
+        with mock.patch("autoflatten.flatten.get_backend") as mock_gb:
+            assert mock_gb is not None
+
+    def test_strict_json_and_indexed_overrides(self):
+        cfg = PyflattenConfig()
+        # Dotted list indexing by index and by phase name
+        u1 = cfg.with_overrides(
+            ["phases.0.enabled=false", "phases.epoch_3.iters_per_level=9"]
+        )
+        assert u1.phases[0].enabled is False
+        assert u1.phases[2].iters_per_level == 9
+
+        # JSON string for nested dataclass and phases list
+        u2 = cfg.with_overrides(
+            [
+                'kring={"k_ring": 5}',
+                'phases=[{"name": "p1", "l_nlarea": 2.0, "l_dist": 0.5}]',
+            ]
+        )
+        assert u2.kring.k_ring == 5
+        assert len(u2.phases) == 1 and u2.phases[0].name == "p1"
+        assert u2.phases[0].l_nlarea == pytest.approx(2.0)
+
+        # Invalid scalar for dataclass or unknown key inside PhaseConfig raises ValueError
+        with pytest.raises(ValueError, match="nested config"):
+            cfg.with_overrides(["kring=5"], strict=True)
+        with pytest.raises(ValueError, match="Unknown PhaseConfig"):
+            cfg.with_overrides(
+                ['phases=[{"name": "p1", "unknown_field": 1}]'], strict=True
+            )
+
+    def test_skip_preserves_sidecars_and_no_metrics_cleans_stale_sidecars(
+        self, tmp_path
+    ):
+        from autoflatten.metrics import read_metrics_sidecar
+
+        surf_path, patch_path, out_path, _, _ = _write_disk_subject_files(tmp_path)
+        res1 = autoflatten.flatten(
+            patch_path,
+            surf_path,
+            out_path,
+            backend="riga",
+            preset="fast",
+            verbose=False,
+        )
+        assert res1.metrics_json_path is not None
+        orig_sidecar = Path(res1.metrics_json_path).read_text(encoding="utf-8")
+        orig_mtime = Path(res1.metrics_json_path).stat().st_mtime
+
+        # Skipping via another backend must NOT overwrite sidecars or return missing snapshot
+        skipped = autoflatten.flatten(
+            patch_path,
+            surf_path,
+            out_path,
+            backend="pyflatten",
+            overwrite=False,
+            snapshot_path=str(tmp_path / "does_not_exist"),
+            verbose=False,
+        )
+        assert skipped.skipped is True
+        assert skipped.backend == "riga"
+        assert skipped.snapshot_path is None
+        assert Path(res1.metrics_json_path).read_text(encoding="utf-8") == orig_sidecar
+        assert Path(res1.metrics_json_path).stat().st_mtime == orig_mtime
+
+        # Re-running with save_metrics=False removes stale sidecars
+        res2 = autoflatten.flatten(
+            patch_path,
+            surf_path,
+            out_path,
+            backend="riga",
+            preset="fast",
+            overwrite=True,
+            save_metrics=False,
+            verbose=False,
+        )
+        assert res2.skipped is False
+        assert read_metrics_sidecar(out_path) is None
+        assert not Path(res1.metrics_tsv_path).exists()
+
+    def test_snapshot_normalization_makedirs_and_isolated_callback(self, tmp_path):
+        surf_path, patch_path, out_path, _, _ = _write_disk_subject_files(tmp_path)
+        snap_base = tmp_path / "nested" / "dir" / "lh.snaps"
+        seen: list[tuple[tuple[int, ...], str]] = []
+
+        def _failing_positional_cb(uv, meta):
+            seen.append((uv.shape, str(meta.get("phase"))))
+            raise RuntimeError("boom in user callback")
+
+        res = autoflatten.flatten(
+            patch_path,
+            surf_path,
+            out_path,
+            backend="riga",
+            preset="interactive",
+            verbose=False,
+            snapshot_path=str(snap_base),
+            snapshot_every=1,
+            snapshot_callback=_failing_positional_cb,
+        )
+        assert res.snapshot_path == f"{snap_base}.npz"
+        assert Path(res.snapshot_path).is_file()
+        assert len(seen) >= 1
+        data = np.load(res.snapshot_path, allow_pickle=True)
+        assert len(data["snapshots"]) >= 2
+
+    def test_flipfree_tutte_obtuse_mesh_zero_flips(self):
+        from autoflatten.backend.pyflatten.init import flipfree_init
+        from autoflatten.mesh import count_flipped_triangles_np
+
+        # Obtuse interior triangle where cotangent weight goes negative if unclamped
+        verts = np.array(
+            [
+                [-10.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, 0.2, 5.0],
+                [0.0, 4.0, 0.0],
+                [0.0, -4.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        faces = np.array(
+            [
+                [0, 1, 2],
+                [1, 3, 2],
+                [3, 0, 2],
+                [1, 0, 4],
+            ],
+            dtype=np.int64,
+        )
+        uv = flipfree_init(verts, faces, method="tutte")
+        assert count_flipped_triangles_np(uv, faces) == 0
+
+    def test_pyflatten_snapshot_throttling(self):
+        from autoflatten.backend.base import _throttle_snapshot_callback
+
+        calls = []
+        throttled = _throttle_snapshot_callback(
+            lambda uv, meta: calls.append(meta.get("iteration")), min_interval_s=10.0
+        )
+        uv = np.zeros((3, 2))
+        throttled(uv, {"phase": "epoch_1", "iteration": 1})
+        throttled(uv, {"phase": "epoch_1", "iteration": 2})
+        throttled(uv, {"phase": "epoch_1", "iteration": 3})
+        throttled(uv, {"phase": "epoch_2", "iteration": 1})
+        assert len(calls) == 2

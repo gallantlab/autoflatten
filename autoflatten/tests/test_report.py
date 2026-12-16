@@ -910,3 +910,73 @@ class TestCLIReportIntegration:
         html_text = out_html.read_text(encoding="utf-8")
         assert "badge-violet" in html_text
         assert "PyFlatten Coarse-to-Fine (JAX)" in html_text
+
+    def test_pr91_log_regex_detect_hemi_surface_priority_and_freshness(self, tmp_path):
+        from pathlib import Path
+
+        from autoflatten.metrics import write_metrics_sidecars
+        from autoflatten.report import _detect_hemi, parse_flatten_log
+
+        # 5-column epoch row regex captures main epoch convergence rows
+        log_f = tmp_path / "pyflatten.log"
+        log_f.write_text(
+            "Running pyflatten backend\n"
+            "    1     64   123.4500    100.1200    23.3300   1.20e-03   5.00e-01       12   14.2%\n"
+            "    2     16    98.1000     80.0000    18.1000   2.05e-01   2.50e-01        0    9.8%\n"
+        )
+        info = parse_flatten_log(str(log_f))
+        assert len(info["convergence_trace"]) == 2
+        assert info["convergence_trace"][1]["flipped"] == 0
+        assert info["convergence_trace"][1]["pct_err"] == pytest.approx(9.8)
+
+        # _detect_hemi checks all paths and raises ValueError if ambiguous
+        assert _detect_hemi("out/custom.flat.patch.3d", "surf/rh.patch.3d") == "rh"
+        assert _detect_hemi("out/custom.flat.patch.3d", sidecar={"hemi": "rh"}) == "rh"
+        with pytest.raises(ValueError, match="Could not determine hemisphere"):
+            _detect_hemi("out/custom.flat.patch.3d")
+
+        # Sidecar surface_path prioritized over fiducial; stale sidecar ignored
+        subject_dir, paths = _create_mock_subject(
+            tmp_path, hemis=("rh",), backend="riga"
+        )
+        custom_surf = Path(subject_dir) / "surf" / "rh.smoothwm"
+        custom_surf.write_bytes(Path(paths["rh"]["fiducial"]).read_bytes())
+
+        write_metrics_sidecars(
+            paths["rh"]["flat"],
+            metrics={"n_flipped": 0, "solver_distance_error": 6.1},
+            qc_status="pass",
+            qc_checks=[],
+            backend="riga",
+            backend_label="RIGA",
+            files={"surface_path": str(custom_surf)},
+        )
+        data = build_hemisphere_report_data(
+            hemi="rh",
+            patch_path=paths["rh"]["patch"],
+            flat_patch_path=paths["rh"]["flat"],
+            subject_dir=str(subject_dir),
+        )
+        assert Path(data["files"]["base_surface_path"]) == custom_surf
+        assert data["metrics"]["solver_distance_error"] == pytest.approx(6.1)
+
+        # Make sidecar older than flat patch + log -> stale sidecar must be ignored
+        _, json_sc = __import__(
+            "autoflatten.metrics", fromlist=["metrics_sidecar_paths"]
+        ).metrics_sidecar_paths(paths["rh"]["flat"])
+        old_t = os.stat(paths["rh"]["flat"]).st_mtime - 60.0
+        os.utime(json_sc, (old_t, old_t))
+        Path(paths["rh"]["flat"] + ".log").write_text(
+            "Running pyflatten backend\n"
+            "FINAL RESULT\n"
+            "Flipped triangles: 0 -> 0\n"
+            "Mean % distance error: 11.4%\n"
+        )
+        data_stale = build_hemisphere_report_data(
+            hemi="rh",
+            patch_path=paths["rh"]["patch"],
+            flat_patch_path=paths["rh"]["flat"],
+            subject_dir=str(subject_dir),
+        )
+        assert data_stale["backend"] == "pyflatten"
+        assert data_stale["metrics"]["solver_distance_error"] == pytest.approx(11.4)

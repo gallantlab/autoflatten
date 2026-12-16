@@ -11,7 +11,8 @@ from typing import Any
 import numpy as np
 
 from ...mesh import count_flipped_triangles_np
-from ..base import FlattenBackend, MeshFlattenResult
+from .._threading import configure_threading
+from ..base import FlattenBackend, MeshFlattenResult, _throttle_snapshot_callback
 from .config import (
     ConvergenceConfig,
     DistanceOptimalScaleConfig,
@@ -52,6 +53,7 @@ class PyflattenBackend(FlattenBackend):
     badge_tone = "indigo"
     config_class = PyflattenConfig
     supports_in_memory = True
+    uses_jax = True
     default_snapshot_every = 10
 
     def is_available(self) -> bool:
@@ -104,7 +106,9 @@ class PyflattenBackend(FlattenBackend):
         flattener.prepare_optimization()
 
         uv = flattener.run(
-            snapshot_callback=snapshot_callback,
+            snapshot_callback=_throttle_snapshot_callback(
+                snapshot_callback, snapshot_min_interval_s
+            ),
             should_cancel=should_cancel,
         )
         flattener.save_result(uv, output_path)
@@ -148,6 +152,7 @@ class PyflattenBackend(FlattenBackend):
             n_jobs=n_jobs,
             verbose=verbose,
         )
+        configure_threading(cfg.n_jobs, configure_xla=self.uses_jax)
         t0 = time.perf_counter()
 
         flattener = SurfaceFlattener(cfg)
@@ -156,7 +161,9 @@ class PyflattenBackend(FlattenBackend):
         flattener.prepare_optimization()
 
         uv = flattener.run(
-            snapshot_callback=snapshot_callback,
+            snapshot_callback=_throttle_snapshot_callback(
+                snapshot_callback, snapshot_min_interval_s
+            ),
             uv_init=uv_init,
             should_cancel=should_cancel,
         )

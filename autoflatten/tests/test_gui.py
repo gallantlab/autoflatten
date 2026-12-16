@@ -2883,3 +2883,103 @@ def test_gui_engine_backend_routing_and_sidecars(tmp_path):
         done = eng_py.flatten_streaming()
         assert done["solver"] == "pyflatten"
         mock_fm.assert_called_once()
+
+
+def test_gui_pr91_review_regressions(tmp_path):
+    """Verify launch-token single-use, loaded subpatch JSON round-trip, atomic fullres, & mwall f2c."""
+    import tornado.httpclient as tornado_hc
+    import tornado.httpserver as tornado_hs
+    import tornado.netutil as tornado_nu
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+
+    # 1. set_medial_wall updates fine_to_coarse_idx
+    f2c_excl = eng.fine_to_coarse_idx.copy()
+    eng.set_medial_wall(False)
+    f2c_incl = eng.fine_to_coarse_idx.copy()
+    assert np.any(eng._mwall_coarse_mask)
+    assert not np.array_equal(f2c_excl, f2c_incl)
+    eng.set_medial_wall(True)
+
+    # 2. "loaded" regional sub-patch round-trips through export_patch_and_cuts -> load_cuts_json_bytes
+    eng.load_template_cuts()
+    raw_keep = ~eng._mwall_mask.copy()
+    raw_keep[: len(raw_keep) // 2] = False
+    fine_m, coarse_m, border_c, border_f = eng._finalize_subpatch_masks(raw_keep)
+    eng.patch_mode = "loaded"
+    eng.patch_name = "Half Cortex"
+    eng.patch_fine_mask = fine_m
+    eng.patch_coarse_mask = coarse_m
+    eng.patch_border_coarse = border_c
+    eng.patch_border_fine = border_f
+    expected_n_fine = int(np.sum(fine_m))
+
+    exp_dir = tmp_path / "loaded_roundtrip"
+    exp = eng.export_patch_and_cuts(str(exp_dir), save_cuts_json=True)
+    cuts_json_bytes = Path(exp["cuts_json_path"]).read_bytes()
+    eng.clear_subpatch()
+    eng.load_cuts_json_bytes(cuts_json_bytes, label="roundtrip.json")
+    assert eng.patch_mode == "loaded"
+    assert eng.patch_fine_mask is not None
+    assert int(np.sum(eng.patch_fine_mask)) == expected_n_fine
+
+    # 3. Cancelled export_fullres_flatmap leaves pre-existing .patch.3d & _cuts.json untouched
+    pre_patch = Path(exp["patch_path"])
+    pre_json = Path(exp["cuts_json_path"])
+    pre_patch.write_bytes(b"SENTINEL_PATCH")
+    pre_json.write_text('{"sentinel": true}', encoding="utf-8")
+    res_cancel = eng.export_fullres_flatmap(
+        str(exp_dir), fast=True, should_cancel=lambda: True
+    )
+    assert res_cancel == {"cancelled": True}
+    assert pre_patch.read_bytes() == b"SENTINEL_PATCH"
+    assert pre_json.read_text(encoding="utf-8") == '{"sentinel": true}'
+    assert "lh.autoflatten.loaded.flat.metrics.tsv" in eng.list_export_filenames(
+        include_flatmap=True
+    )
+
+    # 4. Single-use browser_launch_token works once on GET /?token= and fails on replay
+    async def _check_launch_token():
+        app, state = make_app(
+            engine=eng,
+            export_dir=str(tmp_path / "launch_tok_exp"),
+            auth_token="long-lived-secret",
+            browser_launch_token="one-time-launch-tok",
+            bind_host="127.0.0.1",
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+        client = tornado_hc.AsyncHTTPClient()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            r1 = await client.fetch(
+                f"{base}/?token=one-time-launch-tok",
+                follow_redirects=False,
+                raise_error=False,
+            )
+            assert r1.code == 302
+            assert f"af_auth_{port}=long-lived-secret" in r1.headers.get(
+                "Set-Cookie", ""
+            )
+
+            # Second use of one-time launch token is rejected
+            r2 = await client.fetch(
+                f"{base}/?token=one-time-launch-tok",
+                follow_redirects=False,
+                raise_error=False,
+            )
+            assert r2.code == 403
+        finally:
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_check_launch_token())

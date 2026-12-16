@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 
 from ...mesh import count_flipped_triangles_np
-from ..base import FlattenBackend, MeshFlattenResult
+from .._threading import configure_threading
+from ..base import FlattenBackend, MeshFlattenResult, _throttle_snapshot_callback
 from ..pyflatten import _check_pyflatten_available
 from ..pyflatten.config import get_kring_cache_filename
 from .config import CoarseToFineConfig, PyflattenC2FConfig
@@ -24,6 +25,7 @@ class PyflattenC2FBackend(FlattenBackend):
     badge_tone = "violet"
     config_class = PyflattenC2FConfig
     supports_in_memory = True
+    uses_jax = True
     default_snapshot_every = 10
 
     def is_available(self) -> bool:
@@ -72,7 +74,9 @@ class PyflattenC2FBackend(FlattenBackend):
             flattener,
             config,
             cache_path=cache_path,
-            snapshot_callback=snapshot_callback,
+            snapshot_callback=_throttle_snapshot_callback(
+                snapshot_callback, snapshot_min_interval_s
+            ),
             should_cancel=should_cancel,
         )
         flattener.save_result(uv, output_path)
@@ -117,6 +121,7 @@ class PyflattenC2FBackend(FlattenBackend):
             n_jobs=n_jobs,
             verbose=verbose,
         )
+        configure_threading(cfg.n_jobs, configure_xla=self.uses_jax)
         t0 = time.perf_counter()
 
         flattener = SurfaceFlattener(cfg)
@@ -124,7 +129,9 @@ class PyflattenC2FBackend(FlattenBackend):
         uv = run_c2f_flattener(
             flattener,
             cfg,
-            snapshot_callback=snapshot_callback,
+            snapshot_callback=_throttle_snapshot_callback(
+                snapshot_callback, snapshot_min_interval_s
+            ),
             uv_init=uv_init,
             should_cancel=should_cancel,
         )

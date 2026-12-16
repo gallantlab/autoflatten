@@ -318,15 +318,27 @@ def align_to_freesurfer_orientation_ccw(
     return uc @ rot
 
 
+def _invoke_snapshot_callback(cb, uv: np.ndarray, metadata: dict) -> None:
+    """Invoke a snapshot callback expecting ``(uv, metadata)`` or ``(uv, metadata=...)``."""
+    try:
+        cb(uv, metadata)
+    except TypeError as exc:
+        msg = str(exc)
+        if "keyword-only" in msg or "positional argument" in msg:
+            cb(uv, metadata=metadata)
+        else:
+            raise
+
+
 def _wrap_callback(cb, phase_name):
     """Wrap snapshot callback to inject phase name into metadata."""
     if cb is None:
         return None
 
     def wrapper(uv, metadata=None):
-        meta = metadata or {}
+        meta = dict(metadata) if metadata is not None else {}
         meta.setdefault("phase", phase_name)
-        cb(uv, metadata=meta)
+        _invoke_snapshot_callback(cb, uv, meta)
 
     return wrapper
 
@@ -336,7 +348,7 @@ def _emit_snapshot(callback, uv, **metadata):
     if callback is None:
         return None
     try:
-        callback(np.array(uv), metadata=metadata)
+        _invoke_snapshot_callback(callback, np.array(uv), dict(metadata))
         return callback
     except Exception as e:
         print(

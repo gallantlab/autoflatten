@@ -2396,6 +2396,9 @@
           // Native full-resolution flatmap preview (fetched after export_flatmap_done)
           fullresMode: false,
           fullres: null,          // { uv, faces, origIdx, dist, flips, meanPctErr, qc, elapsedS, flatPath }
+          fullresFetchSeq: 0,
+          warnedNoUint32: false,
+          hasUnsavedEdits: false,
           liveQc: null,           // { median_pct, mean_pct, p90_pct, p99_pct, hist_counts, hist_max_pct }
 
           // 2D Flattening state (runs on coarse 8k/16k mesh)
@@ -2426,6 +2429,7 @@
         subject: "",
         availableHemis: [],
         receivedInitHemis: new Set(),
+        serverSessionId: null,
         viewMode: "both",       // "both" | "lh" | "rh"
         activeHemi: "lh",       // "lh" | "rh"
         didInitialAutoload: false,
@@ -2466,6 +2470,12 @@
 
       function activeH() {
         return hemis[ui.activeHemi] || hemis.lh;
+      }
+
+      function syncUnsavedEditsFlag() {
+        ui.hasUnsavedEdits = ui.availableHemis.some(
+          (hk) => hemis[hk] && hemis[hk].hasUnsavedEdits
+        );
       }
 
       function visibleHemis() {
@@ -5480,7 +5490,28 @@
         const gl = gl2d.gl;
         const B = H.gl2dBufs;
 
-        // Mode 1: True Native Full-Resolution RIGA Flatmap Preview
+        // Mode 1: True Native Full-Resolution Flatmap Preview
+        if (
+          H.fullresMode &&
+          H.fullres &&
+          H.fullres.uv &&
+          H.fullres.faces &&
+          !gl2d.hasUint32 &&
+          H.fullres.uv.length / 2 > 65535
+        ) {
+          H.fullresMode = false;
+          if (!H.warnedNoUint32) {
+            H.warnedNoUint32 = true;
+            showToast(
+              "Full-Res 2D Fallback",
+              [
+                "WebGL OES_element_index_uint is unavailable for meshes >65k vertices; showing coarse 2D preview.",
+              ],
+              "warn",
+              6000
+            );
+          }
+        }
         if (H.fullresMode && H.fullres && H.fullres.uv && H.fullres.faces) {
           const fr = H.fullres;
           const nV = fr.uv.length / 2;
@@ -7918,13 +7949,14 @@
       }
 
       async function fetchAndApplyFullresFlatmap(H, exportMeta) {
+        const mySeq = ++H.fullresFetchSeq;
         try {
           const resp = await fetch(`/api/fullres-flatmap?hemi=${encodeURIComponent(H.hemi)}`, {
             cache: "no-store",
           });
           if (!resp.ok) return;
           const buf = await resp.arrayBuffer();
-          if (buf.byteLength < 20) return;
+          if (mySeq !== H.fullresFetchSeq || buf.byteLength < 20) return;
           const dv = new DataView(buf);
           const magic =
             String.fromCharCode(dv.getUint8(0)) +
@@ -8055,6 +8087,12 @@
             const hKey = String(msg.hemi || "lh").toLowerCase();
             const H = hemis[hKey];
             if (!H) return;
+
+            if (!isReload && msg.session_id && msg.session_id !== ui.serverSessionId) {
+              ui.serverSessionId = msg.session_id;
+              ui.receivedInitHemis.clear();
+              ui.didInitialAutoload = false;
+            }
 
             const prevSelectedCutId = H.selectedCutId;
             const prevSelectedWpIdx = H.selectedWaypointIdx;
@@ -8202,6 +8240,25 @@
             ) {
               ingestActiveFacesPayload(H, msg.last_flatten.active_faces);
               ingestFlattenDonePayload(H, msg.last_flatten);
+            } else if (!isReload) {
+              H.uv = null;
+              H.activeFaces = null;
+              H.activeFaceBaseIdx = null;
+              H.activeBaseFaceMask = null;
+              H.activeVertMask = null;
+              H.activeVertList = [];
+              H.distortionPct = null;
+              H.flippedMask = null;
+              H.flips = 0;
+              H.meanPctErr = null;
+              H.liveQc = null;
+              H.fullres = null;
+              H.fullresMode = false;
+              ++H.fullresFetchSeq;
+              H.hasUnsavedEdits = false;
+              syncUnsavedEditsFlag();
+              rebuild2DMeshForHemi(H);
+              updateQcCard();
             }
 
             if (Array.isArray(msg.patch_presets) && msg.patch_presets.length > 0 && ui.patchPresets.length === 0) {
@@ -8361,8 +8418,11 @@
               msg.history_op ||
               (!msg.cuts_source && ui.didInitialAutoload)
             ) {
-              ui.hasUnsavedEdits = true;
+              H.hasUnsavedEdits = true;
+              syncUnsavedEditsFlag();
             }
+            H.fullresMode = false;
+            ++H.fullresFetchSeq;
             if (msg.mwall) {
               ingestMwallPayload(H, msg.mwall);
             }
@@ -8374,11 +8434,13 @@
               uploadPatchToGL(H);
               if (H.parcellation) uploadParcellationToGL(H);
             }
-            H.dragPreviewCutId = null;
-            H.dragPreviewWaypointsCoarse = null;
-            H.dragPreviewWaypointsFine = null;
-            H.dragPreviewPathRender = null;
-            H.dragBaseSegments = null;
+            if (!(drag3d && drag3d.mode === "drag_cut_handle" && drag3d.hemi === H.hemi)) {
+              H.dragPreviewCutId = null;
+              H.dragPreviewWaypointsCoarse = null;
+              H.dragPreviewWaypointsFine = null;
+              H.dragPreviewPathRender = null;
+              H.dragBaseSegments = null;
+            }
             if (msg.added_cut_id) {
               H.selectedCutId = msg.added_cut_id;
               const added = findCutById(H, msg.added_cut_id);
@@ -8431,7 +8493,8 @@
             const H = resolveMsgHemi(msg);
             if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
             if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
-            ui.hasUnsavedEdits = true;
+            H.hasUnsavedEdits = true;
+            syncUnsavedEditsFlag();
             ingestPatchPayload(H, msg.patch || H.patch);
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
@@ -8448,7 +8511,8 @@
             const H = resolveMsgHemi(msg);
             if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
             if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
-            ui.hasUnsavedEdits = true;
+            H.hasUnsavedEdits = true;
+            syncUnsavedEditsFlag();
             ingestMwallPayload(H, msg.mwall || H.mwall);
             if (Array.isArray(msg.cuts)) H.cuts = msg.cuts;
             if (msg.patch) ingestPatchPayload(H, msg.patch);
@@ -8481,6 +8545,7 @@
             const H = resolveMsgHemi(msg);
             ui.optimizing = true;
             H.fullresMode = false;
+            ++H.fullresFetchSeq;
             H.distortionPct = null;
             H.flippedMask = null;
             ingestActiveFacesPayload(H, msg.active_faces || []);
@@ -8523,6 +8588,7 @@
             const H = resolveMsgHemi(msg);
             ui.optimizing = false;
             H.fullresMode = false;
+            ++H.fullresFetchSeq;
             ingestFlattenDonePayload(H, msg);
             rebuild2DMeshForHemi(H);
             updateQcCard();
@@ -8548,7 +8614,6 @@
 
           case "export_done":
           case "exported": {
-            ui.hasUnsavedEdits = false;
             if (msg.available_patch_counts && typeof msg.available_patch_counts === "object") {
               for (const [hk, cnt] of Object.entries(msg.available_patch_counts)) {
                 if (hemis[hk] && typeof cnt === "number") hemis[hk].availablePatchesCount = cnt;
@@ -8558,6 +8623,11 @@
             const exportsList = Array.isArray(msg.exports) && msg.exports.length > 0
               ? msg.exports
               : [msg];
+            for (const item of exportsList) {
+              const hk = String(item.hemi || ui.activeHemi || "").toLowerCase();
+              if (hemis[hk]) hemis[hk].hasUnsavedEdits = false;
+            }
+            syncUnsavedEditsFlag();
             const lines = [];
             let totalVerts = 0;
             for (const item of exportsList) {
@@ -8585,7 +8655,7 @@
               el.btnExportFlat.textContent = "Flattening Full-Res...";
             }
             const hTag = ui.availableHemis.length > 1 ? `${H.hemi.toUpperCase()}: ` : "";
-            setStatus("running", `${hTag}Full-Res RIGA Init`, 5);
+            setStatus("running", `${hTag}Full-Res Init`, 5);
             break;
           }
 
@@ -8635,7 +8705,6 @@
 
           case "export_flatmap_done": {
             ui.exportingFlat = false;
-            ui.hasUnsavedEdits = false;
             if (el.btnExportFlat) {
               el.btnExportFlat.disabled = false;
               el.btnExportFlat.textContent = "Flatten & Export Full-Res (.flat.patch.3d)";
@@ -8650,6 +8719,11 @@
             const exportsList = Array.isArray(msg.exports) && msg.exports.length > 0
               ? msg.exports
               : [msg];
+            for (const item of exportsList) {
+              const hk = String(item.hemi || ui.activeHemi || "").toLowerCase();
+              if (hemis[hk]) hemis[hk].hasUnsavedEdits = false;
+            }
+            syncUnsavedEditsFlag();
             const lines = [];
             let totalVerts = 0;
             for (const item of exportsList) {
@@ -8696,6 +8770,30 @@
             if (ui.parcLoading) {
               ui.parcLoading = false;
               updateParcellationUI();
+            }
+            if (msg.hemi && Array.isArray(msg.cuts)) {
+              const H = resolveMsgHemi(msg);
+              H.cuts = msg.cuts;
+              if (msg.mwall) ingestMwallPayload(H, msg.mwall);
+              if (msg.patch) ingestPatchPayload(H, msg.patch);
+              if (typeof msg.can_undo === "boolean") H.canUndo = msg.can_undo;
+              if (typeof msg.can_redo === "boolean") H.canRedo = msg.can_redo;
+              H.dragPreviewCutId = null;
+              H.dragPreviewWaypointsCoarse = null;
+              H.dragPreviewWaypointsFine = null;
+              H.dragPreviewPathRender = null;
+              H.dragBaseSegments = null;
+              update3DIndexBuffer(H);
+              uploadMwallToGL(H);
+              uploadPatchToGL(H);
+              uploadCutsToGL(H);
+              if (H.hemi === ui.activeHemi) {
+                updatePatchUI();
+                updateHistoryUI();
+                renderCutsList();
+                updateSelectedCutEditorUI();
+              }
+              request3DRender();
             }
             setStatus("error", "Error", 0);
             showToast("Server Error", [msg.message || "Unknown error"], "error", 7000);

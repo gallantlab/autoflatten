@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -141,3 +143,13 @@ def flatten_mesh(
 
 
 __all__ = ["flatten", "flatten_mesh"]
+
+
+class _FlattenModule(types.ModuleType):
+    """Module subclass allowing ``autoflatten.flatten(...)`` while preserving module identity."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> FlattenResult:
+        return flatten(*args, **kwargs)
+
+
+sys.modules[__name__].__class__ = _FlattenModule
