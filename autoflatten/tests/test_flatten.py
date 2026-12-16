@@ -7,9 +7,8 @@ import tempfile
 
 import numpy as np
 
-from autoflatten.flatten.config import (
-    CoarseToFineConfig,
-    FlattenConfig,
+from autoflatten.backend.pyflatten.config import (
+    PyflattenConfig as FlattenConfig,
     KRingConfig,
     PhaseConfig,
     ConvergenceConfig,
@@ -19,19 +18,22 @@ from autoflatten.flatten.config import (
     FinalNegativeAreaRemovalConfig,
     get_kring_cache_filename,
 )
-from autoflatten.flatten import (
+from autoflatten.backend.pyflatten import count_flipped_triangles
+from autoflatten.backend.pyflatten_c2f import (
+    CoarseToFineConfig,
+    PyflattenC2FConfig,
     coarse_to_fine_init,
-    count_flipped_triangles,
     prolongate_intrinsic_numba,
+    run_c2f_flattener,
 )
-from autoflatten.flatten.init import scale_to_area
-from autoflatten.flatten.algorithm import (
-    remove_small_components,
-    count_boundary_loops,
+from autoflatten.mesh import (
     TopologyError,
-    _apply_area_preserving_scale,
+    count_boundary_loops,
+    remove_small_components,
+    scale_to_area,
 )
-from autoflatten.flatten.energy import (
+from autoflatten.backend.pyflatten.solver import _apply_area_preserving_scale
+from autoflatten.backend.pyflatten.energy import (
     compute_3d_surface_area,
     compute_3d_surface_area_jax,
     compute_2d_areas,
@@ -1107,8 +1109,11 @@ class TestBoundaryVertexPreservation:
         during SurfaceFlattener.load_data() and not passed to write_patch().
         """
         import nibabel.freesurfer.io as fsio
-        from autoflatten.freesurfer import write_patch, read_patch
-        from autoflatten.flatten import SurfaceFlattener, FlattenConfig
+        from autoflatten.io import write_patch, read_patch
+        from autoflatten.backend.pyflatten import (
+            SurfaceFlattener,
+            PyflattenConfig as FlattenConfig,
+        )
 
         # Create a simple mesh: a strip of triangles
         # Vertices form a grid:
@@ -1204,7 +1209,7 @@ class TestPrepareMetricData:
 
     def test_padding_with_variable_neighbors(self):
         """Test padding arrays with different neighbor counts."""
-        from autoflatten.flatten.energy import prepare_metric_data
+        from autoflatten.backend.pyflatten.energy import prepare_metric_data
 
         # Vertex 0 has 2 neighbors, vertex 1 has 3 neighbors
         k_rings = [np.array([1, 2]), np.array([0, 2, 3])]
@@ -1223,7 +1228,7 @@ class TestPrepareMetricData:
 
     def test_single_vertex_single_neighbor(self):
         """Test with minimal case."""
-        from autoflatten.flatten.energy import prepare_metric_data
+        from autoflatten.backend.pyflatten.energy import prepare_metric_data
 
         k_rings = [np.array([1])]
         target_distances = [np.array([1.0])]
@@ -1241,7 +1246,7 @@ class TestGetVerticesWithNegativeArea:
 
     def test_no_negative_area(self, simple_quad_uv):
         """Test mesh with no flipped triangles."""
-        from autoflatten.flatten.energy import get_vertices_with_negative_area
+        from autoflatten.backend.pyflatten.energy import get_vertices_with_negative_area
 
         uv = jnp.array(simple_quad_uv)
         faces = jnp.array([[0, 1, 2], [1, 3, 2]])
@@ -1252,7 +1257,7 @@ class TestGetVerticesWithNegativeArea:
 
     def test_detects_flipped_triangle(self):
         """Test detection of vertices in flipped triangles."""
-        from autoflatten.flatten.energy import get_vertices_with_negative_area
+        from autoflatten.backend.pyflatten.energy import get_vertices_with_negative_area
 
         uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
         # Second triangle is CW (flipped)
@@ -1272,7 +1277,7 @@ class TestPrepareSmoothingData:
 
     def test_adjacency_from_quad_mesh(self, simple_quad_mesh):
         """Test 1-ring adjacency construction."""
-        from autoflatten.flatten.energy import prepare_smoothing_data
+        from autoflatten.backend.pyflatten.energy import prepare_smoothing_data
 
         vertices, faces = simple_quad_mesh
 
@@ -1287,7 +1292,7 @@ class TestPrepareSmoothingData:
 
     def test_triangle_adjacency(self):
         """Test adjacency for single triangle."""
-        from autoflatten.flatten.energy import prepare_smoothing_data
+        from autoflatten.backend.pyflatten.energy import prepare_smoothing_data
 
         faces = np.array([[0, 1, 2]])
 
@@ -1303,7 +1308,7 @@ class TestSmoothGradientOnce:
 
     def test_averaging_effect(self):
         """Test that smoothing averages gradients."""
-        from autoflatten.flatten.energy import smooth_gradient_once
+        from autoflatten.backend.pyflatten.energy import smooth_gradient_once
 
         # 3 vertices in a line: 0 -- 1 -- 2
         grad = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
@@ -1331,7 +1336,7 @@ class TestBuildMeshGraph:
 
     def test_csr_matrix_construction(self, simple_quad_mesh):
         """Test sparse matrix construction."""
-        from autoflatten.flatten.distance import build_mesh_graph
+        from autoflatten.distance import build_mesh_graph
 
         vertices, faces = simple_quad_mesh
         graph = build_mesh_graph(vertices, faces)
@@ -1344,7 +1349,7 @@ class TestBuildMeshGraph:
 
     def test_edge_weights_from_geometry(self):
         """Test that edge weights match geometric distances."""
-        from autoflatten.flatten.distance import build_mesh_graph
+        from autoflatten.distance import build_mesh_graph
 
         # Right triangle with known edge lengths
         vertices = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 4.0, 0.0]])
@@ -1375,7 +1380,7 @@ class TestGetKRing:
 
         Faces: [0,1,2] and [1,3,2]
         """
-        from autoflatten.flatten.distance import get_k_ring
+        from autoflatten.distance import get_k_ring
 
         vertices, faces = simple_quad_mesh
         k_rings = get_k_ring(faces, len(vertices), k=1)
@@ -1408,7 +1413,7 @@ class TestGetKRing:
 
     def test_2_ring_includes_more_vertices(self, triangle_strip_mesh):
         """Test that 2-ring includes more vertices than 1-ring."""
-        from autoflatten.flatten.distance import get_k_ring
+        from autoflatten.distance import get_k_ring
 
         vertices, faces = triangle_strip_mesh
 
@@ -1425,7 +1430,7 @@ class TestSelectAngularSamples:
 
     def test_returns_all_if_fewer_than_n_samples(self):
         """Test that all points are returned if fewer than n_samples."""
-        from autoflatten.flatten.distance import select_angular_samples
+        from autoflatten.distance import select_angular_samples
 
         angles = np.array([0.0, np.pi / 2, np.pi])
         selected = select_angular_samples(angles, n_samples=8)
@@ -1435,7 +1440,7 @@ class TestSelectAngularSamples:
 
     def test_uniform_sampling(self):
         """Test angular sampling with uniform distribution."""
-        from autoflatten.flatten.distance import select_angular_samples
+        from autoflatten.distance import select_angular_samples
 
         # 16 uniformly distributed angles
         angles = np.linspace(0, 2 * np.pi, 16, endpoint=False)
@@ -1456,7 +1461,7 @@ class TestSelectAngularSamples:
 
     def test_empty_input(self):
         """Test with empty input returns empty array of correct type."""
-        from autoflatten.flatten.distance import select_angular_samples
+        from autoflatten.distance import select_angular_samples
 
         angles = np.array([])
         selected = select_angular_samples(angles, n_samples=8)
@@ -1471,7 +1476,7 @@ class TestAngularKernelParity:
     """The parallel Numba k-ring kernel must match the NumPy/serial path bit-for-bit."""
 
     def test_njit_sampler_matches_numpy(self):
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             _select_angular_samples_njit,
             select_angular_samples,
         )
@@ -1512,7 +1517,7 @@ class TestAngularKernelParity:
         meaningful guarantee is that the parallel kernel reproduces the original numba
         production path (``get_rings_by_level_fast`` + serial sampling) bit-for-bit.
         """
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             GRAPH_DISTANCE_CORRECTION,
             _limited_dijkstra_numba,
             build_mesh_graph,
@@ -1564,7 +1569,7 @@ class TestThreadConfig:
 
     def test_set_get_num_threads(self):
         """Test setting and getting thread count."""
-        from autoflatten.flatten.distance import set_num_threads, get_num_threads
+        from autoflatten.distance import set_num_threads, get_num_threads
 
         original = get_num_threads()
 
@@ -1586,7 +1591,7 @@ class TestValidateTopology:
 
     def test_valid_disk_topology(self, simple_quad_mesh):
         """Test that a quad mesh has valid disk topology (Euler characteristic 1)."""
-        from autoflatten.flatten.algorithm import validate_topology
+        from autoflatten.mesh import validate_topology
 
         vertices, faces = simple_quad_mesh
 
@@ -1596,7 +1601,7 @@ class TestValidateTopology:
 
     def test_single_triangle_is_valid(self):
         """Test that a single triangle is valid (Euler characteristic 1)."""
-        from autoflatten.flatten.algorithm import validate_topology
+        from autoflatten.mesh import validate_topology
 
         vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0]])
         faces = np.array([[0, 1, 2]])
@@ -1616,7 +1621,7 @@ class TestComputeAreaEnergyFsV6:
 
     def test_low_energy_on_positive_areas(self):
         """Test that positive areas give low energy."""
-        from autoflatten.flatten.energy import compute_area_energy_fs_v6
+        from autoflatten.backend.pyflatten.energy import compute_area_energy_fs_v6
 
         # CCW triangles (positive areas)
         uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
@@ -1629,7 +1634,7 @@ class TestComputeAreaEnergyFsV6:
 
     def test_high_energy_on_negative_areas(self):
         """Test that negative (flipped) areas give high energy."""
-        from autoflatten.flatten.energy import compute_area_energy_fs_v6
+        from autoflatten.backend.pyflatten.energy import compute_area_energy_fs_v6
 
         # CW triangle (negative area)
         uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
@@ -1643,7 +1648,7 @@ class TestComputeAreaEnergyFsV6:
 
     def test_linear_penalty_for_very_negative_areas(self):
         """Test that log-softplus gives linear penalty for large negative areas."""
-        from autoflatten.flatten.energy import compute_area_energy_fs_v6
+        from autoflatten.backend.pyflatten.energy import compute_area_energy_fs_v6
 
         # Large negative area (scaled up triangle, flipped)
         uv_small = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
@@ -1667,7 +1672,7 @@ class TestGetRingsByLevel:
 
     def test_rings_separated_by_level(self, simple_quad_mesh):
         """Test that rings are correctly separated by level."""
-        from autoflatten.flatten.distance import get_rings_by_level
+        from autoflatten.distance import get_rings_by_level
 
         vertices, faces = simple_quad_mesh
         n_vertices = len(vertices)
@@ -1681,7 +1686,7 @@ class TestGetRingsByLevel:
 
     def test_1_ring_contains_direct_neighbors(self, simple_quad_mesh):
         """Test that level 0 (1-ring) contains only direct neighbors."""
-        from autoflatten.flatten.distance import get_rings_by_level
+        from autoflatten.distance import get_rings_by_level
         import igl
 
         vertices, faces = simple_quad_mesh
@@ -1699,7 +1704,7 @@ class TestGetRingsByLevel:
 
     def test_2_ring_excludes_1_ring_vertices(self, triangle_strip_mesh):
         """Test that level 1 (2-ring) doesn't include 1-ring vertices."""
-        from autoflatten.flatten.distance import get_rings_by_level
+        from autoflatten.distance import get_rings_by_level
 
         vertices, faces = triangle_strip_mesh
         n_vertices = len(vertices)
@@ -1714,7 +1719,7 @@ class TestGetRingsByLevel:
 
     def test_fast_version_matches_slow(self, simple_quad_mesh):
         """Test that Numba-accelerated version matches pure Python."""
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             get_rings_by_level,
             get_rings_by_level_fast,
         )
@@ -1737,7 +1742,7 @@ class TestProjectToTangentPlane:
 
     def test_projects_to_2d(self):
         """Test that projection produces correct 2D coordinates."""
-        from autoflatten.flatten.distance import project_to_tangent_plane
+        from autoflatten.distance import project_to_tangent_plane
 
         center = np.array([0.0, 0.0, 0.0])
         normal = np.array([0.0, 0.0, 1.0])  # z-axis normal
@@ -1760,7 +1765,7 @@ class TestProjectToTangentPlane:
 
     def test_preserves_distances_on_plane(self):
         """Test that distances are approximately preserved for coplanar points."""
-        from autoflatten.flatten.distance import project_to_tangent_plane
+        from autoflatten.distance import project_to_tangent_plane
 
         center = np.array([0.0, 0.0, 0.0])
         normal = np.array([0.0, 0.0, 1.0])
@@ -1778,7 +1783,7 @@ class TestProjectToTangentPlane:
 
     def test_handles_different_normal_orientations(self):
         """Test projection with normals in different directions."""
-        from autoflatten.flatten.distance import project_to_tangent_plane
+        from autoflatten.distance import project_to_tangent_plane
 
         center = np.array([0.0, 0.0, 0.0])
         neighbors = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
@@ -1795,7 +1800,7 @@ class TestProjectToTangentPlane:
 
     def test_single_neighbor(self):
         """Test with a single neighbor."""
-        from autoflatten.flatten.distance import project_to_tangent_plane
+        from autoflatten.distance import project_to_tangent_plane
 
         center = np.array([0.0, 0.0, 0.0])
         normal = np.array([0.0, 0.0, 1.0])
@@ -1812,7 +1817,7 @@ class TestComputeVertexNormals:
 
     def test_unit_normals(self, simple_quad_mesh):
         """Test that vertex normals are unit vectors."""
-        from autoflatten.flatten.distance import compute_vertex_normals
+        from autoflatten.distance import compute_vertex_normals
 
         vertices, faces = simple_quad_mesh
 
@@ -1823,7 +1828,7 @@ class TestComputeVertexNormals:
 
     def test_flat_surface_has_uniform_normals(self, simple_quad_mesh):
         """Test that a flat surface has uniform normals."""
-        from autoflatten.flatten.distance import compute_vertex_normals
+        from autoflatten.distance import compute_vertex_normals
 
         vertices, faces = simple_quad_mesh
 
@@ -1846,7 +1851,7 @@ class TestLimitedDijkstra:
 
     def test_computes_correct_distances(self, simple_quad_mesh):
         """Test that Dijkstra computes correct shortest path distances."""
-        from autoflatten.flatten.distance import _limited_dijkstra, build_mesh_graph
+        from autoflatten.distance import _limited_dijkstra, build_mesh_graph
 
         vertices, faces = simple_quad_mesh
         graph = build_mesh_graph(vertices, faces)
@@ -1868,7 +1873,7 @@ class TestLimitedDijkstra:
 
     def test_empty_k_ring_returns_empty(self, simple_quad_mesh):
         """Test that empty k_ring returns empty array."""
-        from autoflatten.flatten.distance import _limited_dijkstra, build_mesh_graph
+        from autoflatten.distance import _limited_dijkstra, build_mesh_graph
 
         vertices, faces = simple_quad_mesh
         graph = build_mesh_graph(vertices, faces)
@@ -1886,7 +1891,7 @@ class TestLimitedDijkstra:
         The correction factor divides the raw graph distance: result = dist / correction.
         This is used to convert graph distances to geodesic estimates.
         """
-        from autoflatten.flatten.distance import _limited_dijkstra, build_mesh_graph
+        from autoflatten.distance import _limited_dijkstra, build_mesh_graph
 
         vertices, faces = simple_quad_mesh
         graph = build_mesh_graph(vertices, faces)
@@ -1919,7 +1924,7 @@ class TestInvalidInputHandling:
         Empty input is invalid because max() fails on empty sequence.
         This is expected behavior - the algorithm needs at least one vertex.
         """
-        from autoflatten.flatten.energy import prepare_metric_data
+        from autoflatten.backend.pyflatten.energy import prepare_metric_data
 
         k_rings = []
         target_distances = []
@@ -1932,7 +1937,7 @@ class TestInvalidInputHandling:
 
     def test_build_mesh_graph_single_triangle(self):
         """Test building graph from single triangle mesh."""
-        from autoflatten.flatten.distance import build_mesh_graph
+        from autoflatten.distance import build_mesh_graph
 
         vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0]])
         faces = np.array([[0, 1, 2]])
@@ -1957,7 +1962,7 @@ class TestInvalidInputHandling:
 
     def test_get_vertices_with_negative_area_empty_faces(self):
         """Test negative area detection with empty faces array."""
-        from autoflatten.flatten.energy import get_vertices_with_negative_area
+        from autoflatten.backend.pyflatten.energy import get_vertices_with_negative_area
 
         uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
         faces = jnp.array([]).reshape(0, 3).astype(jnp.int32)
@@ -1997,7 +2002,7 @@ class TestFlippedTriangleMesh:
 
     def test_negative_area_detection(self, mesh_with_flipped_triangle):
         """Test that get_vertices_with_negative_area detects flipped triangle."""
-        from autoflatten.flatten.energy import get_vertices_with_negative_area
+        from autoflatten.backend.pyflatten.energy import get_vertices_with_negative_area
 
         vertices, faces = mesh_with_flipped_triangle
         # Use XY coordinates as UV
@@ -2031,7 +2036,7 @@ class TestFlippedTriangleMesh:
         self, mesh_with_flipped_triangle, simple_quad_mesh
     ):
         """Test that area energy is higher for mesh with flipped triangle."""
-        from autoflatten.flatten.energy import compute_area_energy_fs_v6
+        from autoflatten.backend.pyflatten.energy import compute_area_energy_fs_v6
 
         # Good mesh (no flips)
         vertices_good, faces_good = simple_quad_mesh
@@ -2053,7 +2058,7 @@ class TestFlippedTriangleMesh:
 
     def test_build_mesh_graph_with_flip(self, mesh_with_flipped_triangle):
         """Test that build_mesh_graph works correctly regardless of winding."""
-        from autoflatten.flatten.distance import build_mesh_graph
+        from autoflatten.distance import build_mesh_graph
 
         vertices, faces = mesh_with_flipped_triangle
         graph = build_mesh_graph(vertices, faces)
@@ -2086,7 +2091,7 @@ class TestIsolatedVertexMesh:
         that appear in faces. For meshes with isolated vertices, only query
         k-rings for connected vertices (indices 0 to n_faces_vertices-1).
         """
-        from autoflatten.flatten.distance import get_k_ring
+        from autoflatten.distance import get_k_ring
 
         vertices, faces = mesh_with_isolated_vertex
         # Only get k-rings for vertices that appear in faces (0, 1, 2)
@@ -2100,7 +2105,7 @@ class TestIsolatedVertexMesh:
 
     def test_build_mesh_graph_isolated_vertex(self, mesh_with_isolated_vertex):
         """Test that build_mesh_graph handles isolated vertices correctly."""
-        from autoflatten.flatten.distance import build_mesh_graph
+        from autoflatten.distance import build_mesh_graph
 
         vertices, faces = mesh_with_isolated_vertex
         graph = build_mesh_graph(vertices, faces)
@@ -2119,7 +2124,7 @@ class TestIsolatedVertexMesh:
 
     def test_prepare_smoothing_data_isolated_vertex(self, mesh_with_isolated_vertex):
         """Test that prepare_smoothing_data handles isolated vertices."""
-        from autoflatten.flatten.energy import prepare_smoothing_data
+        from autoflatten.backend.pyflatten.energy import prepare_smoothing_data
 
         vertices, faces = mesh_with_isolated_vertex
 
@@ -2139,7 +2144,7 @@ class TestIsolatedVertexMesh:
         self, mesh_with_isolated_vertex
     ):
         """Test that negative area detection ignores isolated vertices."""
-        from autoflatten.flatten.energy import get_vertices_with_negative_area
+        from autoflatten.backend.pyflatten.energy import get_vertices_with_negative_area
 
         vertices, faces = mesh_with_isolated_vertex
         uv = jnp.array(vertices[:, :2])
@@ -2191,7 +2196,7 @@ class TestPerfFidelityAdditions:
 
     def test_numba_kernel_matches_pure_python(self):
         """Non-angular k-ring distance kernel (numba heap) == pure-Python reference."""
-        from autoflatten.flatten.distance import compute_kring_geodesic_distances
+        from autoflatten.distance import compute_kring_geodesic_distances
 
         verts, faces = _grid_patch(8)
         nb_n, nb_d = compute_kring_geodesic_distances(verts, faces, k=3, use_numba=True)
@@ -2208,7 +2213,7 @@ class TestPerfFidelityAdditions:
 
     def test_distance_optimal_scale_recovers_known_scale(self):
         """Optimal scale ~1 when the flat map is already isometric; larger when shrunk."""
-        from autoflatten.flatten.distance import distance_optimal_scale
+        from autoflatten.distance import distance_optimal_scale
 
         verts, faces = _grid_patch(10)
         uv = verts[:, :2].copy()  # flat map isometric to the (planar) patch
@@ -2220,7 +2225,7 @@ class TestPerfFidelityAdditions:
 
     def test_distance_optimal_scale_degenerate_returns_one(self):
         """Empty patch returns a safe 1.0 (no crash)."""
-        from autoflatten.flatten.distance import distance_optimal_scale
+        from autoflatten.distance import distance_optimal_scale
 
         s = distance_optimal_scale(
             np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 2))
@@ -2229,7 +2234,7 @@ class TestPerfFidelityAdditions:
 
     def test_align_orientation_is_isometry(self):
         """Alignment is a pure rotation/reflection: recenters, preserves pairwise distances."""
-        from autoflatten.flatten.algorithm import align_to_freesurfer_orientation
+        from autoflatten.mesh import align_to_freesurfer_orientation
 
         verts, faces = _grid_patch(8)
         rot = np.array([[0.6, -0.8], [0.8, 0.6]])
@@ -2248,7 +2253,7 @@ class TestPerfFidelityAdditions:
         """The minority-sign (flipped) triangle count is invariant under alignment --
         this is why run() measures the final flip count before the (possibly reflecting)
         alignment, so a flip-free map is never reported as fully flipped."""
-        from autoflatten.flatten.algorithm import align_to_freesurfer_orientation
+        from autoflatten.mesh import align_to_freesurfer_orientation
 
         verts, faces = _grid_patch(6)
         uv = verts[:, :2].copy()
@@ -2320,7 +2325,7 @@ class TestFlipfreeInit:
     """Tests for ``autoflatten.flatten.init.flipfree_init`` / ``scale_to_area``."""
 
     def test_tutte_init_is_flip_free(self):
-        from autoflatten.flatten.init import flipfree_init
+        from autoflatten.backend.pyflatten.init import flipfree_init
 
         vertices, faces = _disk_mesh()
         uv = flipfree_init(vertices, faces, method="tutte")
@@ -2329,7 +2334,7 @@ class TestFlipfreeInit:
         assert np.all(areas > 0) or np.all(areas < 0)
 
     def test_scale_to_area_matches_target(self):
-        from autoflatten.flatten.init import scale_to_area
+        from autoflatten.mesh import scale_to_area
 
         uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=float)  # area 1
         faces = np.array([[0, 1, 2], [0, 2, 3]])
@@ -2337,7 +2342,7 @@ class TestFlipfreeInit:
         assert np.abs(_signed_areas(scaled, faces)).sum() == pytest.approx(9.0)
 
     def test_unknown_method_raises(self):
-        from autoflatten.flatten.init import flipfree_init
+        from autoflatten.backend.pyflatten.init import flipfree_init
 
         vertices, faces = _disk_mesh()
         with pytest.raises(ValueError, match="Unknown init method"):
@@ -2345,7 +2350,7 @@ class TestFlipfreeInit:
 
     def test_no_boundary_loop_raises(self):
         """A closed mesh (no boundary loop) is not a disk and cannot be Tutte-mapped."""
-        from autoflatten.flatten.init import flipfree_init
+        from autoflatten.backend.pyflatten.init import flipfree_init
 
         # Tetrahedron: a closed surface, so igl.boundary_loop returns empty.
         vertices = np.array(
@@ -2360,8 +2365,11 @@ class TestSurfaceFlattenerInitialProjectionDispatch:
     """Tests for ``SurfaceFlattener.initial_projection`` dispatch on ``init_method``."""
 
     def _flattener_with_disk(self, init_method):
-        from autoflatten.flatten import SurfaceFlattener, FlattenConfig
-        from autoflatten.flatten.energy import compute_3d_surface_area
+        from autoflatten.backend.pyflatten import (
+            SurfaceFlattener,
+            PyflattenConfig as FlattenConfig,
+        )
+        from autoflatten.backend.pyflatten.energy import compute_3d_surface_area
 
         config = FlattenConfig(verbose=False, init_method=init_method)
         flattener = SurfaceFlattener(config)
@@ -2393,7 +2401,10 @@ class TestSurfaceFlattenerInitialProjectionDispatch:
             flattener.initial_projection()
 
     def test_raises_runtime_error_when_orig_area_missing(self):
-        from autoflatten.flatten import SurfaceFlattener, FlattenConfig
+        from autoflatten.backend.pyflatten import (
+            SurfaceFlattener,
+            PyflattenConfig as FlattenConfig,
+        )
 
         config = FlattenConfig(verbose=False, init_method="tutte")
         flattener = SurfaceFlattener(config)
@@ -2409,7 +2420,7 @@ class TestChunkedKRingParity:
     """Parity tests for chunked Numba k-ring kernels and padded outputs."""
 
     def test_get_rings_by_level_numba_chunk_parity(self):
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             _build_adj_csr,
             _get_rings_by_level_numba,
             get_rings_by_level,
@@ -2433,11 +2444,11 @@ class TestChunkedKRingParity:
                     np.testing.assert_array_equal(got, py_rings[v][lvl])
 
     def test_return_padded_matches_prepare_metric_data(self):
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             compute_kring_geodesic_distances,
             compute_kring_geodesic_distances_angular,
         )
-        from autoflatten.flatten.energy import prepare_metric_data
+        from autoflatten.backend.pyflatten.energy import prepare_metric_data
 
         verts, faces = _grid_patch(8)
 
@@ -2480,8 +2491,8 @@ class TestUndirectedMetricEdgesParity:
 
     def test_energy_grad_and_error_parity(self):
         import jax
-        from autoflatten.flatten.algorithm import _compute_distance_error_jit
-        from autoflatten.flatten.energy import (
+        from autoflatten.backend.pyflatten.solver import _compute_distance_error_jit
+        from autoflatten.backend.pyflatten.energy import (
             compute_metric_energy,
             prepare_undirected_metric_edges,
         )
@@ -2555,7 +2566,7 @@ class TestUndirectedMetricEdgesParity:
         assert pct_und == pytest.approx(pct_pad, rel=1e-5, abs=1e-5)
 
     def test_empty_mask_returns_empty_edges(self):
-        from autoflatten.flatten.energy import prepare_undirected_metric_edges
+        from autoflatten.backend.pyflatten.energy import prepare_undirected_metric_edges
 
         neighbors = np.zeros((4, 2), dtype=np.int32)
         targets = np.zeros((4, 2), dtype=np.float32)
@@ -2571,7 +2582,7 @@ class TestCompactGradientSmoothingParity:
     """Parity tests for compact-adjacency gradient smoothing with overflow."""
 
     def test_compact_matches_padded_across_iters(self):
-        from autoflatten.flatten.energy import (
+        from autoflatten.backend.pyflatten.energy import (
             prepare_compact_smoothing_data,
             prepare_smoothing_data,
             smooth_gradient,
@@ -2612,7 +2623,7 @@ class TestOptimalScaleGridParity:
     """Parity tests for exact O(N) _optimal_scale_grid & distance_optimal_scale."""
 
     def test_optimal_scale_grid_matches_bruteforce(self):
-        from autoflatten.flatten.distance import _optimal_scale_grid
+        from autoflatten.distance import _optimal_scale_grid
 
         rng = np.random.default_rng(123)
         scales = np.linspace(0.85, 1.20, 71)
@@ -2626,7 +2637,7 @@ class TestOptimalScaleGridParity:
 
     def test_distance_optimal_scale_matches_bruteforce_and_shrink_ratio(self):
         import igl
-        from autoflatten.flatten.distance import distance_optimal_scale
+        from autoflatten.distance import distance_optimal_scale
 
         verts, faces = _disk_mesh(24)
         uv = verts[:, :2].copy()
@@ -2666,7 +2677,7 @@ class TestVectorizedPatchIO:
     """Round-trip and edge-case tests for vectorized read_patch/write_patch."""
 
     def test_roundtrip_mixed_border_none_list_empty_and_uint32(self, tmp_path):
-        from autoflatten.freesurfer import read_patch, write_patch
+        from autoflatten.io import read_patch, write_patch
 
         verts_np = np.array(
             [
@@ -2721,11 +2732,11 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
     """Coverage & parity tests for fused optimizer loops, E2E SurfaceFlattener, and fallbacks."""
 
     def test_return_padded_pure_python_fallback(self):
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             compute_kring_geodesic_distances,
             compute_kring_geodesic_distances_angular,
         )
-        from autoflatten.flatten.energy import prepare_metric_data
+        from autoflatten.backend.pyflatten.energy import prepare_metric_data
 
         verts, faces = _grid_patch(5)
 
@@ -2763,7 +2774,7 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
         )
 
     def test_empty_faces_guards(self):
-        from autoflatten.flatten.energy import (
+        from autoflatten.backend.pyflatten.energy import (
             prepare_compact_smoothing_data,
             prepare_smoothing_data,
         )
@@ -2785,10 +2796,10 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
         np.testing.assert_array_equal(cc, np.ones(4, dtype=np.float32))
 
     def _prepare_grid_opt_inputs(self, n=5):
-        from autoflatten.flatten.distance import (
+        from autoflatten.distance import (
             compute_kring_geodesic_distances_angular,
         )
-        from autoflatten.flatten.energy import prepare_smoothing_data
+        from autoflatten.backend.pyflatten.energy import prepare_smoothing_data
 
         verts, faces = _grid_patch(n)
         nb, tgt, msk, tot = compute_kring_geodesic_distances_angular(
@@ -2809,7 +2820,7 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
         )
 
     def test_run_smoothed_optimization_single_vs_multi_step_parity(self):
-        from autoflatten.flatten.algorithm import run_smoothed_optimization
+        from autoflatten.backend.pyflatten.solver import run_smoothed_optimization
 
         (
             verts,
@@ -2905,7 +2916,7 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
         np.testing.assert_allclose(uv_multi_zero_print, uv_step, rtol=1e-5, atol=1e-5)
 
     def test_remove_negative_area_single_vs_multi_step_parity(self):
-        from autoflatten.flatten.algorithm import (
+        from autoflatten.backend.pyflatten.solver import (
             make_energy_functions,
             remove_negative_area,
         )
@@ -3043,8 +3054,11 @@ class TestFusedOptimizerAndSurfaceFlattenerEndToEnd:
 
     def test_surface_flattener_end_to_end_pipeline(self, tmp_path):
         import nibabel as nib
-        from autoflatten.flatten import FlattenConfig, SurfaceFlattener
-        from autoflatten.freesurfer import create_patch_file, read_patch
+        from autoflatten.backend.pyflatten import (
+            PyflattenConfig as FlattenConfig,
+            SurfaceFlattener,
+        )
+        from autoflatten.io import create_patch_file, read_patch
 
         verts, faces = _grid_patch(6)
         surf_path = tmp_path / "lh.fiducial"
@@ -3103,8 +3117,8 @@ class TestCoarseToFine:
     """Tests for coarse-to-fine configuration, prolongation, and fallback."""
 
     def test_config_roundtrip_and_presets(self):
-        cfg_d = FlattenConfig.coarse_to_fine_default(verbose=False)
-        assert cfg_d.coarse_to_fine.enabled is True
+        cfg_d = PyflattenC2FConfig.from_preset("default", verbose=False)
+        assert cfg_d.coarse.target_faces == 16000
         assert cfg_d.kring.n_neighbors_per_ring == 12
         assert cfg_d.line_search.n_coarse_steps == 15
         assert cfg_d.distance_optimal_scale.n_sources == 200
@@ -3118,8 +3132,7 @@ class TestCoarseToFine:
         ]
         assert [p.name for p in cfg_d.phases] == ["epoch_2", "epoch_3"]
 
-        cfg_f = FlattenConfig.coarse_to_fine_fast(verbose=False)
-        assert cfg_f.coarse_to_fine.enabled is True
+        cfg_f = PyflattenC2FConfig.from_preset("fast", verbose=False)
         assert cfg_f.kring.n_neighbors_per_ring == 6
         assert cfg_f.line_search.n_coarse_steps == 7
         assert cfg_f.distance_optimal_scale.n_sources == 80
@@ -3133,25 +3146,23 @@ class TestCoarseToFine:
         ]
         assert [p.name for p in cfg_f.phases] == ["epoch_3"]
 
-        # Overriding preset fields via kwargs should not raise duplicate-kwarg TypeError
-        cfg_ov = FlattenConfig.coarse_to_fine_default(
+        cfg_ov = PyflattenC2FConfig.from_preset(
+            "default",
             kring=KRingConfig(k_ring=5, n_neighbors_per_ring=8),
             verbose=False,
         )
         assert cfg_ov.kring.k_ring == 5
         assert cfg_ov.kring.n_neighbors_per_ring == 8
 
-        reloaded = FlattenConfig.from_json(cfg_d.to_json())
-        assert reloaded.coarse_to_fine == cfg_d.coarse_to_fine
+        reloaded = PyflattenC2FConfig.from_json(cfg_d.to_json())
+        assert reloaded.coarse == cfg_d.coarse
         assert reloaded.distance_optimal_scale == cfg_d.distance_optimal_scale
 
-        # Older JSON without coarse_to_fine or with None sub-configs loads cleanly
         old_dict = cfg_d.to_dict()
-        del old_dict["coarse_to_fine"]
+        del old_dict["coarse"]
         old_dict["distance_optimal_scale"] = None
         old_dict["print_every"] = None
-        legacy = FlattenConfig.from_dict(old_dict)
-        assert legacy.coarse_to_fine.enabled is False
+        legacy = PyflattenC2FConfig.from_dict(old_dict)
         assert legacy.distance_optimal_scale.enabled is True
         assert legacy.print_every == 100
 
@@ -3159,7 +3170,7 @@ class TestCoarseToFine:
         # Small mesh falls back cleanly to flipfree_init
         verts_s, faces_s = _grid_patch(6)
         area_s = compute_3d_surface_area(verts_s, faces_s)
-        c2f_small = CoarseToFineConfig(enabled=True, target_faces=100)
+        c2f_small = CoarseToFineConfig(target_faces=100)
         uv_s, used_s = coarse_to_fine_init(verts_s, verts_s, faces_s, area_s, c2f_small)
         assert used_s is False
         assert uv_s.shape == (len(verts_s), 2)
@@ -3169,7 +3180,6 @@ class TestCoarseToFine:
         verts_l, faces_l = _grid_patch(15)
         area_l = compute_3d_surface_area(verts_l, faces_l)
         c2f_run = CoarseToFineConfig(
-            enabled=True,
             target_faces=100,
             coarse_k_ring=2,
             coarse_n_neighbors_per_ring=4,
@@ -3223,7 +3233,7 @@ class TestCoarseToFine:
         np.testing.assert_allclose(scale_to_area(uv_raw, faces_s, float("nan")), uv_raw)
 
         # distance_optimal_scale guards degenerate meshes (<2 verts or empty faces)
-        from autoflatten.flatten.distance import distance_optimal_scale
+        from autoflatten.distance import distance_optimal_scale
 
         assert (
             distance_optimal_scale(
@@ -3234,8 +3244,8 @@ class TestCoarseToFine:
 
     def test_surface_flattener_coarse_to_fine_fallback_preserves_disabled_phases(self):
         import nibabel as nib
-        from autoflatten.flatten import FlattenConfig, SurfaceFlattener
-        from autoflatten.freesurfer import create_patch_file
+        from autoflatten.backend.pyflatten import SurfaceFlattener
+        from autoflatten.io import create_patch_file
 
         verts, faces = _grid_patch(6)
         with tempfile.TemporaryDirectory() as td:
@@ -3244,8 +3254,10 @@ class TestCoarseToFine:
             nib.freesurfer.write_geometry(surf_path, verts, faces.astype(np.int32))
             create_patch_file(patch_path, verts, faces, {"mwall": [0]})
 
-            cfg = FlattenConfig.coarse_to_fine_default(verbose=True, print_every=None)
-            cfg.coarse_to_fine.target_faces = 1000  # triggers small-mesh fallback
+            cfg = PyflattenC2FConfig.from_preset(
+                "default", verbose=True, print_every=None
+            )
+            cfg.coarse.target_faces = 1000  # triggers small-mesh fallback
             cfg.phases[0].enabled = False  # disable epoch_2
             cfg.final_negative_area_removal.enabled = False
             cfg.spring_smoothing.enabled = False
@@ -3261,14 +3273,16 @@ class TestCoarseToFine:
 
             with (
                 pytest.warns(RuntimeWarning, match="fell back"),
-                mock.patch("autoflatten.flatten.algorithm._default_phases") as dp,
+                mock.patch(
+                    "autoflatten.backend.pyflatten_c2f.solver._default_phases"
+                ) as dp,
             ):
                 dp.return_value = [
                     PhaseConfig("epoch_1", 1.0, 0.1, [1024, 0], iters_per_level=2),
                     PhaseConfig("epoch_2", 1.0, 1.0, [1024, 0], iters_per_level=2),
                     PhaseConfig("epoch_3", 0.1, 1.0, [1024, 0], iters_per_level=2),
                 ]
-                uv = fl.run()
+                uv = run_c2f_flattener(fl, cfg)
                 # epoch_2 must remain disabled despite fallback replacing phases
                 assert dp.return_value[1].enabled is False
                 assert dp.return_value[0].enabled is True
@@ -3284,7 +3298,7 @@ class TestHotspotSuppressionAdditions:
         assert cfg.metric_length_power == 0.0
         assert cfg.stretch_stiffening == 4.0
 
-        cfg_c2f = FlattenConfig.coarse_to_fine_default()
+        cfg_c2f = PyflattenC2FConfig.from_preset("default")
         assert cfg_c2f.boundary_degree_balance is True
         assert cfg_c2f.metric_length_power == 0.0
         assert cfg_c2f.stretch_stiffening == 4.0
@@ -3311,8 +3325,8 @@ class TestHotspotSuppressionAdditions:
         assert legacy.stretch_stiffening == 4.0
 
     def test_prepare_undirected_edges_degree_balance_and_length_power(self):
-        from autoflatten.flatten.distance import compute_kring_geodesic_distances
-        from autoflatten.flatten.energy import (
+        from autoflatten.distance import compute_kring_geodesic_distances
+        from autoflatten.backend.pyflatten.energy import (
             prepare_metric_data,
             prepare_undirected_metric_edges,
         )
@@ -3361,9 +3375,9 @@ class TestHotspotSuppressionAdditions:
 
     def test_one_sided_stretch_stiffening_energy_grad_and_step_parity(self):
         import jax
-        from autoflatten.flatten.algorithm import run_smoothed_optimization
-        from autoflatten.flatten.distance import compute_kring_geodesic_distances
-        from autoflatten.flatten.energy import (
+        from autoflatten.backend.pyflatten.solver import run_smoothed_optimization
+        from autoflatten.distance import compute_kring_geodesic_distances
+        from autoflatten.backend.pyflatten.energy import (
             compute_undirected_metric_energy,
             prepare_metric_data,
             prepare_undirected_metric_edges,
@@ -3403,8 +3417,8 @@ class TestHotspotSuppressionAdditions:
         assert float(jnp.linalg.norm(g_s4)) > float(jnp.linalg.norm(g_s0)) * 1.5
 
         # Single-step vs multi-step parity inside _FusedOptimizerBundle with b=4.0 + TopDeg
-        from autoflatten.flatten.algorithm import _FusedOptimizerBundle
-        from autoflatten.flatten.energy import (
+        from autoflatten.backend.pyflatten.solver import _FusedOptimizerBundle
+        from autoflatten.backend.pyflatten.energy import (
             prepare_compact_smoothing_data,
             prepare_smoothing_data,
         )

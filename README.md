@@ -19,7 +19,8 @@
 
 - **Automatic cut mapping** from a template to individual subjects
 - **Interactive web editor** (`autoflatten edit`) to inspect flatmaps, drag-edit cuts in real time, overlay FreeSurfer parcellations (`aparc`), and author custom regional patches (e.g., ATL, VTC)
-- **Three flattening backends**: JAX-accelerated `pyflatten` (default), multiscale second-order `riga` (pure CPU, no JAX required), or FreeSurfer's `mris_flatten`
+- **Four flattening backends**: JAX-accelerated `pyflatten` (default), coarse-to-fine `pyflatten_c2f`, multiscale second-order `riga` (pure CPU, no JAX required), or FreeSurfer's `mris_flatten`
+- **Standardized metrics sidecars**: Every flattening run saves `<stem>.metrics.tsv` and `<stem>.metrics.json` alongside `.flat.patch.3d` for easy multi-subject aggregation
 - **Visualization** with area distortion metrics
 - **Animation** of the flattening process — capture snapshots and render videos
 
@@ -31,6 +32,10 @@ pip install autoflatten
 
 # Run automatic flattening on a FreeSurfer subject
 autoflatten /path/to/subjects/sub-01
+
+# Run with another backend, preset, or parameter override
+autoflatten /path/to/subjects/sub-01 --backend riga --preset fast
+autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f --set coarse.target_faces=8000
 
 # Launch the interactive editor to inspect or refine cuts in your browser
 autoflatten edit /path/to/subjects/sub-01
@@ -54,7 +59,8 @@ autoflatten edit /path/to/subjects/sub-01 --parcellation aparc
 - **Full-resolution flattening**: Click **Flatten & Export Full-Res (.flat.patch.3d)** to flatten the native full-resolution surface directly in the editor with RIGA (~6–10 s/hemisphere, 0 flips) and save `surf/{hemi}.autoflatten[.region][.<suffix>].flat.patch.3d` + `.patch.3d`, or click **Export .patch.3d** to save only `surf/{hemi}.autoflatten[.region][.<suffix>].patch.3d` for offline flattening with `autoflatten flatten`:
 
 ```bash
-autoflatten flatten /path/to/subjects/sub-01/surf/lh.autoflatten.patch.3d
+# Flatten with a specific backend or preset (writes .flat.patch.3d and .metrics.tsv/.json)
+autoflatten flatten /path/to/subjects/sub-01/surf/lh.autoflatten.patch.3d --backend riga --preset fast
 ```
 
 ## Documentation

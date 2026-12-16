@@ -9,17 +9,19 @@ import tempfile
 import numpy as np
 import pytest
 
-import autoflatten.freesurfer as fs
-from autoflatten.freesurfer import (
+import autoflatten.backend.freesurfer.solver as fs
+from autoflatten.backend.freesurfer import (
+    is_freesurfer_available,
+    run_mris_flatten,
+)
+from autoflatten.io import (
     DESIKAN_KILLIANY_LUT,
     create_label_file,
     create_patch_file,
     create_patch_from_keep,
-    is_freesurfer_available,
     read_freesurfer_annot,
     read_freesurfer_label,
     read_freesurfer_lut,
-    run_mris_flatten,
 )
 
 # Mark tests to skip if FreeSurfer is not available
@@ -292,7 +294,7 @@ def test_write_patch_uint32_indices():
     This test verifies that write_patch correctly handles original_indices
     arrays with uint32 dtype without unsigned integer overflow.
     """
-    from autoflatten.freesurfer import write_patch, read_patch
+    from autoflatten.io import write_patch, read_patch
 
     # Create test data with uint32 indices (the problematic dtype)
     n_vertices = 50
@@ -334,7 +336,7 @@ def test_patch_follows_freesurfer_convention():
     This test ensures we don't regress to the inverted convention.
     """
     import struct
-    from autoflatten.freesurfer import write_patch
+    from autoflatten.io import write_patch
 
     n_vertices = 10
     vertices = np.random.rand(n_vertices, 3).astype(np.float32)
@@ -428,7 +430,7 @@ def test_create_label_file(monkeypatch):
         return coords, polys
 
     # Apply the monkeypatch
-    monkeypatch.setattr("autoflatten.freesurfer.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.io.load_surface", mock_load_surface)
 
     # Test vertex IDs
     vertex_ids = [0, 2, 3]
@@ -838,10 +840,16 @@ def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
     #    and an aparc parcel with non-standard ctab RGB that should snap to FreeSurfer LUT
     ctab = np.array(
         [
-            [25, 5, 25, 0, 0],     # unknown -> -1
-            [99, 88, 77, 0, 0],    # pericalcarine (perturbed ctab -> snaps to LUT 120,100,60)
+            [25, 5, 25, 0, 0],  # unknown -> -1
+            [
+                99,
+                88,
+                77,
+                0,
+                0,
+            ],  # pericalcarine (perturbed ctab -> snaps to LUT 120,100,60)
             [220, 20, 100, 0, 0],  # cuneus -> LUT 220,20,100
-            [11, 22, 33, 0, 0],    # custom_visual_roi -> keeps ctab 11,22,33
+            [11, 22, 33, 0, 0],  # custom_visual_roi -> keeps ctab 11,22,33
         ],
         dtype=np.int32,
     )
@@ -863,7 +871,9 @@ def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
     assert parcels[1]["hex"] == "#dc1464"
     assert parcels[2]["rgb"] == [11, 22, 33]
     assert parcels[2]["hex"] == "#0b1621"
-    np.testing.assert_array_equal(labels, np.array([-1, -1, 0, 1, 2, 0], dtype=np.int32))
+    np.testing.assert_array_equal(
+        labels, np.array([-1, -1, 0, 1, 2, 0], dtype=np.int32)
+    )
 
     # 2. Sparse v2 .annot (like aparc.DKTatlas.annot where entries_to_read < max_struc)
     sparse_path = tmp_path / "lh.aparc.DKTatlas.annot"
@@ -874,18 +884,22 @@ def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
         fp.write(
             struct.pack(
                 ">8i",
-                0, 0,
-                1, cuneus_code,
-                2, insula_code,
-                3, cuneus_code,
+                0,
+                0,
+                1,
+                cuneus_code,
+                2,
+                insula_code,
+                3,
+                cuneus_code,
             )
         )
-        fp.write(struct.pack(">i", 1))   # has_ctab
+        fp.write(struct.pack(">i", 1))  # has_ctab
         fp.write(struct.pack(">i", -2))  # v2 format
         fp.write(struct.pack(">i", 36))  # max_struc = 36 (sparse!)
         orig = b"colortable_desikan_killiany.txt\x00"
         fp.write(struct.pack(">i", len(orig)) + orig)
-        fp.write(struct.pack(">i", 2))   # only 2 entries present: idx 5 & idx 35
+        fp.write(struct.pack(">i", 2))  # only 2 entries present: idx 5 & idx 35
         for idx, nm, (r, g, b) in [
             (5, b"cuneus\x00", (220, 20, 100)),
             (35, b"insula\x00", (255, 192, 32)),
@@ -916,7 +930,7 @@ def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
 
 def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
     """Cover hardened bounds and error branches in parse_patch_bytes, read_patch, extract_patch_faces, and read_freesurfer_annot."""
-    from autoflatten.freesurfer import (
+    from autoflatten.io import (
         extract_patch_faces,
         parse_patch_bytes,
         read_freesurfer_annot,
@@ -931,8 +945,10 @@ def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
         struct.pack(">2i", -1, -5),  # negative nverts
         struct.pack(">2i", -1, 10_000_000),  # exceeds max verts
         struct.pack(">2i", -1, 2) + b"\x00" * 10,  # truncated body
-        struct.pack(">2i", -1, 1) + struct.pack(">i3f", 0, 1.0, 2.0, 3.0),  # zero vertex id
-        struct.pack(">2i", -1, 1) + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0),  # non-finite coord
+        struct.pack(">2i", -1, 1)
+        + struct.pack(">i3f", 0, 1.0, 2.0, 3.0),  # zero vertex id
+        struct.pack(">2i", -1, 1)
+        + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0),  # non-finite coord
     ):
         with pytest.raises(ValueError):
             parse_patch_bytes(bad)
@@ -944,7 +960,9 @@ def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
     # extract_patch_faces edge cases: empty faces, empty patch, out-of-range indices ignored safely
     faces = np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32)
     assert extract_patch_faces(faces, np.array([], dtype=np.int32)).shape == (0, 3)
-    assert extract_patch_faces(np.zeros((0, 3), dtype=np.int32), np.array([0, 1, 2])).shape == (0, 3)
+    assert extract_patch_faces(
+        np.zeros((0, 3), dtype=np.int32), np.array([0, 1, 2])
+    ).shape == (0, 3)
     sub_f = extract_patch_faces(faces, np.array([0, 1, 2, 999_999_999], dtype=np.int64))
     assert sub_f.shape == (1, 3)
 
@@ -977,7 +995,10 @@ def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
         fp.write(struct.pack(">i", 2))  # v1: n_entries = 2 (positive!)
         orig = b"legacy.txt\x00"
         fp.write(struct.pack(">i", len(orig)) + orig)
-        for nm, (r, g, b) in [(b"unknown\x00", (25, 5, 25)), (b"cuneus\x00", (220, 20, 100))]:
+        for nm, (r, g, b) in [
+            (b"unknown\x00", (25, 5, 25)),
+            (b"cuneus\x00", (220, 20, 100)),
+        ]:
             fp.write(struct.pack(">i", len(nm)) + nm)
             fp.write(struct.pack(">4i", r, g, b, 0))
     v1_labels, v1_parcels = read_freesurfer_annot(v1_annot)
@@ -987,7 +1008,7 @@ def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
 
 def test_read_freesurfer_annot_embedded_ctab_unmapped_and_t255(tmp_path):
     """Embedded ctab keeps unmapped/negative/0 codes as -1 and preserves t=255 parcels."""
-    from autoflatten.freesurfer import read_freesurfer_annot
+    from autoflatten.io import read_freesurfer_annot
 
     annot_path = tmp_path / "lh.edge_ctab.annot"
     unknown_code = 25 | (5 << 8) | (25 << 16)
@@ -1000,20 +1021,26 @@ def test_read_freesurfer_annot_embedded_ctab_unmapped_and_t255(tmp_path):
         fp.write(
             struct.pack(
                 ">12i",
-                0, unknown_code,
-                1, bankssts_code,
-                2, t255_code,
-                3, -1,
-                4, unlisted_code,
-                5, 0,
+                0,
+                unknown_code,
+                1,
+                bankssts_code,
+                2,
+                t255_code,
+                3,
+                -1,
+                4,
+                unlisted_code,
+                5,
+                0,
             )
         )
-        fp.write(struct.pack(">i", 1))   # has_ctab
+        fp.write(struct.pack(">i", 1))  # has_ctab
         fp.write(struct.pack(">i", -2))  # v2 format
-        fp.write(struct.pack(">i", 3))   # max_struc
+        fp.write(struct.pack(">i", 3))  # max_struc
         orig = b"edge_ctab.txt\x00"
         fp.write(struct.pack(">i", len(orig)) + orig)
-        fp.write(struct.pack(">i", 3))   # 3 entries
+        fp.write(struct.pack(">i", 3))  # 3 entries
         for idx, nm, (r, g, b, t) in [
             (0, b"unknown\x00", (25, 5, 25, 0)),
             (1, b"bankssts\x00", (25, 100, 40, 0)),
@@ -1037,5 +1064,3 @@ def test_read_freesurfer_annot_embedded_ctab_unmapped_and_t255(tmp_path):
     nc_labels, nc_parcels = read_freesurfer_annot(no_ctab_neg, hemi="lh")
     assert len(nc_parcels) == 1
     np.testing.assert_array_equal(nc_labels, np.array([-1, -1, 0], dtype=np.int32))
-
-

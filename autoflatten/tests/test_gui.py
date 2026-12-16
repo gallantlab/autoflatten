@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from autoflatten.cli import main as cli_main
-from autoflatten.freesurfer import DESIKAN_KILLIANY_LUT, extract_patch_faces, read_patch
+from autoflatten.io import DESIKAN_KILLIANY_LUT, extract_patch_faces, read_patch
 from autoflatten.gui.engine import RealtimeFlattenEngine
 from autoflatten.gui.server import make_app
 
@@ -1335,7 +1335,7 @@ def test_gui_security_hardening(tmp_path):
     tornado_nu = pytest.importorskip("tornado.netutil")
     tornado_ws = pytest.importorskip("tornado.websocket")
 
-    from autoflatten.freesurfer import parse_patch_bytes
+    from autoflatten.io import parse_patch_bytes
 
     # 1. Binary patch parser bounds & OOM protection (H3)
     with pytest.raises(ValueError, match="Truncated"):
@@ -1343,7 +1343,9 @@ def test_gui_security_hardening(tmp_path):
     with pytest.raises(ValueError, match="Invalid patch vertex count"):
         parse_patch_bytes(struct.pack(">2i", -1, -5))
     with pytest.raises(ValueError, match="Invalid patch vertex index"):
-        parse_patch_bytes(struct.pack(">2i", -1, 1) + struct.pack(">i3f", 0, 0.0, 0.0, 0.0))
+        parse_patch_bytes(
+            struct.pack(">2i", -1, 1) + struct.pack(">i3f", 0, 0.0, 0.0, 0.0)
+        )
     with pytest.raises(ValueError, match="non-finite"):
         parse_patch_bytes(
             struct.pack(">2i", -1, 1) + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0)
@@ -1789,7 +1791,9 @@ def test_gui_ws_full_command_matrix(tmp_path):
                     seen.append(m)
                     if m.get("type") in target_types:
                         return m, seen
-                raise AssertionError(f"Never received {target_types}; got {[x.get('type') for x in seen]}")
+                raise AssertionError(
+                    f"Never received {target_types}; got {[x.get('type') for x in seen]}"
+                )
 
             init_msg = await _recv()
             assert init_msg["type"] == "init_mesh"
@@ -1817,9 +1821,19 @@ def test_gui_ws_full_command_matrix(tmp_path):
                 {"action": "add_cut", "hemi": "zz", "waypoints": [0, 1]},
                 {"action": "add_cut", "hemi": "lh", "waypoints": [0]},
                 {"action": "add_cut", "hemi": "lh", "waypoints": list(range(300))},
-                {"action": "update_cut", "hemi": "zz", "cut_id": "x", "waypoints": [0, 1]},
+                {
+                    "action": "update_cut",
+                    "hemi": "zz",
+                    "cut_id": "x",
+                    "waypoints": [0, 1],
+                },
                 {"action": "update_cut", "hemi": "lh", "cut_id": "x", "waypoints": [0]},
-                {"action": "update_cut", "hemi": "lh", "cut_id": "x", "waypoints": list(range(300))},
+                {
+                    "action": "update_cut",
+                    "hemi": "lh",
+                    "cut_id": "x",
+                    "waypoints": list(range(300)),
+                },
                 {"action": "toggle_cut", "hemi": "zz", "id": "x", "enabled": False},
                 {"action": "toggle_cut", "hemi": "lh"},
                 {"action": "delete_cut", "hemi": "zz", "id": "x"},
@@ -1837,11 +1851,15 @@ def test_gui_ws_full_command_matrix(tmp_path):
             ):
                 await ws.write_message(json.dumps(bad_msg))
                 err = await _recv()
-                assert err["type"] == "error", f"Expected error for {bad_msg}, got {err}"
+                assert (
+                    err["type"] == "error"
+                ), f"Expected error for {bad_msg}, got {err}"
 
             # Load template cuts without auto-flatten, then toggle/update/delete/clear + flatten
             await ws.write_message(
-                json.dumps({"action": "load_template", "hemi": "lh", "auto_flatten": False})
+                json.dumps(
+                    {"action": "load_template", "hemi": "lh", "auto_flatten": False}
+                )
             )
             tpl_msg, _ = await _recv_until("cuts_updated")
             assert len(tpl_msg["cuts"]) == 5
@@ -1860,7 +1878,9 @@ def test_gui_ws_full_command_matrix(tmp_path):
                 )
             )
             tc_msg, _ = await _recv_until("cuts_updated")
-            assert any(c["id"] == first_cut_id and not c["enabled"] for c in tc_msg["cuts"])
+            assert any(
+                c["id"] == first_cut_id and not c["enabled"] for c in tc_msg["cuts"]
+            )
 
             # add_cut -> update_cut -> delete_cut
             lat_v = int(np.argmin(eng.v_base_inf[:, 0]))
@@ -1911,13 +1931,27 @@ def test_gui_ws_full_command_matrix(tmp_path):
 
             # toggle_mwall off and back on
             await ws.write_message(
-                json.dumps({"action": "toggle_mwall", "hemi": "lh", "excluded": False, "auto_flatten": False})
+                json.dumps(
+                    {
+                        "action": "toggle_mwall",
+                        "hemi": "lh",
+                        "excluded": False,
+                        "auto_flatten": False,
+                    }
+                )
             )
             mw1, _ = await _recv_until("mwall_updated")
             assert mw1["mwall"]["excluded"] is False
 
             await ws.write_message(
-                json.dumps({"action": "set_mwall", "hemi": "lh", "enabled": True, "auto_flatten": False})
+                json.dumps(
+                    {
+                        "action": "set_mwall",
+                        "hemi": "lh",
+                        "enabled": True,
+                        "auto_flatten": False,
+                    }
+                )
             )
             mw2, _ = await _recv_until("mwall_updated")
             assert mw2["mwall"]["excluded"] is True
@@ -1989,10 +2023,31 @@ def test_gui_ws_full_command_matrix(tmp_path):
 
             # Invalid set_patch variants
             for bad_patch in (
-                {"action": "set_patch", "hemi": "lh", "patch_type": "radius", "auto_flatten": False},
-                {"action": "set_patch", "hemi": "lh", "patch_type": "radius", "seed_coarse": lat_v, "radius_mm": float("nan")},
-                {"action": "set_patch", "hemi": "lh", "patch_type": "boundary", "auto_flatten": False},
-                {"action": "set_patch", "hemi": "lh", "patch_type": "boundary", "waypoints_coarse": list(range(300))},
+                {
+                    "action": "set_patch",
+                    "hemi": "lh",
+                    "patch_type": "radius",
+                    "auto_flatten": False,
+                },
+                {
+                    "action": "set_patch",
+                    "hemi": "lh",
+                    "patch_type": "radius",
+                    "seed_coarse": lat_v,
+                    "radius_mm": float("nan"),
+                },
+                {
+                    "action": "set_patch",
+                    "hemi": "lh",
+                    "patch_type": "boundary",
+                    "auto_flatten": False,
+                },
+                {
+                    "action": "set_patch",
+                    "hemi": "lh",
+                    "patch_type": "boundary",
+                    "waypoints_coarse": list(range(300)),
+                },
                 {"action": "set_patch", "hemi": "lh", "patch_type": "bogus"},
             ):
                 # json.dumps allows NaN -> test stringified Infinity via preset/radius
@@ -2003,26 +2058,45 @@ def test_gui_ws_full_command_matrix(tmp_path):
                 assert e_msg["type"] == "error"
 
             await ws.write_message(
-                json.dumps({"action": "set_patch", "hemi": "lh", "patch_type": "full", "apply_cuts": False, "auto_flatten": False})
+                json.dumps(
+                    {
+                        "action": "set_patch",
+                        "hemi": "lh",
+                        "patch_type": "full",
+                        "apply_cuts": False,
+                        "auto_flatten": False,
+                    }
+                )
             )
             p_full, _ = await _recv_until("patch_updated")
             assert p_full["patch"]["is_subpatch"] is False
 
             # Parcellation load + toggle off/on
             await ws.write_message(
-                json.dumps({"action": "load_parcellation", "hemi": "lh", "id": "aparc", "enabled": False})
+                json.dumps(
+                    {
+                        "action": "load_parcellation",
+                        "hemi": "lh",
+                        "id": "aparc",
+                        "enabled": False,
+                    }
+                )
             )
             parc1, _ = await _recv_until("parcellation_updated")
             assert parc1["parcellation"]["enabled"] is False
 
             await ws.write_message(
-                json.dumps({"action": "toggle_parcellation", "hemi": "lh", "enabled": True})
+                json.dumps(
+                    {"action": "toggle_parcellation", "hemi": "lh", "enabled": True}
+                )
             )
             parc2, _ = await _recv_until("parcellation_updated")
             assert parc2["parcellation"]["enabled"] is True
 
             # Explicit flatten + clear_cuts
-            await ws.write_message(json.dumps({"action": "flatten", "hemi": "lh", "warm_start": False}))
+            await ws.write_message(
+                json.dumps({"action": "flatten", "hemi": "lh", "warm_start": False})
+            )
             fl_msg, _ = await _recv_until("flatten_done")
             assert fl_msg["type"] == "flatten_done"
 
@@ -2060,13 +2134,22 @@ def test_gui_ws_full_command_matrix(tmp_path):
 
             # set_resolution via WS + clear_cuts
             await ws.write_message(
-                json.dumps({"action": "set_resolution", "hemi": "lh", "resolution": "8k", "auto_flatten": False})
+                json.dumps(
+                    {
+                        "action": "set_resolution",
+                        "hemi": "lh",
+                        "resolution": "8k",
+                        "auto_flatten": False,
+                    }
+                )
             )
             res_msg, _ = await _recv_until({"mesh_reloaded", "init_mesh"})
             assert res_msg["type"] in ("mesh_reloaded", "init_mesh")
 
             await ws.write_message(
-                json.dumps({"action": "clear_cuts", "hemi": "lh", "auto_flatten": False})
+                json.dumps(
+                    {"action": "clear_cuts", "hemi": "lh", "auto_flatten": False}
+                )
             )
             cc_msg, _ = await _recv_until("cuts_updated")
             assert cc_msg["cuts"] == []
@@ -2106,7 +2189,9 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
     )
 
     # Test autoflatten.gui.__init__.make_app wrapper
-    app_wrap, state_wrap = gui_pkg.make_app(engine=eng, export_dir=str(tmp_path / "wrap"))
+    app_wrap, state_wrap = gui_pkg.make_app(
+        engine=eng, export_dir=str(tmp_path / "wrap")
+    )
     assert app_wrap is not None
     state_wrap.shutdown()
 
@@ -2114,7 +2199,10 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
     assert _format_browser_url("0.0.0.0", 8765) == "http://127.0.0.1:8765/"
     assert _format_browser_url("::", 8765) == "http://127.0.0.1:8765/"
     assert _format_browser_url("::1", 8765) == "http://[::1]:8765/"
-    assert _format_browser_url("127.0.0.1", 8765, "tok+1") == "http://127.0.0.1:8765/?token=tok%2B1"
+    assert (
+        _format_browser_url("127.0.0.1", 8765, "tok+1")
+        == "http://127.0.0.1:8765/?token=tok%2B1"
+    )
 
     assert _resolve_target_hemis(str(sub_dir), "lh") == ["lh"]
     assert _resolve_target_hemis(str(sub_dir), "rh") == ["rh"]
@@ -2142,12 +2230,16 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
     p_lh.write_bytes(b"x")
     p_rh.write_bytes(b"x")
     p_amb.write_bytes(b"x")
-    assert _resolve_patches_for_hemis([f"lh:{p_amb}", ""], ["lh", "rh"]) == {"lh": str(p_amb.resolve())}
+    assert _resolve_patches_for_hemis([f"lh:{p_amb}", ""], ["lh", "rh"]) == {
+        "lh": str(p_amb.resolve())
+    }
     assert _resolve_patches_for_hemis([str(p_lh), str(p_rh)], ["lh", "rh"]) == {
         "lh": str(p_lh.resolve()),
         "rh": str(p_rh.resolve()),
     }
-    assert _resolve_patches_for_hemis(str(p_amb), ["lh"]) == {"lh": str(p_amb.resolve())}
+    assert _resolve_patches_for_hemis(str(p_amb), ["lh"]) == {
+        "lh": str(p_amb.resolve())
+    }
     with pytest.raises(FileNotFoundError):
         _resolve_patches_for_hemis(str(tmp_path / "missing.patch.3d"), ["lh"])
     with pytest.raises(ValueError, match="Cannot infer hemisphere"):
@@ -2156,7 +2248,9 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
         _resolve_patches_for_hemis(str(p_rh), ["lh"])
 
     # parse_args
-    parsed = parse_args([str(sub_dir), "--hemi", "lh", "--export-suffix", "v2", "--no-browser"])
+    parsed = parse_args(
+        [str(sub_dir), "--hemi", "lh", "--export-suffix", "v2", "--no-browser"]
+    )
     assert parsed.subject_dir == str(sub_dir)
     assert parsed.export_suffix == "v2"
     with pytest.raises(SystemExit):
@@ -2206,10 +2300,21 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
             assert r_stat.code == 200 and r_stat.body == b"hi"
 
             # Binary & patches endpoints with invalid hemi -> 404, uncached fullres -> 404
-            for ep in ("/api/fine-mesh", "/api/bary-map", "/api/fullres-flatmap", "/api/patches"):
-                r_bad = await client.fetch(f"{base}{ep}?hemi=zz", headers=auth_hdr, raise_error=False)
+            for ep in (
+                "/api/fine-mesh",
+                "/api/bary-map",
+                "/api/fullres-flatmap",
+                "/api/patches",
+            ):
+                r_bad = await client.fetch(
+                    f"{base}{ep}?hemi=zz", headers=auth_hdr, raise_error=False
+                )
                 assert r_bad.code == 404
-            r_fr404 = await client.fetch(f"{base}/api/fullres-flatmap?hemi=lh", headers=auth_hdr, raise_error=False)
+            r_fr404 = await client.fetch(
+                f"{base}/api/fullres-flatmap?hemi=lh",
+                headers=auth_hdr,
+                raise_error=False,
+            )
             assert r_fr404.code == 404
 
             # Upload validation branches on POST /api/load-patch
@@ -2252,7 +2357,9 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
 
             # Valid _cuts.json upload
             eng.load_default_cuts()
-            exp_res = eng.export_patch_and_cuts(str(tmp_path / "http_exp"), save_cuts_json=True)
+            exp_res = eng.export_patch_and_cuts(
+                str(tmp_path / "http_exp"), save_cuts_json=True
+            )
             cuts_bytes = Path(exp_res["cuts_json_path"]).read_bytes()
             r_json = await client.fetch(
                 f"{base}/api/load-patch?hemi=lh&filename=lh.test_cuts.json",
@@ -2265,8 +2372,14 @@ def test_gui_http_endpoints_and_server_helpers(tmp_path):
             assert json.loads(r_json.body)["status"] == "ok"
 
             # Fullres flatmap binary 200 after fullres export
-            eng.export_fullres_flatmap(str(tmp_path / "http_exp"), fast=True, suffix="bin")
-            r_fr200 = await client.fetch(f"{base}/api/fullres-flatmap?hemi=lh", headers=auth_hdr, raise_error=False)
+            eng.export_fullres_flatmap(
+                str(tmp_path / "http_exp"), fast=True, suffix="bin"
+            )
+            r_fr200 = await client.fetch(
+                f"{base}/api/fullres-flatmap?hemi=lh",
+                headers=auth_hdr,
+                raise_error=False,
+            )
             assert r_fr200.code == 200 and len(r_fr200.body) > 16
         finally:
             http_server.stop()
@@ -2409,11 +2522,15 @@ def test_gui_engine_edge_cases_and_fallbacks(tmp_path):
         with pytest.raises(ValueError):
             eng.load_cuts_json_bytes(bad_bytes)
 
-    good_exp = eng.export_patch_and_cuts(str(sdir), suffix="jsonrt", save_cuts_json=True)
+    good_exp = eng.export_patch_and_cuts(
+        str(sdir), suffix="jsonrt", save_cuts_json=True
+    )
     raw_doc = json.loads(Path(good_exp["cuts_json_path"]).read_text())
     if raw_doc.get("cuts"):
         raw_doc["cuts"][0]["color"] = "javascript:alert(1)"
-    loaded_res = eng.load_cuts_json_bytes(json.dumps(raw_doc).encode("utf-8"), label="sanitized_cuts.json")
+    loaded_res = eng.load_cuts_json_bytes(
+        json.dumps(raw_doc).encode("utf-8"), label="sanitized_cuts.json"
+    )
     assert loaded_res["cuts"][0]["color"].startswith("#")
 
     # 6. load_default_cuts fallback when sphere.reg is absent and existing patch exists in surf/
@@ -2488,12 +2605,16 @@ def test_gui_pr88_review_regressions(tmp_path):
         fr_res["flat_path"],
     ):
         mode = stat.S_IMODE(os.stat(fpath).st_mode)
-        assert mode & 0o044, f"Expected group/other read bits under umask 022, got {oct(mode)}"
+        assert (
+            mode & 0o044
+        ), f"Expected group/other read bits under umask 022, got {oct(mode)}"
 
     # #3 & #10: _cuts.json preserves sub-patch, medial wall, renames reserved IDs, advances counter
     eng.set_subpatch_preset("vtc")
     eng.set_subpatch_options(apply_cuts=False)
-    exp_sub = eng.export_patch_and_cuts(str(tmp_path / "sub_export"), save_cuts_json=True)
+    exp_sub = eng.export_patch_and_cuts(
+        str(tmp_path / "sub_export"), save_cuts_json=True
+    )
     saved_doc = json.loads(Path(exp_sub["cuts_json_path"]).read_text())
     assert saved_doc["patch"]["preset_id"] == "vtc"
     assert saved_doc["patch"]["apply_cuts"] is False
@@ -2569,11 +2690,13 @@ def test_gui_pr88_review_regressions(tmp_path):
     generic_annot = tmp_path / "generic.annot"
     generic_annot.write_bytes(b"")
     with pytest.raises(ValueError, match="Cannot infer hemisphere"):
-        _resolve_parcellation_for_hemi(str(generic_annot), "lh", require_hemi_prefix=True)
+        _resolve_parcellation_for_hemi(
+            str(generic_annot), "lh", require_hemi_prefix=True
+        )
     # Single-hemisphere mode still allows an explicit generic path
-    assert _resolve_parcellation_for_hemi(str(generic_annot), "lh", require_hemi_prefix=False) == str(
-        generic_annot
-    )
+    assert _resolve_parcellation_for_hemi(
+        str(generic_annot), "lh", require_hemi_prefix=False
+    ) == str(generic_annot)
 
     # #1, #4, #15, Issue #1, Issue #4: HTTP/WS non-blocking health, default overwrite=False,
     # port-scoped cookies, queue-full doesn't bump seq, shutdown bumps seqs
@@ -2598,7 +2721,9 @@ def test_gui_pr88_review_regressions(tmp_path):
             with state.lock:
                 state.is_busy = True
                 try:
-                    r_health = await client.fetch(f"{base}/api/health", headers=auth_hdr)
+                    r_health = await client.fetch(
+                        f"{base}/api/health", headers=auth_hdr
+                    )
                     assert r_health.code == 200
                     hdata = json.loads(r_health.body)
                     assert hdata["status"] == "ok"
@@ -2634,7 +2759,9 @@ def test_gui_pr88_review_regressions(tmp_path):
                 with state._pending_lock:
                     state._pending_jobs = _MAX_PENDING_JOBS
                 try:
-                    await ws.write_message(json.dumps({"action": "flatten", "hemi": "lh"}))
+                    await ws.write_message(
+                        json.dumps({"action": "flatten", "hemi": "lh"})
+                    )
                     busy_msg = json.loads(await ws.read_message())
                     assert busy_msg["type"] == "error"
                     assert "busy" in busy_msg["message"].lower()
@@ -2680,3 +2807,79 @@ def test_gui_pr88_review_regressions(tmp_path):
         assert "?token=" in mock_browser.call_args[0][0]
 
 
+def test_gui_engine_backend_routing_and_sidecars(tmp_path):
+    """Verify GUI routes through autoflatten.backend and exports metrics sidecars."""
+    import json
+
+    _, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+
+    # Non-in-memory backend (freesurfer) is rejected clearly
+    with pytest.raises(ValueError, match="in-memory"):
+        RealtimeFlattenEngine(
+            str(sub_dir),
+            hemi="lh",
+            target_coarse_faces=700,
+            template_path=str(tpl_path),
+            backend="freesurfer",
+        )
+
+    # Default RIGA export writes standardized .metrics.tsv and .metrics.json sidecars
+    eng = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        target_coarse_faces=5000,
+        template_path=str(tpl_path),
+    )
+    eng.load_template_cuts()
+    exp_dir = tmp_path / "backend_exp"
+    res = eng.export_fullres_flatmap(str(exp_dir), fast=True)
+    tsv_path = Path(res["metrics_tsv_path"])
+    json_path = Path(res["metrics_json_path"])
+    assert tsv_path.is_file()
+    assert json_path.is_file()
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["backend"] == "riga"
+    assert payload["preset"] == "fast"
+
+    # Alternative in-memory backend (pyflatten) initializes cleanly and routes flatten_streaming
+    from autoflatten.backend.base import MeshFlattenResult
+
+    eng_py = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        target_coarse_faces=700,
+        template_path=str(tpl_path),
+        backend="pyflatten",
+    )
+    assert eng_py.get_init_payload()["solver"] == "pyflatten"
+    fake_uv = np.zeros((eng_py.v_max, 2), dtype=np.float64)
+    with patch.object(
+        eng_py._backend,
+        "flatten_mesh",
+        return_value=MeshFlattenResult(
+            uv=fake_uv[:],
+            backend="pyflatten",
+            elapsed_seconds=0.05,
+            n_flipped=0,
+            mean_pct_error=1.5,
+            vertex_distortion_pct=np.zeros(eng_py.v_max, dtype=np.float64),
+            used_warm_start=False,
+        ),
+    ) as mock_fm:
+        # Restrict fake uv to active sub-patch size dynamically via side_effect
+        def _fake_fm(vertices, faces, **kwargs):
+            return MeshFlattenResult(
+                uv=np.zeros((len(vertices), 2), dtype=np.float64),
+                backend="pyflatten",
+                elapsed_seconds=0.05,
+                n_flipped=0,
+                mean_pct_error=1.5,
+                vertex_distortion_pct=np.zeros(len(vertices), dtype=np.float64),
+                used_warm_start=False,
+            )
+
+        mock_fm.side_effect = _fake_fm
+        eng_py.load_template_cuts()
+        done = eng_py.flatten_streaming()
+        assert done["solver"] == "pyflatten"
+        mock_fm.assert_called_once()

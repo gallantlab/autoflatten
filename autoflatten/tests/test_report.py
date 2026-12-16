@@ -14,7 +14,7 @@ import nibabel.freesurfer.io as fsio
 import numpy as np
 import pytest
 
-from autoflatten.freesurfer import write_patch
+from autoflatten.io import write_patch
 from autoflatten.report import (
     _compute_boundary_self_intersections,
     _compute_jacobian_and_angle_metrics,
@@ -279,6 +279,21 @@ class TestLogParsing:
         info = parse_flatten_log(found)
         assert info["backend"] == "freesurfer"
 
+    def test_parse_pyflatten_c2f_log(self, tmp_path):
+        log_file = tmp_path / "lh.autoflatten.flat.patch.3d.log"
+        log_file.write_text(
+            "Running pyflatten_c2f backend\n"
+            "  Preset: fast\n"
+            "  Input patch: /data/sub-03/surf/lh.autoflatten.patch.3d\n"
+            "FINAL RESULT\n"
+            "Flipped triangles: 0 -> 0\n"
+            "Mean % distance error: 10.45%\n"
+        )
+        info = parse_flatten_log(str(log_file))
+        assert info["backend"] == "pyflatten_c2f"
+        assert info["params"]["preset"] == "fast"
+        assert info["distance_error"] == pytest.approx(10.45)
+
     def test_parse_projection_log(self, tmp_path):
         log_file = tmp_path / "lh.autoflatten.projection.log"
         log_file.write_text(
@@ -539,7 +554,7 @@ class TestHTMLReportGeneration:
         assert "Hemisphere Comparison" in content
         assert "Left Hemisphere (lh)" in content
         assert "Right Hemisphere (rh)" in content
-        assert "pyflatten (JAX-accelerated)" in content
+        assert "PyFlatten (JAX)" in content
         assert "Optimization Convergence" in content
         # Must stay lightweight (even with 6 full-res WebP flatmap figures + 4 WebGL meshes)
         size_kb = os.path.getsize(out_html) / 1024.0
@@ -668,6 +683,8 @@ class TestCLIReportIntegration:
 
     def test_cmd_flatten_generates_html_report_not_png(self, tmp_path):
         import argparse
+        from autoflatten.backend.base import FlattenResult
+        from autoflatten.backend.riga import RigaBackend, RigaConfig
         from autoflatten.cli import cmd_flatten
 
         _, paths = _create_mock_subject(tmp_path, hemis=("lh",), backend="riga")
@@ -677,22 +694,33 @@ class TestCLIReportIntegration:
             import shutil
 
             shutil.copy2(paths["lh"]["flat"], output_path)
-            return output_path
+            return FlattenResult(
+                output_path=str(output_path),
+                backend="riga",
+                preset=kwargs.get("preset", "default"),
+                config=RigaConfig(),
+                elapsed_seconds=1.5,
+            )
 
         args = argparse.Namespace(
             patch_file=paths["lh"]["patch"],
             base_surface=paths["lh"]["fiducial"],
             output=str(out_flat),
             backend="riga",
+            preset="default",
+            backend_config=None,
+            backend_overrides=[],
             subject=None,
             no_report=False,
-            fast=False,
+            no_metrics=False,
             n_cores=-1,
-            riga_config=None,
-            save_snapshots=None,
+            snapshot_path=None,
             snapshot_every=None,
         )
-        with patch("autoflatten.cli.run_flatten_backend", side_effect=_fake_flatten):
+        with (
+            patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            patch.object(RigaBackend, "flatten", side_effect=_fake_flatten),
+        ):
             rc = cmd_flatten(args)
         assert rc == 0
         report_html = tmp_path / "out.flat.patch.report.html"
@@ -704,6 +732,8 @@ class TestCLIReportIntegration:
 
     def test_cmd_flatten_respects_no_report(self, tmp_path):
         import argparse
+        from autoflatten.backend.base import FlattenResult
+        from autoflatten.backend.riga import RigaBackend, RigaConfig
         from autoflatten.cli import cmd_flatten
 
         _, paths = _create_mock_subject(tmp_path, hemis=("lh",), backend="riga")
@@ -713,28 +743,40 @@ class TestCLIReportIntegration:
             import shutil
 
             shutil.copy2(paths["lh"]["flat"], output_path)
-            return output_path
+            return FlattenResult(
+                output_path=str(output_path),
+                backend="riga",
+                preset="default",
+                config=RigaConfig(),
+                elapsed_seconds=1.0,
+            )
 
         args = argparse.Namespace(
             patch_file=paths["lh"]["patch"],
             base_surface=paths["lh"]["fiducial"],
             output=str(out_flat),
             backend="riga",
+            preset="default",
+            backend_config=None,
+            backend_overrides=[],
             subject=None,
             no_report=True,
-            fast=False,
+            no_metrics=False,
             n_cores=-1,
-            riga_config=None,
-            save_snapshots=None,
+            snapshot_path=None,
             snapshot_every=None,
         )
-        with patch("autoflatten.cli.run_flatten_backend", side_effect=_fake_flatten):
+        with (
+            patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            patch.object(RigaBackend, "flatten", side_effect=_fake_flatten),
+        ):
             rc = cmd_flatten(args)
         assert rc == 0
         assert not (tmp_path / "norep.flat.patch.report.html").exists()
 
     def test_cmd_run_full_pipeline_generates_combined_html_no_png(self, tmp_path):
         import argparse
+        from autoflatten.backend.riga import RigaBackend
         from autoflatten.cli import cmd_run_full_pipeline
 
         subject_dir, paths = _create_mock_subject(
@@ -742,29 +784,14 @@ class TestCLIReportIntegration:
         )
         out_dir = tmp_path / "outputs"
 
-        def _fake_process(
-            subj_dir,
-            hemi,
-            output_dir,
-            template_file=None,
-            run_flatten=True,
-            overwrite=False,
-            refine_geodesic=False,
-            backend=None,
-            verbose=True,
-            run_report=True,
-            base_surface=None,
-            **kw,
-        ):
-            assert run_report is False
+        def _fake_process(subj_dir, hemi, output_dir, **kw):
             return {
-                "subject": "sub-01",
                 "hemi": hemi,
-                "patch_file": paths[hemi]["patch"],
-                "flat_file": paths[hemi]["flat"],
-                "surface_path": paths[hemi]["fiducial"],
+                "patch_path": paths[hemi]["patch"],
+                "flat_path": paths[hemi]["flat"],
+                "base_surface_path": paths[hemi]["fiducial"],
                 "backend": "riga",
-                "backend_params": {"fast": True},
+                "backend_params": {"preset": "fast"},
                 "elapsed_time": 12.3,
             }
 
@@ -777,14 +804,19 @@ class TestCLIReportIntegration:
             template_file=None,
             refine_geodesic=False,
             backend="riga",
+            preset="fast",
+            backend_config=None,
+            backend_overrides=[],
             no_report=False,
-            fast=True,
+            no_metrics=False,
             n_cores=-1,
-            riga_config=None,
-            save_snapshots=None,
+            snapshot_path=None,
             snapshot_every=None,
         )
-        with patch("autoflatten.cli.process_hemisphere", side_effect=_fake_process):
+        with (
+            patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            patch("autoflatten.cli.process_hemisphere", side_effect=_fake_process),
+        ):
             rc = cmd_run_full_pipeline(args)
         assert rc == 0
         report_html = out_dir / "autoflatten_report.html"
@@ -797,6 +829,7 @@ class TestCLIReportIntegration:
     def test_cmd_project_generates_projection_html_report_no_png(self, tmp_path):
         import argparse
         from autoflatten.cli import cmd_project
+        from autoflatten.project import ProjectionResult
 
         subject_dir, paths = _create_mock_subject(
             tmp_path, hemis=("lh",), backend="pyflatten"
@@ -812,10 +845,68 @@ class TestCLIReportIntegration:
             refine_geodesic=False,
             no_report=False,
         )
-        with patch("autoflatten.cli.run_projection", return_value=paths["lh"]["patch"]):
+        with patch(
+            "autoflatten.cli.project_hemisphere",
+            return_value=ProjectionResult(
+                patch_path=paths["lh"]["patch"],
+                subject="sub-01",
+                hemi="lh",
+                elapsed_seconds=0.4,
+            ),
+        ):
             rc = cmd_project(args)
         assert rc == 0
         report_html = out_dir / "lh.autoflatten.projection.report.html"
         assert report_html.is_file()
         assert list(out_dir.glob("*.png")) == []
         assert "Projection only" in report_html.read_text(encoding="utf-8")
+
+    def test_sidecar_metadata_used_when_log_absent_and_debranched_template(
+        self, tmp_path
+    ):
+        from pathlib import Path
+
+        from autoflatten import _report_template
+        from autoflatten.metrics import write_metrics_sidecars
+
+        # Template contains zero hardcoded backend names
+        tmpl_src = Path(_report_template.__file__).read_text(encoding="utf-8").lower()
+        for bname in ("pyflatten", "riga", "freesurfer"):
+            assert (
+                bname not in tmpl_src
+            ), f"Hardcoded backend name {bname!r} in template"
+
+        subject_dir, paths = _create_mock_subject(
+            tmp_path, hemis=("lh",), backend="pyflatten_c2f"
+        )
+        # Remove log file so metadata must come from .metrics.json sidecar
+        log_path = Path(paths["lh"]["flat"] + ".log")
+        if log_path.exists():
+            log_path.unlink()
+
+        write_metrics_sidecars(
+            paths["lh"]["flat"],
+            metrics={"n_flipped": 0, "solver_distance_error": 7.5},
+            qc_status="pass",
+            qc_checks=[],
+            backend="pyflatten_c2f",
+            backend_label="PyFlatten Coarse-to-Fine (JAX)",
+            preset="fast",
+            config_dict={"coarse": {"target_faces": 16000}},
+            subject="sub-01",
+            hemi="lh",
+            elapsed_seconds=4.5,
+        )
+        out_html = tmp_path / "sidecar_report.html"
+        create_report(
+            output_path=str(out_html),
+            subject="sub-01",
+            subject_dir=str(subject_dir),
+            patch_path=paths["lh"]["patch"],
+            flat_patch_path=paths["lh"]["flat"],
+            base_surface_path=paths["lh"]["fiducial"],
+            hemi="lh",
+        )
+        html_text = out_html.read_text(encoding="utf-8")
+        assert "badge-violet" in html_text
+        assert "PyFlatten Coarse-to-Fine (JAX)" in html_text

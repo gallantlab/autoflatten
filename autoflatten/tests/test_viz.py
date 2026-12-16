@@ -521,7 +521,7 @@ class TestPlotProjection:
         import struct
         import nibabel.freesurfer.io as fsio
 
-        from autoflatten.freesurfer import write_patch
+        from autoflatten.io import write_patch
 
         subject_dir = tmp_path / "test_subject"
         surf_dir = subject_dir / "surf"
@@ -779,7 +779,7 @@ class TestPlotFlatmapHistogram:
     @staticmethod
     def _create_hotspot_flat_patch(tmp_path):
         import nibabel.freesurfer.io as fsio
-        from autoflatten.freesurfer import write_patch
+        from autoflatten.io import write_patch
         from autoflatten.viz import plot_flatmap  # noqa: F401
 
         # Build a 4x4 grid where one corner vertex is stretched 3x (>140% distortion)
