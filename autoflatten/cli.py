@@ -1225,6 +1225,7 @@ def cmd_plot_flatmap(args):
     print(f"Subject: {subject}")
 
     overwrite = getattr(args, "overwrite", False)
+    log_hist = not getattr(args, "linear_hist", False)
 
     try:
         result = plot_patch(
@@ -1234,6 +1235,7 @@ def cmd_plot_flatmap(args):
             output_dir=output_dir,
             surface=f"{hemi}.inflated",
             overwrite=overwrite,
+            log_hist=log_hist,
         )
         if args.output:
             final_output = os.path.abspath(args.output)
@@ -1783,6 +1785,11 @@ Examples:
         "--overwrite",
         action="store_true",
         help="Overwrite existing output file",
+    )
+    parser_plot_flatmap.add_argument(
+        "--linear-hist",
+        action="store_true",
+        help="Use linear Y-axis clipped histogram instead of default log-Y unclipped",
     )
     parser_plot_flatmap.set_defaults(func=cmd_plot_flatmap)
 

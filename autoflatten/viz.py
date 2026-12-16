@@ -352,6 +352,7 @@ def plot_flatmap(
     distance_method="fast",
     signed=True,
     dpi=150,
+    log_hist=True,
 ):
     """
     Plot a flattened cortical surface using matplotlib.
@@ -384,8 +385,16 @@ def plot_flatmap(
     distance_method : str
         Method for computing distortion: "fast" (2-ring, all neighbors, default)
         or "pyflatten" (7-ring, 12 angular samples per ring, more accurate but slower)
+    signed : bool
+        If True (default), plot signed distortion (``+`` stretched, ``-`` compressed)
+        with a diverging colormap; if False, plot unsigned magnitude ``[0, 100%]``.
     dpi : int
         Resolution for saved figure
+    log_hist : bool
+        If True (default), render the distortion histogram with a ``log10`` Y-axis,
+        unclipped X-axis range, and a 99th-percentile reference marker so sparse
+        high-distortion border/insula tails remain visible. If False, clip to
+        ``[vmin, vmax]`` on a linear Y-axis.
 
     Returns
     -------
@@ -592,24 +601,61 @@ def plot_flatmap(
     # Right plot: Histogram of distortion distribution
     ax = axes[2]
 
-    # Compute histogram (clip to 0-100 range for display)
     n_bins = 50
-    vertex_dist_clipped = np.clip(vertex_dist, vmin, vmax)
-    hist, bin_edges = np.histogram(vertex_dist_clipped, bins=n_bins, range=(vmin, vmax))
+    if log_hist:
+        if signed:
+            d_min = float(np.min(vertex_dist)) if vertex_dist.size else float(vmin)
+            d_max = float(np.max(vertex_dist)) if vertex_dist.size else float(vmax)
+            hist_min = min(float(vmin), d_min * 1.02 if d_min < 0 else d_min)
+            hist_max = max(float(vmax), d_max * 1.02 if d_max > 0 else d_max)
+        else:
+            d_max = float(np.max(vertex_dist)) if vertex_dist.size else float(vmax)
+            hist_min = 0.0
+            hist_max = max(float(vmax), d_max * 1.02)
+        if hist_max <= hist_min:
+            hist_max = hist_min + 1.0
+        hist_data = vertex_dist
+    else:
+        hist_min, hist_max = float(vmin), float(vmax)
+        hist_data = np.clip(vertex_dist, hist_min, hist_max)
+
+    hist, bin_edges = np.histogram(hist_data, bins=n_bins, range=(hist_min, hist_max))
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
 
     # Color bars by distortion value using same colormap as the map panel
     norm = plt.Normalize(vmin=vmin, vmax=vmax)
     cmap_obj = plt.colormaps[cmap]
     colors = cmap_obj(norm(bin_centers))
+    bar_width = np.diff(bin_edges)[0]
 
-    ax.bar(
-        bin_centers, hist, width=np.diff(bin_edges)[0], color=colors, edgecolor="none"
-    )
+    if log_hist:
+        pos = hist > 0
+        ax.set_yscale("log")
+        if np.any(pos):
+            ax.bar(
+                bin_centers[pos],
+                hist[pos],
+                width=bar_width,
+                color=colors[pos],
+                edgecolor="none",
+            )
+            ax.set_ylim(0.5, max(float(np.max(hist)) * 1.6, 2.0))
+        else:
+            ax.set_ylim(0.5, 10.0)
+        ax.grid(True, which="major", axis="y", alpha=0.25, linestyle=":")
+    else:
+        ax.bar(
+            bin_centers,
+            hist,
+            width=bar_width,
+            color=colors,
+            edgecolor="none",
+        )
 
     if signed:
-        # 0 reference + mean signed; the magnitude mean is reported in the subtitle.
-        mean_signed = float(np.mean(vertex_dist))
+        # 0 reference + mean/median (+ p99 on log scale); magnitude mean is in subtitle.
+        mean_signed = float(np.mean(vertex_dist)) if vertex_dist.size else 0.0
+        med_signed = float(np.median(vertex_dist)) if vertex_dist.size else 0.0
         ax.axvline(x=0.0, color="black", linewidth=1.0)
         ax.axvline(
             x=mean_signed,
@@ -619,16 +665,25 @@ def plot_flatmap(
             label=f"Mean: {mean_signed:+.1f}%",
         )
         ax.axvline(
-            x=float(np.median(vertex_dist)),
+            x=med_signed,
             color="gray",
             linestyle=":",
             linewidth=1.5,
-            label=f"Median: {np.median(vertex_dist):+.1f}%",
+            label=f"Median: {med_signed:+.1f}%",
         )
+        if log_hist and vertex_dist.size:
+            p99_signed = float(np.percentile(vertex_dist, 99))
+            ax.axvline(
+                x=p99_signed,
+                color="#c0392b",
+                linestyle="-.",
+                linewidth=1.5,
+                label=f"99th pct: {p99_signed:+.1f}%",
+            )
         xlabel = "Signed distortion (%)"
         dist_title = f"Signed Distortion ({k}-ring)"
     else:
-        median_dist = np.median(vertex_dist)
+        median_dist = float(np.median(vertex_dist)) if vertex_dist.size else 0.0
         ax.axvline(
             x=mean_dist,
             color="black",
@@ -643,14 +698,23 @@ def plot_flatmap(
             linewidth=1.5,
             label=f"Median: {median_dist:.1f}%",
         )
+        if log_hist and vertex_dist.size:
+            p99_dist = float(np.percentile(vertex_dist, 99))
+            ax.axvline(
+                x=p99_dist,
+                color="#c0392b",
+                linestyle="-.",
+                linewidth=1.5,
+                label=f"99th pct: {p99_dist:.1f}%",
+            )
         xlabel = "Distortion (%)"
         dist_title = f"Distortion Distribution ({k}-ring)"
 
     ax.set_xlabel(xlabel)
-    ax.set_ylabel("Vertex Count")
+    ax.set_ylabel("Vertex Count (log scale)" if log_hist else "Vertex Count")
     ax.set_title(dist_title)
     ax.legend(loc="upper right", fontsize=8)
-    ax.set_xlim(vmin, vmax)
+    ax.set_xlim(hist_min, hist_max)
 
     # Add main title
     fig.suptitle(f"{main_title}\n{subtitle}", fontsize=12)
@@ -671,6 +735,7 @@ def plot_patch(
     output_dir=None,
     surface="lh.inflated",
     overwrite=False,
+    log_hist=True,
 ):
     """
     Generate a PNG image of a FreeSurfer patch file.
@@ -747,6 +812,7 @@ def plot_patch(
         base_surface_path=base_surface_path,
         output_path=final_img_name,
         title=title,
+        log_hist=log_hist,
     )
 
     return final_img_name
