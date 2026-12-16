@@ -658,3 +658,58 @@ class TestRigaAdversarialFixes:
             distance_method="fast",
         )
         assert fig_path.exists()
+
+    def test_warm_start_load_arrays_and_cancellation(self):
+        """Verify load_arrays, flip-free warm-start, fallback, and cancellation."""
+        from autoflatten.flatten.riga import RigaCancelledError
+
+        v, f = _make_spherical_cap(radius=25.0, n_rings=10, max_theta=1.1)
+        cfg = RigaConfig(
+            coarse_target_faces=5000,
+            coarse_smacof_iters=30,
+            stage3_iters=12,
+            fine_k_ring=3,
+            verbose=False,
+        )
+        rf = RigaFlattener(cfg)
+        rf.load_arrays(v, f)
+        uv_cold = rf.run()
+        assert count_flipped_triangles_np(uv_cold, f) == 0
+        assert rf.used_warm_start is False
+        assert rf.last_kring is not None
+
+        # Warm-start from valid 0-flip UV bypasses Tutte/SMACOF and stays 0-flip
+        rf_warm = RigaFlattener(cfg)
+        rf_warm.load_arrays(v, f)
+        uv_warm = rf_warm.run(uv_init=uv_cold)
+        assert rf_warm.used_warm_start is True
+        assert count_flipped_triangles_np(uv_warm, f) == 0
+
+        # Warm-start with NaN / invalid UV cleanly falls back to cold start
+        bad_init = np.full_like(uv_cold, np.nan)
+        rf_fb = RigaFlattener(cfg)
+        rf_fb.load_arrays(v, f)
+        uv_fb = rf_fb.run(uv_init=bad_init)
+        assert rf_fb.used_warm_start is False
+        assert count_flipped_triangles_np(uv_fb, f) == 0
+
+        # Immediate cancellation raises RigaCancelledError
+        rf_cancel = RigaFlattener(cfg)
+        rf_cancel.load_arrays(v, f)
+        with pytest.raises(RigaCancelledError):
+            rf_cancel.run(should_cancel=lambda: True)
+
+        # Mid-run cancellation after first snapshot raises RigaCancelledError
+        seen = []
+
+        def _snap(uv, metadata=None):
+            seen.append(metadata)
+
+        rf_mid = RigaFlattener(cfg)
+        rf_mid.load_arrays(v, f)
+        with pytest.raises(RigaCancelledError):
+            rf_mid.run(
+                snapshot_callback=_snap,
+                should_cancel=lambda: len(seen) >= 2,
+            )
+        assert len(seen) >= 2
