@@ -744,3 +744,216 @@ class TestRigaAdversarialFixes:
         rf_dup.load_arrays(v_dup, f)
         uv_dup = rf_dup.run()
         assert np.all(np.isfinite(uv_dup))
+
+
+class TestRigaIssue90StallFixes:
+    """Regression tests for Issue #90 Stage 2 untangling and Stage 3 step-capping fixes."""
+
+    def test_untangle_shallow_deadzone_micro_triangles_and_positive_margin(self):
+        """Untangler clears shallow (-5e-4 < det < 0) micro-triangle inversions and lifts slivers."""
+        from autoflatten.backend.riga.solver import _min_normalized_det
+
+        v3d, faces = _make_spherical_cap(radius=10.0, n_rings=9, max_theta=0.02)
+        uv_rest = v3d[:, :2].copy()
+        # Create a 1e-3-edge micro-triangle pocket around vertex 0 (3D area ~1e-6 of mean)
+        ring1 = np.unique(faces[np.any(faces == 0, axis=1)])
+        nbr = int(ring1[ring1 != 0][0])
+        uv_rest[0] = uv_rest[nbr] + np.array([1e-3, 0.0])
+        v_flat = np.column_stack([uv_rest, np.zeros(len(uv_rest))])
+        m00, m01, m11, areas = precompute_arap_frames(v_flat, faces)
+
+        uv_bad = uv_rest.copy()
+        # Flip micro-vertex shallowly across the opposite edge of an incident face
+        inc_0 = np.flatnonzero(np.any(faces == 0, axis=1))
+        f_micro = faces[inc_0[0]]
+        others = [int(v) for v in f_micro if int(v) != 0]
+        mid = 0.5 * (uv_rest[others[0]] + uv_rest[others[1]])
+        # Push slightly past midpoint so det_J is shallowly negative (-1e-3 .. -1e-4)
+        uv_bad[0] = mid + 1.0005 * (mid - uv_rest[0])
+        if count_flipped_triangles_np(uv_bad, faces) == 0:
+            uv_bad[0] = mid - 1.0005 * (uv_rest[0] - mid)
+
+        # Also create a separate non-flipped sliver (0 < det_J ~ 4e-4) at a distant interior vertex
+        far_v = 65
+        inc_far = np.flatnonzero(np.any(faces == far_v, axis=1))
+        f_far = faces[inc_far[0]]
+        far_others = [int(v) for v in f_far if int(v) != far_v]
+        far_mid = 0.5 * (uv_rest[far_others[0]] + uv_rest[far_others[1]])
+        uv_bad[far_v] = far_mid + 0.0005 * (uv_rest[far_v] - far_mid)
+
+        assert count_flipped_triangles_np(uv_bad, faces) >= 1
+        assert _min_normalized_det(uv_bad, faces, areas) < 0.0
+
+        uv_clean = untangle_garanzha_all(
+            uv_bad, faces, m00, m01, m11, areas, min_det_margin=0.03
+        )
+        assert count_flipped_triangles_np(uv_clean, faces) == 0
+        assert _min_normalized_det(uv_clean, faces, areas) >= 0.02
+
+    def test_local_velocity_smoothing_unfreezes_sliver_with_bulk_translation(self):
+        """Local Jacobi velocity smoothing is translation-invariant and escapes sliver step-capping."""
+        import igl
+        import scipy.sparse as sp
+        from autoflatten.backend.riga.solver import (
+            _build_positive_cot_laplacian,
+            _run_sobolev_lbfgs,
+            build_exact_jacobian_laplacian_coo,
+            sparse_local_velocity_smooth,
+        )
+
+        v3d, faces = _make_spherical_cap(radius=20.0, n_rings=10, max_theta=0.6)
+        n_v = len(v3d)
+        m00, m01, m11, areas = precompute_arap_frames(v3d, faces)
+        orig_area = float(np.sum(areas))
+        m_v = np.bincount(
+            faces.ravel(), weights=np.repeat(areas / 3.0, 3), minlength=n_v
+        )
+        r, c, v = build_exact_jacobian_laplacian_coo(faces, m00, m01, m11, areas)
+        l_arap = sp.csc_matrix((v, (r, c)), shape=(n_v, n_v))
+        l_pos = _build_positive_cot_laplacian(l_arap, n_v, 0.05)
+        q_prec = (l_pos + sp.diags((0.4 / orig_area) * m_v, format="csc")).tocsc()
+        mq_s = igl.min_quad_with_fixed_data()
+        igl.min_quad_with_fixed_precompute(
+            q_prec, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq_s
+        )
+
+        # 1. Exact translation invariance of sparse_local_velocity_smooth
+        q_csr = q_prec.tocsr()
+        q_nodiag = (q_csr - sp.diags(q_csr.diagonal())).tocsr()
+        q_nodiag.eliminate_zeros()
+        indptr = q_nodiag.indptr.astype(np.int32)
+        indices = q_nodiag.indices.astype(np.int32)
+
+        uv_flat = v3d[:, :2].copy()
+        rng = np.random.default_rng(42)
+        vel = 0.02 * rng.standard_normal(uv_flat.shape)
+        vel[faces[0, 0]] += np.array([3.5, -2.5])
+        shift = np.array([50.0, -30.0])
+        vel_shifted = vel + shift
+        seed = np.array([0], dtype=np.int32)
+        sparse_local_velocity_smooth(uv_flat, vel, faces, seed, indptr, indices)
+        sparse_local_velocity_smooth(uv_flat, vel_shifted, faces, seed, indptr, indices)
+        assert np.allclose(vel_shifted, vel + shift, atol=1e-12)
+
+        # 2. Unfreezing a sliver-capped Sobolev L-BFGS solve blocked by one hinge triangle
+        uv_rest = v3d[:, :2].copy()
+        uv_init = uv_rest * 0.6
+        f0 = faces[0]
+        a, b, c_v = int(f0[0]), int(f0[1]), int(f0[2])
+        mid_init = 0.5 * (uv_init[a] + uv_init[b])
+        uv_init[c_v] = mid_init + 1e-4 * (uv_init[c_v] - mid_init)
+        assert count_flipped_triangles_np(uv_init, faces) == 0
+
+        uv_tgt = uv_rest.copy()
+        mid_tgt = 0.5 * (uv_tgt[a] + uv_tgt[b])
+        uv_tgt[c_v] = mid_tgt - 0.25 * (uv_rest[c_v] - mid_tgt)
+
+        def _quad_fg(u, wg):
+            if count_flipped_triangles_np(u, faces) > 0:
+                return np.inf, np.zeros_like(u), np.full(4, np.inf)
+            diff = u - uv_tgt
+            qd = q_prec.dot(diff)
+            val = 0.5 * float(np.sum(diff * qd))
+            grad = qd if wg else np.zeros((1, 2))
+            return val, grad, np.array([val, 0.0, 0.0, 0.0])
+
+        stats_off: dict = {}
+        uv_off, f_off = _run_sobolev_lbfgs(
+            uv_init.copy(),
+            mq_s,
+            q_prec,
+            _quad_fg,
+            faces,
+            areas,
+            orig_area,
+            n_iters=15,
+            lbfgs_mem=8,
+            enable_local_step_smoothing=False,
+            stats_out=stats_off,
+        )
+        stats_on: dict = {}
+        uv_on, f_on = _run_sobolev_lbfgs(
+            uv_init.copy(),
+            mq_s,
+            q_prec,
+            _quad_fg,
+            faces,
+            areas,
+            orig_area,
+            n_iters=15,
+            lbfgs_mem=8,
+            enable_local_step_smoothing=True,
+            stats_out=stats_on,
+        )
+        assert count_flipped_triangles_np(uv_off, faces) == 0
+        assert count_flipped_triangles_np(uv_on, faces) == 0
+        assert stats_off["stalled"] is True
+        assert stats_on["stalled"] is False
+        assert stats_on["local_smoothed_iters"] >= 1
+        assert stats_on["step_sum"] > 100.0 * stats_off["step_sum"]
+        assert f_on < 0.01 * f_off
+
+    def test_stage3_stall_warning_and_solver_metrics(self, tmp_path):
+        """Stalled Stage 3 emits RuntimeWarning and healthy runs populate solver_metrics."""
+        from unittest import mock
+
+        nib = pytest.importorskip("nibabel")
+        v3d, faces = _make_spherical_cap(radius=20.0, n_rings=6, max_theta=0.7)
+
+        def _fake_stalled(uv, *args, stats_out=None, **kwargs):
+            if stats_out is not None:
+                stats_out.update(
+                    {
+                        "iters_run": 30,
+                        "step_sum": 1e-4,
+                        "median_step": 1e-5,
+                        "flip_capped_iters": 30,
+                        "local_smoothed_iters": 0,
+                        "converged_tol": False,
+                        "nonfinite_abort": False,
+                        "stalled": True,
+                    }
+                )
+            return uv, 100.0
+
+        fl = RigaFlattener(RigaConfig(verbose=False))
+        fl.load_arrays(v3d, faces)
+        with (
+            mock.patch(
+                "autoflatten.backend.riga.solver._run_sobolev_lbfgs",
+                side_effect=_fake_stalled,
+            ),
+            pytest.warns(RuntimeWarning, match="Stage 3"),
+        ):
+            fl.run()
+        assert fl.last_stage3_stalled is True
+        assert fl.last_stage3_stats["flip_capped_iters"] == 30
+
+        surf_dir = tmp_path / "sub-s3" / "surf"
+        surf_dir.mkdir(parents=True)
+        surf_path = surf_dir / "lh.fiducial"
+        patch_path = surf_dir / "lh.autoflatten.patch.3d"
+        out_path = surf_dir / "lh.autoflatten.flat.patch.3d"
+        nib.freesurfer.write_geometry(str(surf_path), v3d, faces.astype(np.int32))
+        write_patch(str(patch_path), v3d, np.arange(len(v3d), dtype=np.int32))
+
+        ret = get_backend("riga").flatten(
+            patch_path=str(patch_path),
+            surface_path=str(surf_path),
+            output_path=str(out_path),
+            preset="fast",
+            verbose=False,
+        )
+        assert ret.metrics["stage3_stalled"] is False
+        assert ret.metrics["stage3_step_sum"] > 0.0
+
+    def test_riga_config_issue90_options(self):
+        """RigaConfig validates untangle_min_det_margin and supports string overrides."""
+        with pytest.raises(ValueError, match="untangle_min_det_margin"):
+            RigaConfig(untangle_min_det_margin=-0.01)
+
+        cfg = RigaConfig().with_overrides(
+            ["untangle_min_det_margin=0.05", "stage3_local_step_smoothing=false"]
+        )
+        assert cfg.untangle_min_det_margin == pytest.approx(0.05)
+        assert cfg.stage3_local_step_smoothing is False

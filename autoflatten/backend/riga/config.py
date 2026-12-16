@@ -36,6 +36,8 @@ class RigaConfig(BackendConfig):
     anderson_memory: int = 8
     lbfgs_memory: int = 8
     untangle_max_passes: int = 6
+    untangle_min_det_margin: float = 0.03
+    stage3_local_step_smoothing: bool = True
     smacof_tol: float = 1e-6
     lbfgs_gtol: float = 1e-6
     lbfgs_ftol: float = 1e-7
@@ -52,6 +54,10 @@ class RigaConfig(BackendConfig):
             raise ValueError(f"fine_k_ring must be >= 1, got {self.fine_k_ring!r}.")
         if int(self.lbfgs_memory) < 0:
             raise ValueError(f"lbfgs_memory must be >= 0, got {self.lbfgs_memory!r}.")
+        if float(self.untangle_min_det_margin) < 0.0:
+            raise ValueError(
+                f"untangle_min_det_margin must be >= 0.0, got {self.untangle_min_det_margin!r}."
+            )
 
     def __post_init__(self) -> None:
         self.validate()
