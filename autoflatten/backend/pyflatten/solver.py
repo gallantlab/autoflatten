@@ -4,9 +4,9 @@ This module provides the SurfaceFlattener class for cortical surface flattening
 using FreeSurfer-style gradient descent with vectorized line search.
 """
 
+import inspect
 import os
 import time
-import warnings
 from typing import Callable, Optional
 
 import igl
@@ -14,16 +14,30 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .config import (
-    FlattenConfig,
-    NegativeAreaRemovalConfig,
-    SpringSmoothingConfig,
-    _default_phases,
-)
-from .distance import (
+from ...distance import (
     compute_kring_geodesic_distances,
     compute_kring_geodesic_distances_angular,
     distance_optimal_scale,
+    prepare_metric_data,
+)
+from ...io import extract_patch_faces, read_patch, read_surface, write_patch
+from ...mesh import (
+    TopologyError,
+    _emit_snapshot,
+    _wrap_callback,
+    align_to_freesurfer_orientation,
+    count_boundary_loops,
+    freesurfer_projection,
+    remove_isolated_vertices,
+    remove_small_components,
+    scale_to_area,
+    validate_topology,
+)
+from ..base import FlattenCancelledError
+from .config import (
+    NegativeAreaRemovalConfig,
+    PyflattenConfig,
+    SpringSmoothingConfig,
 )
 from .energy import (
     compute_2d_areas,
@@ -34,61 +48,13 @@ from .energy import (
     compute_undirected_metric_energy,
     get_vertices_with_negative_area,
     prepare_compact_smoothing_data,
-    prepare_metric_data,
     prepare_smoothing_data,
     prepare_undirected_metric_edges,
     smooth_gradient_compact,
 )
-from .init import coarse_to_fine_init, flipfree_init, scale_to_area
-from .mesh_utils import (
-    TopologyError,
-    _emit_snapshot,
-    _wrap_callback,
-    count_boundary_loops,
-    freesurfer_projection,
-    remove_isolated_vertices,
-    remove_small_components,
-    validate_topology,
-)
+from .init import flipfree_init
 
-# Import I/O functions from autoflatten.freesurfer
-from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_patch
-
-
-def align_to_freesurfer_orientation(
-    uv: np.ndarray, vertices: np.ndarray, faces: np.ndarray
-) -> np.ndarray:
-    """Orthogonally align a flat map to FreeSurfer's average-normal projection orientation.
-
-    A flip-free initialization (Tutte/LSCM) maps the patch boundary to a circle in an
-    *arbitrary* rotation/reflection, so the resulting flat map's orientation is undefined
-    relative to the convention downstream tools assume. That convention is set by
-    FreeSurfer's normal-axis initial projection (:func:`freesurfer_projection`) -- the
-    pipeline historically inherited it because the optimizer started from that projection.
-
-    This rotates and (if needed) reflects the final map -- no scaling, no shear -- to best
-    match the FreeSurfer projection of the same patch, so the output orientation is
-    consistent regardless of which initialization produced it. Determined purely from the
-    patch geometry; FreeSurfer is not invoked.
-
-    Args:
-        uv: (V, 2) final flat coordinates.
-        vertices: (V, 3) patch vertices (same array the projection init uses).
-        faces: (F, 3) patch faces.
-
-    Returns:
-        (V, 2) flat coordinates, centered at the origin and rotated/reflected to the
-        FreeSurfer-projection orientation. Scale is preserved.
-    """
-    ref = freesurfer_projection(np.asarray(vertices), np.asarray(faces))
-    uv = np.asarray(uv, dtype=float)
-    uc = uv - uv.mean(axis=0)
-    rc = ref - ref.mean(axis=0)
-    # Orthogonal Procrustes (reflection allowed): R minimizes ||uc @ R - rc||_F.
-    cross = uc.T @ rc
-    u_mat, _, vt = np.linalg.svd(cross)
-    rot = u_mat @ vt
-    return uc @ rot
+_LAX_MAP_HAS_BATCH_SIZE = "batch_size" in inspect.signature(jax.lax.map).parameters
 
 
 @jax.jit
@@ -581,7 +547,10 @@ class _FusedOptimizerBundle:
                 return l_dist * jd + l_nlarea * ja, (jd, ja)
 
             energy_0, (J_d_0, J_a_0) = _eval_ray(jnp.float32(0.0))
-            energies, (jds, jas) = jax.lax.map(_eval_ray, alphas, batch_size=3)
+            if _LAX_MAP_HAS_BATCH_SIZE:
+                energies, (jds, jas) = jax.lax.map(_eval_ray, alphas, batch_size=3)
+            else:
+                energies, (jds, jas) = jax.vmap(_eval_ray)(alphas)
 
             best_idx = jnp.argmin(energies)
             best_e = energies[best_idx]
@@ -887,38 +856,10 @@ def run_smoothed_optimization(
     grad_J_a_fn=None,
     snapshot_callback: Callable | None = None,
     _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    max_mm: float = 1000.0,
+    min_mm: float = 0.001,
 ) -> np.ndarray:
-    """Run gradient descent with FreeSurfer-style gradient smoothing.
-
-    Uses vectorized line search with quadratic refinement.
-    Convergence is based on relative SSE change (FreeSurfer v6.0.0 style).
-
-    Args:
-        uv_init: Initial UV coordinates
-        lambda_d: Weight for distance energy
-        lambda_a: Weight for area energy
-        smoothing_schedule: List of gradient averaging counts
-        neighbors_jax: (V, max_neighbors) neighbor indices
-        targets_jax: (V, max_neighbors) target distances
-        mask_jax: (V, max_neighbors) validity mask
-        faces_jax: (F, 3) face indices
-        smooth_neighbors_jax: Smoothing adjacency
-        smooth_mask_jax: Smoothing validity mask
-        smooth_counts_jax: Smoothing neighbor counts
-        avg_nbrs: Average number of neighbors per vertex (for gradient normalization)
-        iters_per_level: Max iterations per smoothing level
-        print_every: Print progress every N iterations
-        verbose: Print progress messages
-        base_tol: Base convergence tolerance
-        max_small: Max consecutive small steps
-        total_small_limit: Max total small steps
-        n_coarse_steps: Number of line search steps
-        grad_J_d_fn: Deprecated/kept for API compatibility.
-        grad_J_a_fn: Deprecated/kept for API compatibility.
-
-    Returns:
-        Optimized UV coordinates
-    """
     bundle = _get_optimizer_bundle(
         neighbors_jax,
         targets_jax,
@@ -948,6 +889,8 @@ def run_smoothed_optimization(
         print("-" * 100)
 
     for n_avg in smoothing_schedule:
+        if should_cancel is not None and should_cancel():
+            raise FlattenCancelledError()
         # FreeSurfer-style tolerance scaling (tighter at low n_avg)
         scaled_tol = float(base_tol * np.sqrt((n_avg + 1.0) / 1024.0))
 
@@ -957,7 +900,13 @@ def run_smoothed_optimization(
         if use_single_step:
             for i in range(iters_per_level):
                 uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
-                    uv, lambda_d, lambda_a, n_avg, n_coarse_steps
+                    uv,
+                    lambda_d,
+                    lambda_a,
+                    n_avg,
+                    n_coarse_steps,
+                    max_mm=max_mm,
+                    min_mm=min_mm,
                 )
 
                 iteration += 1
@@ -1068,6 +1017,8 @@ def run_smoothed_optimization(
                     total_small,
                     old_sse,
                     old_sse is not None,
+                    max_mm=max_mm,
+                    min_mm=min_mm,
                 )
 
                 steps_done_i = int(steps_done)
@@ -1187,6 +1138,9 @@ def remove_negative_area(
     orig_area: Optional[float] = None,
     snapshot_callback: Callable | None = None,
     _optimizer_bundle: Optional[_FusedOptimizerBundle] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    max_mm: float = 1000.0,
+    min_mm: float = 0.001,
 ) -> np.ndarray:
     """FreeSurfer-style negative area removal with vectorized line search.
 
@@ -1272,6 +1226,8 @@ def remove_negative_area(
     # Run through ALL l_dist_ratios (FreeSurfer always runs all 5, no early stopping)
     n_ratios = len(config.l_dist_ratios)
     for pass_idx in range(n_ratios):
+        if should_cancel is not None and should_cancel():
+            raise FlattenCancelledError()
         l_dist = config.l_dist_ratios[pass_idx]
 
         if verbose:
@@ -1309,7 +1265,13 @@ def remove_negative_area(
                         uv = _apply_area_preserving_scale(uv, faces_jax, orig_area)
 
                     uv, energy, alpha, J_d, J_a, n_flipped_j, pct_err_j = bundle.step(
-                        uv, lambda_d, lambda_a, n_avg, n_coarse_steps
+                        uv,
+                        lambda_d,
+                        lambda_a,
+                        n_avg,
+                        n_coarse_steps,
+                        max_mm=max_mm,
+                        min_mm=min_mm,
                     )
 
                     iteration += 1
@@ -1394,6 +1356,8 @@ def remove_negative_area(
                         total_small,
                         old_sse,
                         old_sse is not None,
+                        max_mm=max_mm,
+                        min_mm=min_mm,
                     )
 
                     steps_done_i = int(steps_done)
@@ -1590,19 +1554,20 @@ class SurfaceFlattener:
         >>> flattener.save_result(uv, "lh.flat.patch.3d")
     """
 
-    def __init__(self, config: FlattenConfig):
+    def __init__(self, config: Optional[PyflattenConfig] = None):
         """Initialize flattener with configuration.
 
         Args:
             config: Flattening configuration
         """
-        self.config = config
+        self.config = config or PyflattenConfig()
 
-        # Mesh data (set by load_data)
+        # Mesh data (set by load_data or load_arrays)
         self.vertices: Optional[np.ndarray] = None
         self.faces: Optional[np.ndarray] = None
         self.fiducial_vertices: Optional[np.ndarray] = None
         self.orig_indices: Optional[np.ndarray] = None
+        self.is_border: Optional[np.ndarray] = None
         self.orig_area: Optional[float] = None  # Original 3D patch surface area
         self._boundary_loop: Optional[np.ndarray] = None
 
@@ -1634,8 +1599,50 @@ class SurfaceFlattener:
         self._undirected_edges = None
         self._compact_smooth = None
         self._optimizer_bundle: Optional[_FusedOptimizerBundle] = None
-        self._last_coarse_init_used: bool = False
-        self._last_coarse_init_time_s: float = 0.0
+        self.last_distance_error: Optional[float] = None
+        self.last_optimal_scale: Optional[float] = None
+        self.last_flipped_init: Optional[int] = None
+        self.last_flipped_final: Optional[int] = None
+
+    def load_arrays(
+        self,
+        vertices_fiducial: np.ndarray,
+        faces: np.ndarray,
+        ref_vertices: Optional[np.ndarray] = None,
+        orig_indices: Optional[np.ndarray] = None,
+        is_border: Optional[np.ndarray] = None,
+        validate: bool = False,
+    ) -> None:
+        """Load an in-memory disk-topology patch without reading files from disk."""
+        v_fid = np.ascontiguousarray(vertices_fiducial, dtype=np.float64)
+        f_arr = np.ascontiguousarray(faces, dtype=np.int64)
+        v_ref = (
+            np.ascontiguousarray(ref_vertices, dtype=np.float64)
+            if ref_vertices is not None
+            else v_fid
+        )
+        self.fiducial_vertices = v_fid
+        self.vertices = v_ref
+        self.faces = f_arr
+        self.orig_indices = (
+            np.asarray(orig_indices, dtype=np.int64)
+            if orig_indices is not None
+            else np.arange(len(v_fid), dtype=np.int64)
+        )
+        self.is_border = (
+            np.asarray(is_border, dtype=np.int32)
+            if is_border is not None
+            else np.zeros(len(v_fid), dtype=np.int32)
+        )
+        if validate:
+            validate_topology(v_ref, f_arr, strict=self.config.strict_topology)
+        self._boundary_loop = igl.boundary_loop(f_arr)
+        self.orig_area = compute_3d_surface_area(v_ref, f_arr)
+        if self.orig_area <= 0.0:
+            raise ValueError(
+                f"Surface has non-positive area ({self.orig_area:.6f}). "
+                "Cannot flatten degenerate mesh."
+            )
 
     def load_data(self, patch_path: str, surface_path: str) -> None:
         """Load patch and surface data.
@@ -1945,50 +1952,12 @@ class SurfaceFlattener:
 
         ``"tutte"`` / ``"lscm"``: a flip-free (or near-flip-free) map via
         :func:`flipfree_init`, rescaled to match the 3D patch area with
-        :func:`scale_to_area`. ``config.initial_scale`` does not apply on this path --
-        ``scale_to_area`` already sets the scale.
+        :func:`scale_to_area`.
 
         ``"freesurfer"``: the legacy normal-axis projection (:func:`freesurfer_projection`),
-        followed by the ``config.initial_scale`` global scale that compensates for its
-        projection-induced shrinkage (FreeSurfer default is 3.0).
-
-        Returns:
-            (V, 2) initial UV coordinates
+        followed by ``config.initial_scale``.
         """
-        self._last_coarse_init_used = False
-        self._last_coarse_init_time_s = 0.0
         method = self.config.init_method
-        c2f = getattr(self.config, "coarse_to_fine", None)
-        if c2f is not None and c2f.enabled:
-            if self.orig_area is None:
-                raise RuntimeError(
-                    "orig_area is not set; call load_data before initial_projection."
-                )
-            fallback = method if method in ("tutte", "lscm") else "tutte"
-            ref_v = (
-                self.fiducial_vertices
-                if self.fiducial_vertices is not None
-                else self.vertices
-            )
-            t0_c2f = time.perf_counter()
-            # Keep the decimated coarse proxy solve quadratic (b=0, raw multiplicity):
-            # coarse Tutte disk initialization starts with 3x-8x rim stretch that
-            # unfolds fastest and most isotropically under quadratic springs; fine-mesh
-            # hotspot suppression (TopDeg + stretch_stiffening) then refines borders.
-            uv, used_coarse = coarse_to_fine_init(
-                fiducial_vertices=ref_v,
-                patch_vertices=self.vertices,
-                faces=np.asarray(self.faces),
-                orig_area=self.orig_area,
-                c2f_config=c2f,
-                boundary=self._boundary_loop,
-                fallback_method=fallback,
-                verbose=self.config.verbose,
-            )
-            self._last_coarse_init_time_s = time.perf_counter() - t0_c2f
-            self._last_coarse_init_used = used_coarse
-            return uv
-
         if method in ("tutte", "lscm"):
             if self.orig_area is None:
                 raise RuntimeError(
@@ -2004,14 +1973,10 @@ class SurfaceFlattener:
             return uv
         elif method == "freesurfer":
             uv = freesurfer_projection(self.vertices, self.faces)
-
-            # Apply initial global scale to compensate for projection shrinkage
-            # (FreeSurfer default: 3.0, see mris_flatten.c:509)
             scale = self.config.initial_scale
             if scale != 1.0:
                 centroid = np.mean(uv, axis=0)
                 uv = (uv - centroid) * scale + centroid
-
             return uv
         else:
             raise ValueError(
@@ -2019,40 +1984,60 @@ class SurfaceFlattener:
                 "Valid values are 'tutte', 'lscm', 'freesurfer'."
             )
 
-    def run(self, snapshot_callback: Callable | None = None) -> np.ndarray:
-        """Run complete optimization pipeline.
+    def compute_vertex_distortion_pct(self, uv: np.ndarray) -> np.ndarray:
+        """Compute per-vertex mean % metric distortion from prepared k-ring edges."""
+        n_v = len(uv)
+        if n_v == 0 or self._undirected_edges is None:
+            return np.zeros(n_v, dtype=np.float64)
+        eu_j, ev_j, et_j, _, _, _ = self._undirected_edges
+        eu = np.asarray(eu_j)
+        ev = np.asarray(ev_j)
+        et = np.asarray(et_j, dtype=np.float64)
+        valid = et > 1e-6
+        if not np.any(valid):
+            return np.zeros(n_v, dtype=np.float64)
+        d2d = np.linalg.norm(uv[ev[valid]] - uv[eu[valid]], axis=1)
+        rel = 100.0 * np.abs(d2d - et[valid]) / et[valid]
+        v_sum = np.bincount(eu[valid], weights=rel, minlength=n_v) + np.bincount(
+            ev[valid], weights=rel, minlength=n_v
+        )
+        v_cnt = np.bincount(eu[valid], minlength=n_v) + np.bincount(
+            ev[valid], minlength=n_v
+        )
+        return np.where(v_cnt > 0, v_sum / np.maximum(v_cnt, 1), 0.0)
 
-        Parameters
-        ----------
-        snapshot_callback : callable, optional
-            If provided, called after each optimization iteration with
-            ``uv`` (numpy array of shape (V, 2)) and a ``metadata`` keyword
-            argument, e.g. ``callback(uv, metadata=meta_dict)``. This is
-            useful for capturing intermediate states for animation or logging.
-            The callback should accept a ``metadata`` parameter
-            (e.g. ``def cb(uv, metadata=None): ...``).
-
-        Returns
-        -------
-        ndarray of shape (V, 2)
-            Optimized UV coordinates.
-        """
+    def run(
+        self,
+        snapshot_callback: Callable | None = None,
+        uv_init: Optional[np.ndarray] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> np.ndarray:
+        """Run complete optimization pipeline."""
         if self._compute_energies is None:
             raise RuntimeError("Must call prepare_optimization before run")
 
-        # Track total elapsed time
+        if should_cancel is not None and should_cancel():
+            raise FlattenCancelledError()
+
         total_start_time = time.time()
 
         config = self.config
         verbose = config.verbose
+        self.last_distance_error = None
+        self.last_optimal_scale = None
+        self.last_flipped_init = None
+        self.last_flipped_final = None
 
         if verbose:
             print("\n" + "=" * 85)
             print("FREESURFER-STYLE OPTIMIZATION (Vectorized Quadratic Line Search)")
             print("=" * 85)
 
-        # Initial projection
-        uv = self.initial_projection()
+        uv = (
+            np.asarray(uv_init, dtype=np.float64)
+            if uv_init is not None
+            else self.initial_projection()
+        )
 
         snapshot_callback = _emit_snapshot(
             snapshot_callback,
@@ -2063,6 +2048,7 @@ class SurfaceFlattener:
         uv_jax = jnp.asarray(uv)
 
         n_flipped_init = int(count_flipped_triangles(uv_jax, self.faces_jax))
+        self.last_flipped_init = n_flipped_init
         if verbose:
             print(f"Initial projection: {n_flipped_init} flipped triangles")
 
@@ -2081,8 +2067,6 @@ class SurfaceFlattener:
 
         # Phase 0: Negative area removal
         if config.negative_area_removal.enabled:
-            # Only apply area-preserving scaling if enabled in config
-            # FreeSurfer has this step commented out, so it's disabled by default
             scale_orig_area = (
                 self.orig_area if config.negative_area_removal.scale_area else None
             )
@@ -2108,41 +2092,17 @@ class SurfaceFlattener:
                 orig_area=scale_orig_area,
                 snapshot_callback=_wrap_callback(snapshot_callback, "nar"),
                 _optimizer_bundle=self._optimizer_bundle,
+                should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
         # Main optimization phases
-        phases_to_run = config.phases
-        c2f = getattr(config, "coarse_to_fine", None)
-        if (
-            c2f is not None
-            and c2f.enabled
-            and not self._last_coarse_init_used
-            and any(p.enabled for p in phases_to_run)
-            and max(
-                (
-                    max(p.smoothing_schedule)
-                    for p in phases_to_run
-                    if p.enabled and p.smoothing_schedule
-                ),
-                default=0,
-            )
-            < 256
-        ):
-            warnings.warn(
-                "Coarse-to-fine init fell back to single-scale init; running default "
-                "coarse smoothing schedule to guarantee global unfolding.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            disabled_names = {p.name for p in config.phases if not p.enabled}
-            phases_to_run = _default_phases()
-            for p in phases_to_run:
-                if p.name in disabled_names:
-                    p.enabled = False
-
-        for phase_idx, phase in enumerate(phases_to_run):
+        for phase_idx, phase in enumerate(config.phases):
             if not phase.enabled:
                 continue
+            if should_cancel is not None and should_cancel():
+                raise FlattenCancelledError()
 
             if verbose:
                 print("\n" + "=" * 85)
@@ -2193,6 +2153,9 @@ class SurfaceFlattener:
                 grad_J_a_fn=self._grad_J_a,
                 snapshot_callback=phase_callback,
                 _optimizer_bundle=self._optimizer_bundle,
+                should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
         # Final negative area removal (FreeSurfer step 3)
@@ -2245,6 +2208,9 @@ class SurfaceFlattener:
                 orig_area=None,  # No area-preserving scaling for final NAR
                 snapshot_callback=_wrap_callback(snapshot_callback, "final_nar"),
                 _optimizer_bundle=self._optimizer_bundle,
+                should_cancel=should_cancel,
+                max_mm=config.line_search.max_mm,
+                min_mm=config.line_search.min_mm,
             )
 
             # Safety unflip polish: when stretch_stiffening > 0 and Final NAR's last
@@ -2290,6 +2256,9 @@ class SurfaceFlattener:
                         snapshot_callback, "final_nar_polish"
                     ),
                     _optimizer_bundle=self._optimizer_bundle,
+                    should_cancel=should_cancel,
+                    max_mm=config.line_search.max_mm,
+                    min_mm=config.line_search.min_mm,
                 )
 
         # Final spring smoothing
@@ -2316,6 +2285,7 @@ class SurfaceFlattener:
         # count_flipped_triangles (it keys on area <= 0), reporting a flip-free map as fully
         # flipped.
         n_flipped_final = int(count_flipped_triangles(jnp.asarray(uv), self.faces_jax))
+        self.last_flipped_final = n_flipped_final
 
         # Orientation: a flip-free init (Tutte/LSCM) leaves the map's rotation/reflection
         # arbitrary; align it to FreeSurfer's normal-projection orientation so downstream
@@ -2357,6 +2327,7 @@ class SurfaceFlattener:
             if s_opt != 1.0:
                 centroid = uv.mean(axis=0)
                 uv = (uv - centroid) * s_opt + centroid
+            self.last_optimal_scale = float(s_opt)
             if verbose:
                 print(f"Distance-optimal output scale: x{s_opt:.4f}")
 
@@ -2367,6 +2338,7 @@ class SurfaceFlattener:
                 uv_jax, self.neighbors_jax, self.targets_jax, self.mask_jax
             )
         )
+        self.last_distance_error = mean_pct_error
 
         # Calculate total elapsed time
         total_elapsed = time.time() - total_start_time

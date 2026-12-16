@@ -1,17 +1,28 @@
-"""Utility functions to interface with FreeSurfer."""
+"""Pure FreeSurfer and JSON file I/O utilities for AutoFlatten.
 
+This module provides dependency-light surface, patch, label, annotation,
+and JSON reading/writing functions without invoking FreeSurfer binaries or JAX.
+"""
+
+from __future__ import annotations
+
+import json
 import os
-import shlex
-import shutil
 import stat
 import struct
-import subprocess
-import tempfile
+from pathlib import Path
+from typing import Optional
 
 import nibabel as nib
 import numpy as np
 
 _PATCH_RECORD_DTYPE = np.dtype([("raw_idx", ">i4"), ("xyz", ">f4", (3,))])
+
+_MAX_PATCH_VERTICES = 5_000_000
+_MAX_ANNOT_BYTES = 128 * 1024 * 1024
+_MAX_ANNOT_VERTICES = 5_000_000
+_MAX_ANNOT_ENTRIES = 100_000
+_MAX_ANNOT_NAME_LEN = 4096
 
 
 def read_surface(filepath):
@@ -68,138 +79,49 @@ def load_surface(subject, type, hemi, subjects_dir=None):
     return read_surface(surf_file)
 
 
-def is_freesurfer_available():
-    """
-    Check if FreeSurfer is installed and accessible.
+def find_base_surface(patch_path: str) -> Optional[str]:
+    """Auto-detect the base surface from a patch file path.
+
+    If the patch is in a FreeSurfer directory structure, attempts to find
+    the corresponding fiducial or smoothwm surface.
+
+    Parameters
+    ----------
+    patch_path : str
+        Path to the patch file
 
     Returns
     -------
-    bool
-        True if FreeSurfer is available, False otherwise
+    str or None
+        Path to the base surface, or None if not found
     """
-    try:
-        # Try to run a simple FreeSurfer command
-        subprocess.run(
-            ["mri_info", "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        return True
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return False
+    patch_path_obj = Path(patch_path)
 
+    hemi = None
+    name = patch_path_obj.name
+    if name.startswith("lh."):
+        hemi = "lh"
+    elif name.startswith("rh."):
+        hemi = "rh"
 
-def setup_freesurfer(freesurfer_home=None, subjects_dir=None):
-    """
-    Set up FreeSurfer environment variables within a Jupyter notebook
+    if hemi is None:
+        return None
 
-    Parameters:
-    -----------
-    freesurfer_home : str, optional
-        Path to FreeSurfer installation directory.
-        If None, will try to use existing FREESURFER_HOME or default locations
-    subjects_dir : str, optional
-        Path to subjects directory. If None, will use existing SUBJECTS_DIR
-        or default to $FREESURFER_HOME/subjects
+    surf_dir = patch_path_obj.parent
 
-    Returns:
-    --------
-    bool
-        True if setup was successful, False otherwise
-    """
-    # Try to find FreeSurfer home directory
-    if freesurfer_home is None:
-        # Check if already set
-        freesurfer_home = os.environ.get("FREESURFER_HOME")
+    fiducial = surf_dir / f"{hemi}.fiducial"
+    if fiducial.exists():
+        return str(fiducial)
 
-        # If not set, try common locations
-        if not freesurfer_home:
-            common_locations = [
-                "/usr/local/freesurfer",
-                "/opt/freesurfer",
-                "/Applications/freesurfer",
-                os.path.expanduser("~/freesurfer"),
-            ]
+    smoothwm = surf_dir / f"{hemi}.smoothwm"
+    if smoothwm.exists():
+        return str(smoothwm)
 
-            for loc in common_locations:
-                if os.path.exists(loc):
-                    freesurfer_home = loc
-                    break
-
-    if not freesurfer_home or not os.path.exists(freesurfer_home):
-        print(
-            "FreeSurfer installation not found. Please specify the path to FreeSurfer."
-        )
-        return False
-
-    # Set essential FreeSurfer environment variables
-    os.environ["FREESURFER_HOME"] = freesurfer_home
-
-    # Handle subjects directory
-    if subjects_dir is None:
-        # Keep existing SUBJECTS_DIR if set
-        subjects_dir = os.environ.get("SUBJECTS_DIR")
-        if not subjects_dir:
-            # Default to $FREESURFER_HOME/subjects
-            subjects_dir = os.path.join(freesurfer_home, "subjects")
-
-    # Ensure the subjects directory exists
-    if not os.path.exists(subjects_dir):
-        print(
-            f"Warning: Subjects directory {subjects_dir} does not exist. Creating it..."
-        )
-        try:
-            os.makedirs(subjects_dir, exist_ok=True)
-        except Exception as e:
-            print(f"Failed to create subjects directory: {e}")
-
-    os.environ["SUBJECTS_DIR"] = subjects_dir
-    print(f"Using subjects directory: {subjects_dir}")
-
-    # Set PATH to include FreeSurfer binaries
-    fs_bin = os.path.join(freesurfer_home, "bin")
-    current_path = os.environ.get("PATH", "")
-    if fs_bin not in current_path:
-        os.environ["PATH"] = f"{fs_bin}:{current_path}"
-
-    # FreeSurfer configuration file
-    fs_setup = os.path.join(freesurfer_home, "SetUpFreeSurfer.sh")
-    if os.path.exists(fs_setup):
-        # Get environment variables from the setup script
-        try:
-            # This command sources the FreeSurfer setup and prints all environment variables
-            cmd = f"source {shlex.quote(fs_setup)} && env"
-            output = subprocess.check_output(cmd, shell=True, executable="/bin/bash")
-            output = output.decode("utf-8")
-
-            # Parse and set environment variables
-            for line in output.split("\n"):
-                if "=" in line:
-                    key, value = line.split("=", 1)
-                    # Don't overwrite SUBJECTS_DIR with the one from the script
-                    if key != "SUBJECTS_DIR":
-                        os.environ[key] = value
-
-            print(f"FreeSurfer environment set up successfully from {fs_setup}")
-        except subprocess.CalledProcessError:
-            print(f"Failed to source {fs_setup}, continuing with basic setup")
-
-    # Verify setup
-    try:
-        version = subprocess.check_output(
-            ["mri_info", "--version"], stderr=subprocess.STDOUT
-        )
-        print(f"FreeSurfer setup successful: {version.decode('utf-8').strip()}")
-        return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print("FreeSurfer setup incomplete. Tools may not work correctly.")
-        return False
+    return None
 
 
 def create_patch_file(filename, vertices, faces, vertex_dict, coords=None):
-    """
-    Create a FreeSurfer patch file based on vertex and face information
+    """Create a FreeSurfer patch file based on vertex and face information.
 
     Parameters
     ----------
@@ -231,7 +153,7 @@ def create_patch_file(filename, vertices, faces, vertex_dict, coords=None):
 
     # Collect all vertices to exclude using a boolean mask for fast lookup
     excluded_mask = np.zeros(n_vertices, dtype=bool)
-    for key, verts in vertex_dict.items():
+    for verts in vertex_dict.values():
         for v in verts:
             excluded_mask[int(v)] = True
 
@@ -280,13 +202,6 @@ def create_patch_file(filename, vertices, faces, vertex_dict, coords=None):
 def create_patch_from_keep(filename, vertices, faces, keep_indices, coords=None):
     """Create a patch file from a positive keep-set (the region to flatten).
 
-    The patch is normally defined by *excluding* vertices (medial wall + cuts). When the
-    region to flatten is known directly -- e.g. a single anatomical parcel -- it is clearer
-    to specify which vertices to KEEP than to label their complement as a "medial wall".
-    This inverts the keep-set to an exclusion set and delegates to :func:`create_patch_file`,
-    so, as there, a kept vertex is written only if at least one face has all three of its
-    vertices in the keep set; isolated keep vertices are dropped.
-
     Parameters
     ----------
     filename : str
@@ -296,8 +211,7 @@ def create_patch_from_keep(filename, vertices, faces, keep_indices, coords=None)
     faces : array-like
         Array of face indices with shape ``(n_faces, 3)``.
     keep_indices : array-like of int
-        Vertex indices to KEEP in the patch; every other vertex is excluded. Boolean
-        masks are rejected; convert them with ``np.flatnonzero`` first.
+        Vertex indices to KEEP in the patch; every other vertex is excluded.
     coords : array-like, optional
         Alternative coordinates to store (e.g. inflated). If None, uses ``vertices``.
 
@@ -307,12 +221,6 @@ def create_patch_from_keep(filename, vertices, faces, keep_indices, coords=None)
         The filename of the created patch file.
     patch_vertices : list
         List of vertices included in the patch file.
-
-    Raises
-    ------
-    ValueError
-        If ``keep_indices`` is a boolean mask, is empty, or contains an index outside
-        ``[0, n_vertices)``.
     """
     n_vertices = len(vertices)
     keep_arr = np.asarray(keep_indices)
@@ -334,31 +242,10 @@ def create_patch_from_keep(filename, vertices, faces, keep_indices, coords=None)
 
 
 def create_label_file(vertex_ids, subject, hemi, output_file):
-    """
-    Create a FreeSurfer label file from a list of vertex IDs
-
-    Parameters:
-    -----------
-    vertex_ids : list or array
-        List of vertex IDs to include in the label
-    subject : str
-        Subject ID (needed for the header)
-    hemi : str
-        Hemisphere ('lh' or 'rh')
-    output_file : str
-        Path to output label file
-    """
-    # Header information
+    """Create a FreeSurfer label file from a list of vertex IDs."""
     header = f"#!ascii label  , from subject {subject} {hemi}"
+    coords, _ = load_surface(subject, "inflated", hemi)
 
-    # FreeSurfer label files contain 5 columns:
-    # vertex_id  x  y  z  value
-    # We need to get the coordinates for each vertex
-
-    # Get the surface coordinates from the subject's surface file
-    coords, polys = load_surface(subject, "inflated", hemi)
-
-    # Create the label data
     vertex_ids = np.asarray(vertex_ids)
     n_vertices = len(vertex_ids)
     label_data = np.zeros((n_vertices, 5))
@@ -366,7 +253,6 @@ def create_label_file(vertex_ids, subject, hemi, output_file):
     label_data[:, 1:4] = coords[vertex_ids]
     label_data[:, 4] = 1.0
 
-    # Write the file
     with open(output_file, "w") as f:
         f.write(header + "\n")
         f.write(str(n_vertices) + "\n")
@@ -376,436 +262,26 @@ def create_label_file(vertex_ids, subject, hemi, output_file):
 
 
 def read_freesurfer_label(label_file):
-    """
-    Parse a FreeSurfer label file and extract vertex IDs.
-
-    Parameters:
-    -----------
-    label_file : str
-        Path to the FreeSurfer label file
-
-    Returns:
-    --------
-    vertices : list
-        List of vertex IDs (integers) in the label
-    """
+    """Parse a FreeSurfer label file and extract vertex IDs."""
     vertices = []
 
     with open(label_file, "r") as f:
         lines = f.readlines()
-
-        # Skip header lines (first line is a comment, second is vertex count)
-        # Header format: #!ascii label, from subject subject_name hemi
-        # Second line: number of vertices
         header_line_count = 2
-
-        # Get number of vertices from the second line
         num_vertices = int(lines[1].strip())
 
-        # Parse vertex IDs (first column in the data)
         for i in range(header_line_count, len(lines)):
             line = lines[i].strip()
-            if line and not line.startswith("#"):  # Skip empty lines and comments
-                # Format: vertex_id x y z value
+            if line and not line.startswith("#"):
                 parts = line.split()
-                if len(parts) >= 5:  # Ensure line has all components
+                if len(parts) >= 5:
                     vertex_id = int(float(parts[0]))
                     vertices.append(vertex_id)
 
-    # Verify we got the expected number of vertices
     if len(vertices) != num_vertices:
         print(f"Warning: Expected {num_vertices} vertices but found {len(vertices)}")
 
     return np.array(sorted(vertices))
-
-
-def _build_mris_flatten_cmd(
-    seed=None,
-    threads=None,
-    distances=None,
-    n=None,
-    dilate=None,
-    passes=None,
-    tol=None,
-    extra_params=None,
-):
-    """
-    Build the command list for mris_flatten.
-
-    Parameters
-    ----------
-    seed : int
-        Random seed value to use with -seed flag
-    threads : int
-        Number of threads to use
-    distances : tuple of int
-        Distance parameters as a tuple (distance1, distance2)
-    n : int
-        Maximum number of iterations to run, used with -n flag
-    dilate : int
-        Number of dilations to perform, used with -dilate flag
-    passes : int
-        Number of passes to perform, used with -p flag
-    tol : float
-        Tolerance, used with -tol flag
-    extra_params : dict, optional
-        Dictionary of additional parameters to pass to mris_flatten as -key value pairs
-
-    Returns
-    -------
-    list
-        List of command line arguments for mris_flatten
-    """
-    cmd = ["mris_flatten"]
-
-    # Add mandatory parameters
-    if seed is not None:
-        cmd.extend(["-seed", str(seed)])
-    if threads is not None:
-        cmd.extend(["-threads", str(threads)])
-    if distances is not None:
-        cmd.extend(["-distances", str(distances[0]), str(distances[1])])
-    if n is not None:
-        cmd.extend(["-n", str(n)])
-    if dilate is not None:
-        cmd.extend(["-dilate", str(dilate)])
-    if passes is not None:
-        cmd.extend(["-p", str(passes)])
-    if tol is not None:
-        cmd.extend(["-tol", str(tol)])
-
-    # Add any extra parameters
-    if extra_params:
-        for key, value in extra_params.items():
-            if value is None:
-                cmd.append(f"-{key}")
-            elif isinstance(value, bool):
-                if value:  # Only add flag if True
-                    cmd.append(f"-{key}")
-            elif isinstance(value, (list, tuple)):
-                cmd.append(f"-{key}")
-                cmd.extend([str(v) for v in value])
-            else:
-                cmd.append(f"-{key}")
-                cmd.append(str(value))
-
-    return cmd
-
-
-def _resolve_subject_dir(subject, subjects_dir=None):
-    """
-    Resolve the subject's surf directory.
-
-    Parameters
-    ----------
-    subject : str
-        FreeSurfer subject identifier
-    subjects_dir : str, optional
-        Path to the FreeSurfer subjects directory. If None, uses the
-        SUBJECTS_DIR environment variable.
-
-    Returns
-    -------
-    str
-        Path to the subject's surf directory.
-
-    Raises
-    ------
-    ValueError
-        If the SUBJECTS_DIR environment variable is not set.
-    FileNotFoundError
-        If the subject's surf directory does not exist.
-    """
-    if subjects_dir is None:
-        subjects_dir = os.environ.get("SUBJECTS_DIR")
-    if not subjects_dir:
-        raise ValueError("SUBJECTS_DIR environment variable not set")
-    surf_dir = os.path.join(subjects_dir, subject, "surf")
-    if not os.path.isdir(surf_dir):
-        raise FileNotFoundError(f"Subject surf directory not found: {surf_dir}")
-    return surf_dir
-
-
-def _create_temp_surf_directory(subject, surf_dir, temp_root):
-    """
-    Create a temporary surf directory with symlinks to original FreeSurfer files.
-
-    This allows mris_flatten to run in an isolated environment without modifying
-    the original subject directory. Creates the structure:
-    {temp_root}/{subject}/surf/ with symlinks to all surface files.
-
-    Parameters
-    ----------
-    subject : str
-        FreeSurfer subject identifier
-    surf_dir : str
-        Original subject's surf directory (absolute path)
-    temp_root : str
-        Temporary directory root (from tempfile.mkdtemp)
-
-    Returns
-    -------
-    str
-        Path to temporary surf directory where mris_flatten should execute
-
-    Raises
-    ------
-    OSError
-        If temporary directory creation fails
-    """
-    import glob
-
-    # Create temp structure: {temp_root}/{subject}/surf/
-    temp_surf_dir = os.path.join(temp_root, subject, "surf")
-    os.makedirs(temp_surf_dir, exist_ok=True)
-
-    # Surface file patterns that mris_flatten might need
-    # These are common FreeSurfer surface files that should be accessible
-    surface_patterns = [
-        "*.white",  # White matter surface
-        "*.pial",  # Pial surface
-        "*.inflated",  # Inflated surface
-        "*.sphere",  # Spherical surface
-        "*.sphere.reg",  # Registered sphere
-        "*.smoothwm",  # Smoothed white matter
-        "*.orig",  # Original surface
-        "*.jacobian_white",  # Jacobian
-        "*.sulc",  # Sulcal depth
-        "*.curv",  # Curvature
-        "*.thickness",  # Cortical thickness
-        "*.area",  # Surface area
-        "*.volume",  # Volume
-        "*.avg_curv",  # Average curvature
-    ]
-
-    # Create symlinks for all existing surface files
-    linked_count = 0
-    for pattern in surface_patterns:
-        for orig_file in glob.glob(os.path.join(surf_dir, pattern)):
-            basename = os.path.basename(orig_file)
-            link_path = os.path.join(temp_surf_dir, basename)
-            if not os.path.exists(link_path):
-                try:
-                    os.symlink(orig_file, link_path)
-                    linked_count += 1
-                except OSError as e:
-                    print(f"Warning: Failed to create symlink for {basename}: {e}")
-
-    print(f"Created temporary surf directory with {linked_count} symlinked files")
-    return temp_surf_dir
-
-
-def _run_command(cmd, cwd, log_path, env=None):
-    """
-    Run a command and log its output.
-
-    Parameters
-    ----------
-    cmd : list
-        Command to execute as a list of arguments.
-    cwd : str
-        Working directory to execute the command in.
-    log_path : str
-        Path to the log file to write stdout and stderr.
-    env : dict, optional
-        Environment variables for the subprocess. If None, inherits current environment.
-
-    Returns
-    -------
-    int
-        Return code of the command.
-    """
-    print(f"Running command: {' '.join(cmd)}")
-    if env and "SUBJECTS_DIR" in env:
-        print(f"Using temporary SUBJECTS_DIR: {env['SUBJECTS_DIR']}")
-
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
-    with open(log_path, "w") as f:
-        f.write(proc.stdout)
-        f.write(proc.stderr)
-    return proc.returncode
-
-
-def run_mris_flatten(
-    subject,
-    hemi,
-    patch_file,
-    output_dir,
-    output_name=None,
-    seed=0,
-    threads=16,
-    distances=(15, 80),
-    n=200,
-    dilate=1,
-    passes=1,
-    tol=0.005,
-    extra_params=None,
-    overwrite=False,
-    debug=False,
-):
-    """
-    Run mris_flatten on a patch file to create a flattened surface.
-
-    Parameters
-    ----------
-    subject : str
-        FreeSurfer subject identifier
-    hemi : str
-        Hemisphere ('lh' or 'rh')
-    patch_file : str
-        Path to the input patch file. Must exist.
-    output_dir : str
-        Directory to save the final output flat patch file and its log.
-    output_name : str, optional
-        Base name for the output flat patch file (e.g., 'lh.myflat.patch.3d').
-        If None, a default name based on parameters will be generated.
-    seed : int, optional
-        Random seed value to use with -seed flag (default 0).
-    threads : int, optional
-        Number of threads to use (default 16).
-    distances : tuple of int, optional
-        Distance parameters as a tuple (distance1, distance2) (default: (15, 80)).
-    n : int, optional
-        Maximum number of iterations to run, used with -n flag (default 200).
-    dilate : int, optional
-        Number of dilations to perform, used with -dilate flag (default 1).
-    passes : int, optional
-        Number of passes to perform, used with -p flag (default 1).
-    tol : float, optional
-        Tolerance passed with -tol flag (default 0.005).
-    extra_params : dict, optional
-        Dictionary of additional parameters to pass to mris_flatten as -key value pairs.
-    overwrite : bool, optional
-        Whether to overwrite existing output files (default False).
-    debug : bool, optional
-        If True, preserve the temporary directory for debugging (default False).
-
-    Returns
-    -------
-    str
-        Path to the final output flat surface file in `output_dir`.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the input `patch_file` does not exist or the subject's surf directory cannot be found.
-    ValueError
-        If the `SUBJECTS_DIR` environment variable is not set.
-    RuntimeError
-        If the `mris_flatten` command fails.
-    """
-    # Validate input patch
-    if not os.path.isfile(patch_file):
-        raise FileNotFoundError(f"Input patch file not found: {patch_file}")
-
-    # Resolve original surf directory (for reading reference files only)
-    original_surf_dir = _resolve_subject_dir(subject)
-    os.makedirs(output_dir, exist_ok=True)
-
-    # Generate output filename if not provided
-    if output_name is None:
-        distances_str = f"distances{distances[0]:02d}{distances[1]:02d}"
-        output_name = f"{hemi}.autoflatten_{distances_str}_n{n}_dilate{dilate}"
-        if passes > 1:
-            output_name += f"_passes{passes}"
-        output_name += f"_seed{seed}"
-        output_name += ".flat.patch.3d"
-
-    final_flat_file = os.path.join(output_dir, output_name)
-    final_log_file = os.path.splitext(final_flat_file)[0] + ".log"
-    final_out_file = final_flat_file + ".out"
-
-    # Skip or remove existing outputs
-    if os.path.exists(final_flat_file):
-        if not overwrite:
-            print(f"{final_flat_file} exists, skipping (overwrite=False)")
-            return final_flat_file
-        for f in (final_flat_file, final_log_file, final_out_file):
-            if os.path.exists(f):
-                os.remove(f)
-
-    # Create temporary directory for isolated execution
-    temp_root = tempfile.mkdtemp(prefix="autoflatten_")
-    try:
-        # Create temporary surf directory with symlinks to original files
-        temp_surf_dir = _create_temp_surf_directory(
-            subject, original_surf_dir, temp_root
-        )
-
-        # Copy patch file to temp surf directory
-        patch_basename = os.path.basename(patch_file)
-        temp_patch = os.path.join(temp_surf_dir, patch_basename)
-        shutil.copy2(patch_file, temp_patch)
-        print(f"Copied patch file to temporary location: {temp_patch}")
-
-        # Prepare output file paths in temp directory
-        flat_basename = os.path.basename(final_flat_file)
-        temp_log = (
-            os.path.splitext(os.path.join(temp_surf_dir, flat_basename))[0] + ".log"
-        )
-        temp_out = os.path.join(temp_surf_dir, flat_basename + ".out")
-
-        # Build mris_flatten command
-        cmd = _build_mris_flatten_cmd(
-            seed, threads, distances, n, dilate, passes, tol, extra_params
-        )
-        cmd += [patch_basename, flat_basename]
-
-        # Create custom environment with temporary SUBJECTS_DIR
-        env = os.environ.copy()
-        env["SUBJECTS_DIR"] = temp_root
-
-        # Run mris_flatten from temp surf directory
-        ret = _run_command(cmd, cwd=temp_surf_dir, log_path=temp_log, env=env)
-
-        # Handle failure
-        if ret != 0:
-            # Copy logs to final output directory for debugging
-            if os.path.exists(temp_log):
-                shutil.copy2(temp_log, final_log_file)
-            if os.path.exists(temp_out):
-                shutil.copy2(temp_out, final_out_file)
-            raise RuntimeError(f"mris_flatten failed (see {final_log_file})")
-
-        # On success: copy all outputs to final location
-        src_flat = os.path.join(temp_surf_dir, flat_basename)
-        if not os.path.exists(src_flat):
-            raise RuntimeError(
-                f"mris_flatten succeeded but output file not found: {src_flat}"
-            )
-
-        shutil.copy2(src_flat, final_flat_file)
-        shutil.copy2(temp_log, final_log_file)
-        if os.path.exists(temp_out):
-            shutil.copy2(temp_out, final_out_file)
-
-        print(f"Flattening completed successfully: {final_flat_file}")
-        return final_flat_file
-
-    finally:
-        # Clean up temporary directory unless debug mode
-        if os.path.exists(temp_root):
-            if debug:
-                print(f"Debug mode: Preserving temporary directory at {temp_root}")
-            else:
-                try:
-                    shutil.rmtree(temp_root)
-                    print(f"Cleaned up temporary directory: {temp_root}")
-                except Exception as e:
-                    print(f"Warning: Failed to clean up {temp_root}: {e}")
-                    print("You may need to manually remove it.")
-
-
-# =============================================================================
-# Patch file I/O functions (for pyflatten integration)
-# =============================================================================
-
-
-_MAX_PATCH_VERTICES = 5_000_000
-_MAX_ANNOT_BYTES = 128 * 1024 * 1024
-_MAX_ANNOT_VERTICES = 5_000_000
-_MAX_ANNOT_ENTRIES = 100_000
-_MAX_ANNOT_NAME_LEN = 4096
 
 
 def parse_patch_bytes(raw_bytes, max_vertices=_MAX_PATCH_VERTICES):
@@ -870,12 +346,7 @@ def parse_patch_bytes(raw_bytes, max_vertices=_MAX_PATCH_VERTICES):
 
 
 def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
-    """
-    Read FreeSurfer binary patch file.
-
-    FreeSurfer patch files store vertices with their original surface indices.
-    Border vertices (on the cut boundary) have negative indices, interior
-    vertices have positive indices.
+    """Read FreeSurfer binary patch file.
 
     Parameters
     ----------
@@ -892,24 +363,6 @@ def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
         Original vertex indices in the full surface (0-based).
     is_border : ndarray of shape (N,) of bool
         True for border vertices (on the patch boundary).
-
-    Notes
-    -----
-    FreeSurfer patch binary format:
-    - Header: 2 big-endian int32 [-1, n_vertices]
-    - Per vertex: 1 int32 (signed index) + 3 float32 (x, y, z)
-    - Border vertices: negative index (-(idx + 1))
-    - Interior vertices: positive index (idx + 1)
-
-    The patch file does NOT contain face information. To get faces,
-    use `extract_patch_faces` with the original surface.
-
-    Examples
-    --------
-    >>> vertices, orig_idx, is_border = read_patch('lh.cortex.patch.3d')
-    >>> # Get faces from original surface
-    >>> _, orig_faces = load_surface(subject, 'white', 'lh')
-    >>> faces = extract_patch_faces(orig_faces, orig_idx)
     """
     with open(filepath, "rb") as fp:
         st = os.fstat(fp.fileno())
@@ -932,7 +385,6 @@ def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
                 f"(expected 0 <= n_vertices <= {int(max_vertices)})."
             )
 
-        # Validate file size before allocating/reading vertex payload
         expected_size = 16 * n_vertices
         if st.st_size - 8 < expected_size:
             avail = st.st_size - 8
@@ -950,7 +402,6 @@ def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
                 f"out of {n_vertices})"
             )
 
-    # Parse vertex data from pre-read buffer (vectorized zero-copy structured view)
     records = np.frombuffer(raw_data, dtype=_PATCH_RECORD_DTYPE, count=n_vertices)
     raw_idx = records["raw_idx"].astype(np.int64)
     if np.any(raw_idx == 0) or np.any(raw_idx == -(1 << 31)):
@@ -965,36 +416,10 @@ def read_patch(filepath, max_vertices=_MAX_PATCH_VERTICES):
 
 
 def write_patch(filepath, vertices, original_indices, is_border=None):
-    """
-    Write FreeSurfer binary patch file.
-
-    Parameters
-    ----------
-    filepath : str
-        Output path (e.g., 'lh.cortex.flat.patch.3d').
-    vertices : ndarray of shape (N, 2) or (N, 3)
-        Vertex coordinates. If 2D, z=0 is appended.
-    original_indices : ndarray of shape (N,)
-        Original vertex indices in the full surface (0-based).
-    is_border : ndarray of shape (N,) of bool, optional
-        True for border vertices. If None, all vertices are marked as interior.
-
-    Notes
-    -----
-    FreeSurfer patch binary format:
-    - Header: 2 big-endian int32 [-1, n_vertices]
-    - Per vertex: 1 int32 (signed index) + 3 float32 (x, y, z)
-    - Border vertices: negative index (-(idx + 1))
-    - Interior vertices: positive index (idx + 1)
-
-    Examples
-    --------
-    >>> write_patch('lh.flat.patch.3d', xy_flat, orig_idx, is_border)
-    """
+    """Write FreeSurfer binary patch file."""
     vertices = np.asarray(vertices, dtype=np.float32)
     original_indices = np.asarray(original_indices, dtype=np.int32)
 
-    # Handle 2D input
     if vertices.ndim == 2 and vertices.shape[1] == 2:
         vertices = np.column_stack(
             [vertices, np.zeros(len(vertices), dtype=np.float32)]
@@ -1007,7 +432,6 @@ def write_patch(filepath, vertices, original_indices, is_border=None):
     else:
         is_border = np.asarray(is_border, dtype=bool)
 
-    # Convert to int64 before negating so uint32 inputs never wrap around
     idx64 = np.asarray(original_indices, dtype=np.int64)
     raw_idx = np.where(is_border, -(idx64 + 1), idx64 + 1).astype(">i4")
 
@@ -1022,32 +446,7 @@ def write_patch(filepath, vertices, original_indices, is_border=None):
 
 
 def extract_patch_faces(faces, patch_indices):
-    """
-    Extract faces for a patch from the original surface.
-
-    Given the original surface faces and the vertex indices in the patch,
-    returns faces that have all three vertices in the patch, re-indexed
-    to patch-local indices.
-
-    Parameters
-    ----------
-    faces : ndarray of shape (F, 3)
-        Original surface faces.
-    patch_indices : ndarray of shape (N,)
-        Original vertex indices that are in the patch.
-
-    Returns
-    -------
-    patch_faces : ndarray of shape (G, 3)
-        Faces with vertices re-indexed to patch-local indices (0 to N-1).
-
-    Examples
-    --------
-    >>> vertices, orig_idx, is_border = read_patch('lh.cortex.patch.3d')
-    >>> _, orig_faces = load_surface(subject, 'white', 'lh')
-    >>> faces = extract_patch_faces(orig_faces, orig_idx)
-    """
-    # Handle empty inputs
+    """Extract faces for a patch from the original surface."""
     if len(faces) == 0 or len(patch_indices) == 0:
         return np.zeros((0, 3), dtype=np.int32)
 
@@ -1056,7 +455,6 @@ def extract_patch_faces(faces, patch_indices):
     if int(patch_indices.min()) < 0:
         raise ValueError("patch_indices must contain only non-negative vertex indices.")
 
-    # Bound lookup arrays by the surface face index range (never by rogue patch indices)
     max_face_idx = int(faces.max())
     if max_face_idx < 0:
         return np.zeros((0, 3), dtype=np.int32)
@@ -1069,14 +467,12 @@ def extract_patch_faces(faces, patch_indices):
     in_patch = np.zeros(max_idx, dtype=bool)
     in_patch[valid_orig] = True
 
-    # Filter faces where all 3 vertices are in the patch (vectorized)
     face_mask = in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
     selected_faces = faces[face_mask]
 
     if len(selected_faces) == 0:
         return np.zeros((0, 3), dtype=np.int32)
 
-    # Build remapping array from original index to patch-local index
     old_to_new = np.full(max_idx, -1, dtype=np.int32)
     old_to_new[valid_orig] = np.flatnonzero(valid_mask).astype(np.int32)
 
@@ -1087,8 +483,6 @@ def extract_patch_faces(faces, patch_indices):
 # FreeSurfer Color Table LUT & Cortical Parcellation (.annot) I/O
 # =============================================================================
 
-# Official FreeSurferColorLUT.txt / colortable_desikan_killiany.txt RGB entries
-# (indices 1000..1035 for ctx-lh-* and 2000..2035 for ctx-rh-*).
 DESIKAN_KILLIANY_LUT = {
     "unknown": (25, 5, 25),
     "bankssts": (25, 100, 40),
@@ -1132,25 +526,7 @@ _UNKNOWN_PARCEL_NAMES = {"", "unknown", "none", "???", "unlabeled"}
 
 
 def read_freesurfer_lut(lut_path=None):
-    """Read a FreeSurfer color lookup table (``FreeSurferColorLUT.txt``).
-
-    Starts with the built-in Desikan-Killiany cortical lookup table
-    (``FreeSurferColorLUT.txt`` entries 1000..1035 / 2000..2035) and overlays
-    entries from ``lut_path`` when provided, or from
-    ``$FREESURFER_HOME/FreeSurferColorLUT.txt`` if available.
-
-    Parameters
-    ----------
-    lut_path : str or os.PathLike, optional
-        Explicit path to a FreeSurfer LUT text file. If None, checks
-        ``$FREESURFER_HOME/FreeSurferColorLUT.txt`` when present.
-
-    Returns
-    -------
-    lut : dict of {str: tuple of (int, int, int)}
-        Mapping from FreeSurfer structure name to ``(R, G, B)`` integers in
-        ``[0, 255]``.
-    """
+    """Read a FreeSurfer color lookup table (``FreeSurferColorLUT.txt``)."""
     lut = {}
     for name, rgb in DESIKAN_KILLIANY_LUT.items():
         lut[name] = rgb
@@ -1237,34 +613,7 @@ def _lookup_lut_rgb(name, hemi, lut, lut_lower=None):
 
 
 def read_freesurfer_annot(filepath, hemi=None, lut=None):
-    """Read a FreeSurfer cortical parcellation (``.annot``) file.
-
-    Parses both old-format (v1) and new-format (v2) FreeSurfer ``.annot`` files,
-    including sparse structure-index tables such as ``aparc.DKTatlas.annot`` and
-    files lacking an embedded color table, while matching colors against the
-    FreeSurfer color lookup table (``ctab`` / ``FreeSurferColorLUT.txt``).
-
-    Parameters
-    ----------
-    filepath : str or os.PathLike
-        Path to the FreeSurfer ``.annot`` file (e.g. ``lh.aparc.annot``).
-    hemi : {'lh', 'rh'}, optional
-        Hemisphere used to resolve ``ctx-{hemi}-*`` LUT names. If None,
-        auto-detected from the filename prefix when possible.
-    lut : dict of {str: tuple of (int, int, int)}, optional
-        Pre-loaded FreeSurfer LUT dictionary from :func:`read_freesurfer_lut`.
-
-    Returns
-    -------
-    labels : ndarray of int32, shape (n_vertices,)
-        Compact parcel index ``0 .. len(parcels) - 1`` per surface vertex, or
-        ``-1`` for unlabeled / ``unknown`` vertices.
-    parcels : list of dict
-        Ordered parcel metadata entries, each containing:
-        ``id`` (compact 0-based index), ``annot_index`` (original LUT index),
-        ``name`` (structure name), ``rgb`` (``[R, G, B]``), and ``hex``
-        (``'#rrggbb'``).
-    """
+    """Read a FreeSurfer cortical parcellation (``.annot``) file."""
     path_str = os.fspath(filepath)
     if hemi is None:
         base = os.path.basename(path_str).lower()
@@ -1339,7 +688,9 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                     )
                     rgbt = np.fromfile(fobj, ">i4", 4)
                     if rgbt.size != 4:
-                        raise ValueError("Truncated color table entry in annotation file.")
+                        raise ValueError(
+                            "Truncated color table entry in annotation file."
+                        )
                     r, g, b, t = (int(x) for x in rgbt)
                     ctab_entries.append((idx, name, r, g, b, t))
             else:
@@ -1372,7 +723,9 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
                     )
                     rgbt = np.fromfile(fobj, ">i4", 4)
                     if rgbt.size != 4:
-                        raise ValueError("Truncated color table entry in annotation file.")
+                        raise ValueError(
+                            "Truncated color table entry in annotation file."
+                        )
                     r, g, b, t = (int(x) for x in rgbt)
                     ctab_entries.append((idx, name, r, g, b, t))
 
@@ -1409,8 +762,6 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         )
         code_to_compact[rgb_code] = compact_id
 
-    # Only infer parcels from raw packed RGB codes when the file has no embedded color table.
-    # When an embedded ctab exists, unmatched codes and negative values (-1) remain unlabeled (-1).
     valid_code_mask = vertex_codes > 0
     if not ctab_entries and np.any(valid_code_mask):
         nz_rgb_codes = vertex_codes[valid_code_mask] & 0xFFFFFF
@@ -1467,3 +818,51 @@ def read_freesurfer_annot(filepath, hemi=None, lut=None):
         labels[valid_code_mask] = np.where(matched, vals_sorted[pos_clipped], -1)
 
     return labels, parcels
+
+
+# =============================================================================
+# JSON I/O
+# =============================================================================
+
+
+def load_json(fn):
+    """Load a JSON file and return the content as a dictionary."""
+    with open(fn, "r") as f:
+        return json.load(f)
+
+
+def save_json(fn, data, indent=None):
+    """Save a dictionary to a JSON file, handling NumPy arrays and scalars."""
+
+    class NumpyEncoder(json.JSONEncoder):
+        def default(self, obj):
+            if isinstance(obj, np.ndarray):
+                return obj.tolist()
+            if isinstance(obj, np.integer):
+                return int(obj)
+            if isinstance(obj, np.floating):
+                return float(obj)
+            return super().default(obj)
+
+    with open(fn, "w") as f:
+        json.dump(data, f, indent=indent, cls=NumpyEncoder)
+
+
+__all__ = [
+    "DESIKAN_KILLIANY_LUT",
+    "create_label_file",
+    "create_patch_file",
+    "create_patch_from_keep",
+    "extract_patch_faces",
+    "find_base_surface",
+    "load_json",
+    "load_surface",
+    "parse_patch_bytes",
+    "read_freesurfer_annot",
+    "read_freesurfer_label",
+    "read_freesurfer_lut",
+    "read_patch",
+    "read_surface",
+    "save_json",
+    "write_patch",
+]

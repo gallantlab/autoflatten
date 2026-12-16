@@ -21,21 +21,38 @@ class TestConfigureThreading:
         # Clear any existing XLA_FLAGS
         monkeypatch.delenv("XLA_FLAGS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         # Use a value that's always valid (env vars don't check core count)
         configure_threading(4)
 
         assert "XLA_FLAGS" in os.environ
         assert "--xla_force_host_platform_device_count=4" in os.environ["XLA_FLAGS"]
-        assert "--xla_cpu_multi_thread_eigen_thread_count=4" in os.environ["XLA_FLAGS"]
+        assert (
+            "--xla_cpu_multi_thread_eigen_thread_count" not in os.environ["XLA_FLAGS"]
+        )
         assert "--xla_cpu_multi_thread_eigen=true" in os.environ["XLA_FLAGS"]
+
+    def test_single_thread_disables_eigen_multithread_and_respects_configure_xla(
+        self, monkeypatch
+    ):
+        """n_threads=1 sets eigen=false; configure_xla=False leaves XLA_FLAGS untouched."""
+        monkeypatch.delenv("XLA_FLAGS", raising=False)
+
+        from autoflatten.backend._threading import configure_threading
+
+        configure_threading(1, configure_xla=False)
+        assert "XLA_FLAGS" not in os.environ
+
+        configure_threading(1, configure_xla=True)
+        assert "--xla_force_host_platform_device_count=1" in os.environ["XLA_FLAGS"]
+        assert "--xla_cpu_multi_thread_eigen=false" in os.environ["XLA_FLAGS"]
 
     def test_xla_flags_are_not_duplicated(self, monkeypatch):
         """Ensure repeated calls do not duplicate XLA flags."""
         monkeypatch.setenv("XLA_FLAGS", "--xla_some_other_flag=true")
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(2)
         first = os.environ["XLA_FLAGS"]
@@ -48,30 +65,26 @@ class TestConfigureThreading:
         """Existing eigen flags should not be duplicated or overridden."""
         monkeypatch.setenv(
             "XLA_FLAGS",
-            "--xla_cpu_multi_thread_eigen=false "
-            "--xla_cpu_multi_thread_eigen_thread_count=8",
+            "--xla_cpu_multi_thread_eigen=false",
         )
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(2)
 
         xla_flags = os.environ["XLA_FLAGS"]
         tokens = xla_flags.split()
         assert sum(t.startswith("--xla_cpu_multi_thread_eigen=") for t in tokens) == 1
-        assert (
-            sum(
-                t.startswith("--xla_cpu_multi_thread_eigen_thread_count")
-                for t in tokens
-            )
-            == 1
+        assert "--xla_cpu_multi_thread_eigen=false" in tokens
+        assert not any(
+            t.startswith("--xla_cpu_multi_thread_eigen_thread_count") for t in tokens
         )
 
     def test_sets_omp_num_threads(self, monkeypatch):
         """Test that OMP_NUM_THREADS is set correctly."""
         monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         # Env vars accept any value - they don't validate against core count
         configure_threading(8)
@@ -82,7 +95,7 @@ class TestConfigureThreading:
         """Test that MKL_NUM_THREADS is set correctly."""
         monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(2)
 
@@ -92,7 +105,7 @@ class TestConfigureThreading:
         """Test that OPENBLAS_NUM_THREADS is set correctly."""
         monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(6)
 
@@ -102,7 +115,7 @@ class TestConfigureThreading:
         """Test that VECLIB_MAXIMUM_THREADS is set correctly (macOS)."""
         monkeypatch.delenv("VECLIB_MAXIMUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(4)
 
@@ -112,7 +125,7 @@ class TestConfigureThreading:
         """Test that NUMEXPR_NUM_THREADS is set correctly."""
         monkeypatch.delenv("NUMEXPR_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(4)
 
@@ -120,7 +133,7 @@ class TestConfigureThreading:
 
     def test_sets_numba_threads(self):
         """Test that numba threads are configured (capped at available cores)."""
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         import numba
 
@@ -135,7 +148,7 @@ class TestConfigureThreading:
 
     def test_numba_threads_capped_at_available(self):
         """Test that numba threads are capped at available cores."""
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         import numba
 
@@ -149,7 +162,7 @@ class TestConfigureThreading:
 
     def test_numba_threads_can_scale_back_up(self):
         """Test that lowering numba threads does not permanently ratchet them down."""
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         import numba
 
@@ -166,7 +179,7 @@ class TestConfigureThreading:
         monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
         monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(None)
 
@@ -178,7 +191,7 @@ class TestConfigureThreading:
         """Test that -1 means use all CPUs (don't set env vars)."""
         monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(-1)
 
@@ -188,7 +201,7 @@ class TestConfigureThreading:
         """Test that 0 means use all CPUs (don't set env vars)."""
         monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(0)
 
@@ -199,7 +212,7 @@ class TestConfigureThreading:
         monkeypatch.setenv("OMP_NUM_THREADS", "16")
         monkeypatch.setenv("MKL_NUM_THREADS", "32")
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(4)
 
@@ -211,7 +224,7 @@ class TestConfigureThreading:
         """Test that XLA_FLAGS appends to existing flags."""
         monkeypatch.setenv("XLA_FLAGS", "--xla_some_other_flag=true")
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(4)
 
@@ -223,7 +236,7 @@ class TestConfigureThreading:
         """Test that device count flag is not added if already present."""
         monkeypatch.setenv("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(4)
 

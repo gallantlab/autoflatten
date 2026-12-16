@@ -1,7 +1,7 @@
-"""JAX-free mesh topology, projection, area, and snapshot callback utilities.
+"""JAX-free mesh topology, projection, orientation, and snapshot utilities.
 
-Shared by both ``pyflatten`` (``algorithm.py``) and ``riga`` (``riga.py``) so
-the RIGA backend has zero dependency on JAX/XLA.
+Shared by ``autoflatten.project``, ``autoflatten.backend``, and downstream
+reporting/visualization modules without introducing a JAX dependency.
 """
 
 from __future__ import annotations
@@ -19,21 +19,11 @@ from scipy.sparse.csgraph import connected_components
 class TopologyError(Exception):
     """Raised when surface topology is incompatible with flattening."""
 
-    pass
-
 
 def remove_isolated_vertices(
     vertices: np.ndarray, faces: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Remove vertices not referenced by any face, return reindexed mesh.
-
-    Args:
-        vertices: (V, 3) vertex coordinates
-        faces: (F, 3) face indices
-
-    Returns:
-        Tuple of (new_vertices, new_faces, used_vertex_indices)
-    """
+    """Remove vertices not referenced by any face, return reindexed mesh."""
     used = np.unique(faces)
     old_to_new = np.full(len(vertices), -1)
     old_to_new[used] = np.arange(len(used))
@@ -46,45 +36,7 @@ def remove_small_components(
     max_small_component_size: int = 20,
     warn_medium_threshold: int = 100,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Remove small disconnected components, keeping only the largest.
-
-    This function identifies connected components in the mesh and removes
-    any components with at most max_small_component_size vertices. This is
-    useful for cleaning up small isolated triangles that can cause topology
-    errors (Euler characteristic != 1).
-
-    The function is conservative: it only removes very small components
-    (default <= 20 vertices) to avoid masking more serious topology issues.
-    If medium-sized disconnected components are found, a warning is raised.
-
-    Parameters
-    ----------
-    vertices : ndarray of shape (V, 3)
-        Vertex coordinates.
-    faces : ndarray of shape (F, 3)
-        Face indices.
-    max_small_component_size : int, default=20
-        Maximum size of components to automatically remove. Components larger
-        than this will not be removed.
-    warn_medium_threshold : int, default=100
-        If a secondary component is larger than max_small_component_size but
-        smaller than this threshold, a warning is logged.
-
-    Returns
-    -------
-    new_vertices : ndarray of shape (V', 3)
-        Vertices after removing small components.
-    new_faces : ndarray of shape (F', 3)
-        Faces after removing small components.
-    used_vertex_indices : ndarray of shape (V',)
-        Original indices of the kept vertices.
-
-    Raises
-    ------
-    TopologyError
-        If a secondary component is found that is larger than
-        warn_medium_threshold, indicating a potentially serious issue.
-    """
+    """Remove small disconnected components, keeping only the largest."""
     logger = logging.getLogger(__name__)
     n_verts = len(vertices)
 
@@ -103,7 +55,6 @@ def remove_small_components(
         return vertices, faces, np.arange(n_verts)
 
     component_sizes = np.bincount(labels, minlength=n_components)
-
     largest_idx = np.argmax(component_sizes)
     largest_size = component_sizes[largest_idx]
 
@@ -154,24 +105,7 @@ def remove_small_components(
 def validate_topology(
     vertices: np.ndarray, faces: np.ndarray, strict: bool = True
 ) -> int:
-    """Validate that surface has disk topology suitable for flattening.
-
-    A surface patch must have Euler characteristic χ = 1 to be homeomorphic
-    to a disk and thus flattenable to a plane without cuts or self-intersections.
-
-    χ = V - E + F where V=vertices, E=edges, F=faces
-
-    Args:
-        vertices: (V, 3) vertex coordinates
-        faces: (F, 3) face indices
-        strict: If True, raise TopologyError for χ ≠ 1. If False, just warn.
-
-    Returns:
-        Euler characteristic
-
-    Raises:
-        TopologyError: If strict=True and χ ≠ 1
-    """
+    """Validate that surface has disk topology suitable for flattening (chi = 1)."""
     n_vertices = len(vertices)
     n_edges = len(igl.edges(faces))
     n_faces = len(faces)
@@ -197,26 +131,7 @@ def validate_topology(
 
 
 def count_boundary_loops(faces: np.ndarray) -> tuple[int, list[np.ndarray]]:
-    """Count all boundary loops in a mesh.
-
-    A mesh with disk topology should have exactly one boundary loop.
-    Multiple loops indicate holes or disconnected boundaries.
-
-    Uses edge-face counting to find boundary edges (edges appearing in
-    exactly one face), then traces connected loops.
-
-    Parameters
-    ----------
-    faces : ndarray of shape (F, 3)
-        Triangle face indices.
-
-    Returns
-    -------
-    n_loops : int
-        Number of boundary loops.
-    loops : list of ndarray
-        List of arrays, each containing vertex indices for one loop.
-    """
+    """Count all boundary loops in a mesh."""
     if len(faces) == 0:
         return 0, []
 
@@ -282,27 +197,7 @@ def count_boundary_loops(faces: np.ndarray) -> tuple[int, list[np.ndarray]]:
 
 
 def freesurfer_projection(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Project onto plane perpendicular to average surface normal.
-
-    This implements FreeSurfer's MRISflattenPatch initial projection strategy.
-    The algorithm:
-    1. Computes vertex normals (average of adjacent face normals per vertex)
-    2. Sums vertex normals to get average normal direction
-    3. Centers vertices at origin
-    4. Rotates mesh so average normal aligns with +Z axis
-    5. Takes XY coordinates as the 2D projection
-
-    The rotation uses FreeSurfer's exact transform() function formulation.
-    No hemisphere-specific logic is used - the geometry naturally determines
-    the orientation.
-
-    Args:
-        vertices: (V, 3) vertex coordinates
-        faces: (F, 3) face indices
-
-    Returns:
-        (V, 2) UV coordinates
-    """
+    """Project onto plane perpendicular to average surface normal."""
     vertex_normals = igl.per_vertex_normals(vertices, faces)
     avg_normal = vertex_normals.sum(axis=0)
 
@@ -327,7 +222,6 @@ def freesurfer_projection(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray
         )
         rotated = centered @ R.T
     elif nz < 0.0:
-        # Proper 180-degree rotation about Y maps (0, 0, -1) -> (0, 0, +1).
         R = np.diag([-1.0, 1.0, -1.0])
         rotated = centered @ R.T
     else:
@@ -348,32 +242,113 @@ def compute_3d_surface_area_np(vertices: np.ndarray, faces: np.ndarray) -> float
     return float(0.5 * np.sum(np.linalg.norm(cross, axis=1)))
 
 
-def _wrap_callback(cb, phase_name):
-    """Wrap snapshot callback to inject phase name into metadata.
+def count_flipped_triangles_np(uv: np.ndarray, faces: np.ndarray) -> int:
+    """Count triangles with non-positive signed area in pure NumPy."""
+    if len(faces) == 0:
+        return 0
+    v0 = uv[faces[:, 0]]
+    v1 = uv[faces[:, 1]]
+    v2 = uv[faces[:, 2]]
+    areas = 0.5 * (
+        (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+        - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
+    )
+    return int(np.sum(areas <= 0.0))
 
-    The wrapped callback calls ``cb(uv, metadata=meta)`` where *meta*
-    is a dict with at least a ``"phase"`` key.
-    """
+
+def scale_to_area(uv: np.ndarray, faces: np.ndarray, target_area: float) -> np.ndarray:
+    """Uniformly scale ``uv`` so its total (unsigned) 2D area matches ``target_area``."""
+    v0, v1, v2 = uv[faces[:, 0]], uv[faces[:, 1]], uv[faces[:, 2]]
+    area2d = float(
+        np.abs(
+            0.5
+            * (
+                (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+                - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
+            )
+        ).sum()
+    )
+    if not (
+        np.isfinite(area2d)
+        and np.isfinite(target_area)
+        and area2d > 0
+        and target_area > 0
+    ):
+        return uv
+    s = np.sqrt(target_area / area2d)
+    centroid = uv.mean(axis=0)
+    return (uv - centroid) * s + centroid
+
+
+def align_to_freesurfer_orientation(
+    uv: np.ndarray, vertices: np.ndarray, faces: np.ndarray
+) -> np.ndarray:
+    """Orthogonally align a flat map to FreeSurfer's average-normal projection."""
+    ref = freesurfer_projection(np.asarray(vertices), np.asarray(faces))
+    uv = np.asarray(uv, dtype=float)
+    uc = uv - uv.mean(axis=0)
+    rc = ref - ref.mean(axis=0)
+    cross = uc.T @ rc
+    u_mat, _, vt = np.linalg.svd(cross)
+    rot = u_mat @ vt
+    return uc @ rot
+
+
+def align_to_freesurfer_orientation_ccw(
+    uv: np.ndarray, vertices: np.ndarray, faces: np.ndarray
+) -> np.ndarray:
+    """Proper-rotation align ``uv`` to FreeSurfer orientation, preserving CCW chirality."""
+    uv = np.asarray(uv, dtype=np.float64)
+    uc = uv - uv.mean(axis=0, keepdims=True)
+    ref = freesurfer_projection(np.asarray(vertices), np.asarray(faces))
+    if not np.all(np.isfinite(ref)) or not np.all(np.isfinite(uc)):
+        return uc
+    rc = ref - ref.mean(axis=0, keepdims=True)
+    cross = uc.T @ rc
+    if float(np.linalg.norm(cross)) <= 1e-30:
+        return uc
+    try:
+        u_mat, _, vt = np.linalg.svd(cross)
+    except np.linalg.LinAlgError:
+        return uc
+    if np.linalg.det(u_mat @ vt) < 0.0:
+        vt = vt.copy()
+        vt[-1, :] *= -1.0
+    rot = u_mat @ vt
+    return uc @ rot
+
+
+def _invoke_snapshot_callback(cb, uv: np.ndarray, metadata: dict) -> None:
+    """Invoke a snapshot callback expecting ``(uv, metadata)`` or ``(uv, metadata=...)``."""
+    try:
+        cb(uv, metadata)
+    except TypeError as exc:
+        msg = str(exc)
+        if "keyword-only" in msg or "positional argument" in msg:
+            cb(uv, metadata=metadata)
+        else:
+            raise
+
+
+def _wrap_callback(cb, phase_name):
+    """Wrap snapshot callback to inject phase name into metadata."""
     if cb is None:
         return None
 
     def wrapper(uv, metadata=None):
-        meta = metadata or {}
+        meta = dict(metadata) if metadata is not None else {}
         meta.setdefault("phase", phase_name)
-        cb(uv, metadata=meta)
+        _invoke_snapshot_callback(cb, uv, meta)
 
     return wrapper
 
 
 def _emit_snapshot(callback, uv, **metadata):
-    """Invoke snapshot callback safely, disabling it on failure.
-
-    Returns the callback (or None if it failed and was disabled).
-    """
+    """Invoke snapshot callback safely, disabling it on failure."""
     if callback is None:
         return None
     try:
-        callback(np.array(uv), metadata=metadata)
+        _invoke_snapshot_callback(callback, np.array(uv), dict(metadata))
         return callback
     except Exception as e:
         print(
@@ -381,3 +356,20 @@ def _emit_snapshot(callback, uv, **metadata):
             f"Disabling snapshot capture for this phase."
         )
         return None
+
+
+__all__ = [
+    "TopologyError",
+    "_emit_snapshot",
+    "_wrap_callback",
+    "align_to_freesurfer_orientation",
+    "align_to_freesurfer_orientation_ccw",
+    "compute_3d_surface_area_np",
+    "count_boundary_loops",
+    "count_flipped_triangles_np",
+    "freesurfer_projection",
+    "remove_isolated_vertices",
+    "remove_small_components",
+    "scale_to_area",
+    "validate_topology",
+]

@@ -21,14 +21,16 @@ For each hemisphere, autoflatten generates the following files:
 | `{hemi}.autoflatten.patch.3d` | Patch file with cuts and medial wall removed |
 | `{hemi}.autoflatten.projection.log` | Projection phase log |
 | `{hemi}.autoflatten.flat.patch.3d` | Patch file with flattened surface |
-| `{hemi}.autoflatten.flat.patch.3d.log` | Detailed flattening log with metrics (`pyflatten` / `riga`; `.flat.patch.log` for `freesurfer`) |
+| `{hemi}.autoflatten.flat.patch.3d.log` | Detailed flattening log with metrics |
+| `{hemi}.autoflatten.flat.metrics.tsv` | Single-row TSV metrics summary for cross-subject combination |
+| `{hemi}.autoflatten.flat.metrics.json` | JSON sidecar with resolved config, provenance, metrics, and QC checks |
 | `autoflatten_report.html` | Self-contained interactive HTML QC report for both hemispheres (`{hemi}.autoflatten.report.html` for a single hemisphere) |
 
 ## Interactive HTML QC Report
 
 Every `autoflatten` run (`run`, `project`, or `flatten`) automatically generates a lightweight, self-contained HTML QC report (skip with `--no-report`, or regenerate anytime with `autoflatten report`). The report includes:
 
-- **Backend & Run Provenance**: Prominent badge showing the backend used (`pyflatten`, `riga`, or `freesurfer`), configuration parameters, cut vertex counts, runtime, and collapsible log excerpts.
+- **Backend & Run Provenance**: Prominent badge showing the backend used (`pyflatten`, `pyflatten_c2f`, `riga`, or `freesurfer`), configuration parameters, cut vertex counts, runtime, and collapsible log excerpts.
 - **QC Gates & Summary Metrics**: Disk topology ($\chi = 1$, boundary loops, components), injectivity (flipped triangles, degenerate faces, 2D boundary self-intersections), geodesic distance error (log + 2-ring magnitude/signed + 1-ring edge ratio), area fidelity ($A_{2D}/A_{3D}$, $\log_2$ area ratio, % within 2×), and conformal/angular distortion ($\sigma_1/\sigma_2$, corner angle error, Symmetric Dirichlet energy).
 - **Interactive 3D & 2D Surface Viewers**: Compact zlib-compressed WebGL views of the input 3D surface (with medial wall & full-resolution cut lines, orbit rotation, and RAS camera presets) side-by-side with the output 2D flatmap (pan/zoom, layer switcher for distortion/curvature/area/angle, exact full-res flipped triangle markers with "Focus Flip", and click-to-pin 2D ↔ 3D correspondence).
 - **Distribution Charts**: Crisp inline SVG histograms of signed distance distortion, local area distortion, angular error, and optimization convergence.

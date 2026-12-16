@@ -23,11 +23,17 @@ Process a subject through the complete pipeline (projection + flattening):
 # Basic usage with default pyflatten backend
 autoflatten /path/to/subjects/sub-01 --output-dir /path/to/output
 
-# Use RIGA multiscale second-order backend
-autoflatten /path/to/subjects/sub-01 --backend riga
+# Use coarse-to-fine PyFlatten backend
+autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f
+
+# Use RIGA multiscale second-order backend with a named preset
+autoflatten /path/to/subjects/sub-01 --backend riga --preset fast
 
 # Use FreeSurfer backend instead
 autoflatten /path/to/subjects/sub-01 --backend freesurfer
+
+# Override any backend parameter via JSON config or --set KEY=VALUE
+autoflatten /path/to/subjects/sub-01 --backend pyflatten --set kring.k_ring=5 --set verbose=false
 
 # Process both hemispheres in parallel
 autoflatten /path/to/subjects/sub-01 --parallel
@@ -57,8 +63,8 @@ autoflatten flatten lh.autoflatten.patch.3d
 # Specify base surface explicitly
 autoflatten flatten lh.autoflatten.patch.3d --base-surface /path/to/lh.smoothwm
 
-# Customize pyflatten parameters
-autoflatten flatten lh.autoflatten.patch.3d --k-ring 25 --n-neighbors 40
+# Customize backend parameters via --preset or --set KEY=VALUE
+autoflatten flatten lh.autoflatten.patch.3d --preset fast --set kring.k_ring=25 --set kring.n_neighbors_per_ring=40
 ```
 
 ## Interactive Editor
@@ -162,7 +168,7 @@ autoflatten /path/to/subjects/sub-01 --save-snapshots snapshots.npz
 autoflatten flatten lh.autoflatten.patch.3d --save-snapshots snapshots.npz --snapshot-every 5
 ```
 
-When processing both hemispheres, snapshot paths are automatically suffixed (e.g., `snapshots_lh.npz`, `snapshots_rh.npz`).
+When processing both hemispheres, snapshot paths are automatically prefixed per hemisphere (e.g., `lh.snapshots.npz`, `rh.snapshots.npz`).
 ### Step 2: Render Frames
 
 ```bash
@@ -213,7 +219,9 @@ For each processed hemisphere, the pipeline creates:
 |------|-------------|
 | `{hemi}.autoflatten.patch.3d` | 3D patch file with cuts |
 | `{hemi}.autoflatten.flat.patch.3d` | 2D flattened surface |
-| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log (`pyflatten` or `riga`) |
+| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log |
+| `{hemi}.autoflatten.flat.metrics.tsv` | Single-row flatmap QC metrics table (fMRIPrep/MRIQC style) |
+| `{hemi}.autoflatten.flat.metrics.json` | Full provenance, backend config, metrics, and QC checks |
 | `{hemi}.autoflatten.projection.log` | Projection phase log |
 | `autoflatten_report.html` | Interactive HTML QC report (or `{hemi}.autoflatten.report.html` for a single hemisphere) |
 | `snapshots.npz` | Optimization snapshots (with `--save-snapshots`) |
@@ -228,39 +236,37 @@ For each processed hemisphere, the pipeline creates:
 | `--overwrite` | False | Overwrite existing files |
 | `--no-report` | False | Skip generating the HTML QC report |
 
-## pyflatten Options
+## Unified Flattening Options
+
+All registered backends (`pyflatten`, `pyflatten_c2f`, `riga`, `freesurfer`) share one CLI interface:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--k-ring` | 7 | K-ring neighborhood size |
-| `--n-neighbors` | 12 (6 with `--fast`) | Neighbors per ring (angular sampling) |
-| `--init` | tutte | Initial 2D projection: `tutte` (flip-free), `lscm`, or `freesurfer` |
-| `--neg-area` | False | Run the initial negative-area-removal phase (only useful with `--init freesurfer`) |
-| `--skip-neg-area` | (default behavior) | Skip the initial negative-area-removal phase; kept for backward compatibility |
-| `--fast` | False | Speed preset (`pyflatten` `robust_fast` or `riga` fast preset) |
-| `--n-cores` | -1 | CPU cores (-1 = all) |
-| `--skip-phase` | - | Skip specific optimization phases |
-| `--skip-spring-smoothing` | False | Skip final smoothing |
-| `--save-snapshots` | - | Save optimization snapshots to `.npz` file |
-| `--snapshot-every` | 10 (`pyflatten`), 1 (`riga`) | Save snapshot every N iterations |
+| `--backend` | `pyflatten` (or first available) | Flattening backend (`pyflatten`, `pyflatten_c2f`, `riga`, `freesurfer`) |
+| `--preset` | `default` | Named parameter preset (e.g., `default`, `fast`, `interactive`, `legacy_freesurfer`) |
+| `--backend-config` | - | Path to JSON configuration file for the selected backend |
+| `--set KEY=VALUE` | - | Override any backend config field (repeatable; supports dotted keys like `kring.k_ring=5`, `coarse.target_faces=8000`, `distances=10,40`) |
+| `--n-cores` | -1 | CPU threads/cores (`-1` = all CPUs; split across hemispheres with `--parallel`) |
+| `--save-snapshots [PATH]` | - | Save intermediate optimization UV snapshots as `.npz` |
+| `--snapshot-every` | backend default | Capture snapshot every N iterations/epochs |
+| `--no-metrics` | False | Skip writing `.metrics.tsv` and `.metrics.json` sidecars |
 
-## RIGA Backend Options
+## Python API
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--riga-config` | - | Path to JSON configuration file for `RigaConfig` |
-| `--fast` | False | Faster RIGA preset (fewer coarse faces, k-ring hops, and iterations) |
-| `--n-cores` | -1 | CPU cores for Numba parallel kernels (-1 = all) |
+The two pipeline units can be imported and used independently:
 
-## FreeSurfer Backend Options
+```python
+from autoflatten.project import ProjectionConfig, project_hemisphere
+from autoflatten.flatten import flatten
+from autoflatten.backend import freesurfer, pyflatten, pyflatten_c2f, riga, get_backend
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--seed` | random | Random seed for mris_flatten |
-| `--nthreads` | 1 | Number of threads |
-| `--distances` | 15 80 | Distance parameters |
-| `--n-iterations` | 200 | Maximum iterations |
-| `--tol` | 0.005 | Flatness tolerance |
+# Unit 1: Projection only
+proj = project_hemisphere("/path/to/sub-01", "lh")
+
+# Unit 2: Flattening via top-level helper or explicit backend
+res = flatten(proj.patch_path, backend="riga", preset="fast")
+print(res.output_path, res.metrics["n_flipped"], res.metrics_tsv_path)
+```
 
 ## Custom Templates
 

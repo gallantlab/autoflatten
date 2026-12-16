@@ -32,6 +32,46 @@ GRAPH_DISTANCE_CORRECTION = (1 + np.sqrt(2)) / 2
 # =============================================================================
 
 
+def prepare_metric_data(k_rings, target_distances):
+    """Prepare padded arrays for vectorized metric energy computation.
+
+    Converts ragged k_rings and target_distances to rectangular arrays
+    with masking.
+
+    Parameters
+    ----------
+    k_rings : list of ndarray
+        k_rings[i] contains neighbor indices for vertex i
+    target_distances : list of ndarray
+        Target distances for each vertex's neighbors
+
+    Returns
+    -------
+    neighbors_padded : ndarray of shape (V, max_neighbors)
+        Int array of neighbor indices
+    targets_padded : ndarray of shape (V, max_neighbors)
+        Float array of target distances
+    mask : ndarray of shape (V, max_neighbors)
+        Bool array (True where valid)
+    """
+    n_vertices = len(k_rings)
+    if n_vertices == 0:
+        raise ValueError("k_rings cannot be empty")
+    max_neighbors = max(len(kr) for kr in k_rings)
+
+    neighbors_padded = np.zeros((n_vertices, max_neighbors), dtype=np.int32)
+    targets_padded = np.zeros((n_vertices, max_neighbors), dtype=np.float64)
+    mask = np.zeros((n_vertices, max_neighbors), dtype=bool)
+
+    for i, (kr, td) in enumerate(zip(k_rings, target_distances)):
+        n = len(kr)
+        neighbors_padded[i, :n] = kr
+        targets_padded[i, :n] = td
+        mask[i, :n] = True
+
+    return neighbors_padded, targets_padded, mask
+
+
 def build_mesh_graph(vertices, faces):
     """Build sparse adjacency matrix with edge lengths as weights.
 
@@ -769,8 +809,6 @@ def compute_kring_geodesic_distances(
         )
     ]
     if return_padded:
-        from .energy import prepare_metric_data
-
         neighbors_padded, targets_padded, mask = prepare_metric_data(k_rings, distances)
         return neighbors_padded, targets_padded, mask, int(mask.sum())
     return k_rings, distances
@@ -1524,8 +1562,6 @@ def compute_kring_geodesic_distances_angular(
     )
 
     if return_padded:
-        from .energy import prepare_metric_data
-
         neighbors_padded, targets_padded, mask = prepare_metric_data(
             sampled_neighbors, sampled_distances
         )

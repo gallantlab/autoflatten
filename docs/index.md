@@ -14,10 +14,11 @@
 
 - **Automatic cut mapping** from a template to individual subjects
 - **Interactive web editor** (`autoflatten edit`) for real-time cut inspection, drag-to-edit cuts, FreeSurfer parcellation (`aparc`) overlays, and custom regional sub-patches (ATL, VTC, etc.)
-- **Three backends for the flattening process**:
-    - **pyflatten** (default): JAX-accelerated Python implementation - fast and reliable
+- **Four backends for the flattening process**:
+    - **pyflatten** (default): Single-scale JAX-accelerated Python implementation
+    - **pyflatten_c2f**: Coarse-to-fine multigrid JAX optimizer (`--backend pyflatten_c2f`)
     - **riga**: Multiscale second-order Geodesic-ARAP CPU solver (`--backend riga`)
-    - **freesurfer**: FreeSurfer `mris_flatten` wrapper
+    - **freesurfer**: FreeSurfer `mris_flatten` wrapper (`--backend freesurfer`)
 - **Visualization** of 3D projections and 2D flatmaps with distortion metrics
 - **Animation** of the flattening process — capture optimization snapshots and render videos
 

@@ -1,4 +1,6 @@
-"""Automatic Surface Flattening Pipeline"""
+"""Automatic Surface Flattening Pipeline."""
+
+from __future__ import annotations
 
 import importlib
 
@@ -7,7 +9,29 @@ try:
 except ImportError:
     __version__ = "unknown"
 
-__all__ = ["__version__", "gui"]
+from .backend import (
+    available_backends,
+    get_backend,
+    registered_backends,
+    set_backend,
+)
+from . import flatten
+from .flatten import flatten_mesh
+from .project import ProjectionConfig, ProjectionResult, project_hemisphere
+
+__all__ = [
+    "ProjectionConfig",
+    "ProjectionResult",
+    "__version__",
+    "available_backends",
+    "flatten",
+    "flatten_mesh",
+    "get_backend",
+    "gui",
+    "project_hemisphere",
+    "registered_backends",
+    "set_backend",
+]
 
 
 def __getattr__(name: str):

@@ -15,7 +15,9 @@ import sys
 from typing import Optional
 
 
-def configure_threading(n_threads: Optional[int] = None) -> None:
+def configure_threading(
+    n_threads: Optional[int] = None, *, configure_xla: bool = True
+) -> None:
     """Configure thread counts for all parallel backends.
 
     Sets environment variables and runtime settings to limit CPU
@@ -29,14 +31,18 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
     n_threads : int, optional
         Number of threads to use. If None or -1, uses all available CPUs.
         If 0, also uses all available CPUs (no limit).
+    configure_xla : bool, default=True
+        Whether to update ``XLA_FLAGS`` for JAX/XLA CPU threading. Non-JAX
+        backends should pass ``False`` so they do not alter ``XLA_FLAGS``
+        for subsequent in-process JAX calls.
 
     Notes
     -----
     Environment variables set:
     - XLA_FLAGS: JAX/XLA CPU thread count and Eigen thread-pool control
+      (when ``configure_xla=True``)
         * --xla_force_host_platform_device_count
         * --xla_cpu_multi_thread_eigen
-        * --xla_cpu_multi_thread_eigen_thread_count
     - OMP_NUM_THREADS: OpenMP parallelism
     - MKL_NUM_THREADS: Intel MKL
     - OPENBLAS_NUM_THREADS: OpenBLAS
@@ -45,7 +51,7 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
 
     Examples
     --------
-    >>> from autoflatten.flatten.threading import configure_threading
+    >>> from autoflatten.backend._threading import configure_threading
     >>> configure_threading(4)  # Limit to 4 threads
     >>> # Now import JAX and other libraries
     >>> import jax
@@ -73,22 +79,21 @@ def configure_threading(n_threads: Optional[int] = None) -> None:
     n_str = str(n_threads)
 
     # JAX/XLA - controls intra-op parallelism
-    # This splits CPU into N "devices" limiting total thread usage
-    existing_xla = os.environ.get("XLA_FLAGS", "")
-    updated_xla = existing_xla
-    if not _has_flag(existing_xla, "--xla_force_host_platform_device_count"):
-        xla_flag = f"--xla_force_host_platform_device_count={n_threads}"
-        updated_xla = _append_xla_flag(updated_xla, xla_flag)
-    if not _has_flag(existing_xla, "--xla_cpu_multi_thread_eigen"):
-        updated_xla = _append_xla_flag(updated_xla, "--xla_cpu_multi_thread_eigen=true")
+    # Note: XLA has no --xla_cpu_multi_thread_eigen_thread_count flag (jaxlib aborts on it).
+    if configure_xla:
+        existing_xla = os.environ.get("XLA_FLAGS", "")
+        updated_xla = existing_xla
+        if not _has_flag(existing_xla, "--xla_force_host_platform_device_count"):
+            xla_flag = f"--xla_force_host_platform_device_count={n_threads}"
+            updated_xla = _append_xla_flag(updated_xla, xla_flag)
+        if not _has_flag(existing_xla, "--xla_cpu_multi_thread_eigen"):
+            eigen_bool = "false" if n_threads == 1 else "true"
+            updated_xla = _append_xla_flag(
+                updated_xla, f"--xla_cpu_multi_thread_eigen={eigen_bool}"
+            )
 
-    # Limit Eigen thread pool used by XLA CPU backend
-    if not _has_flag(existing_xla, "--xla_cpu_multi_thread_eigen_thread_count"):
-        eigen_flag = f"--xla_cpu_multi_thread_eigen_thread_count={n_threads}"
-        updated_xla = _append_xla_flag(updated_xla, eigen_flag)
-
-    if updated_xla != existing_xla:
-        os.environ["XLA_FLAGS"] = updated_xla
+        if updated_xla != existing_xla:
+            os.environ["XLA_FLAGS"] = updated_xla
 
     # OpenMP - used by many numerical libraries
     if "OMP_NUM_THREADS" not in os.environ:

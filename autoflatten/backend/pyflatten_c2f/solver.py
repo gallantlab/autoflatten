@@ -1,119 +1,35 @@
-"""Flip-free (Tutte/LSCM) initial projection for surface flattening.
-
-The FreeSurfer-style normal-axis projection (:func:`freesurfer_projection` in
-:mod:`.algorithm`) produces many flipped triangles, which the initial negative-area-removal
-(NAR) phase then spends time un-flipping. A **Tutte embedding** (harmonic map with the
-boundary pinned to a convex circle) is *guaranteed flip-free* for disk topology, so starting
-from it lets the initial-NAR phase be skipped entirely and feeds a clean map straight into
-the existing geodesic-stress refinement (epochs + final NAR + spring).
-
-This is the default initial projection used by :class:`SurfaceFlattener`
-(``FlattenConfig.init_method == "tutte"``); the validation that motivated shipping it
-is in ``benchmark/FINDINGS.md`` of the gallantlab/autoflatten-paper repository.
-"""
+"""Coarse-to-fine multigrid initialization and solver runner."""
 
 from __future__ import annotations
 
+import copy
+import time
 import warnings
+from collections.abc import Callable
 
 import numpy as np
 from numba import njit
 
-
-def flipfree_init(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    method: str = "tutte",
-    boundary: np.ndarray | None = None,
-) -> np.ndarray:
-    """Compute a flip-free 2D embedding of a disk-topology patch.
-
-    Parameters
-    ----------
-    vertices : (V, 3) float
-        3D patch vertices (use the smoothed/fiducial surface for intrinsic weights).
-    faces : (F, 3) int
-        Triangles (single boundary loop / disk topology).
-    method : {"tutte", "lscm"}
-        ``tutte`` — harmonic map with the boundary pinned to a circle. Guaranteed
-        injective (Tutte's theorem) → no flipped triangles.
-        ``lscm`` — least-squares conformal map (2 pinned boundary vertices). Lower angle
-        distortion but *not* guaranteed flip-free.
-    boundary : ndarray of int, optional
-        Precomputed boundary loop vertex indices (from ``igl.boundary_loop``).
-        If None, computed from ``faces``.
-
-    Returns
-    -------
-    (V, 2) float
-        2D coordinates (unscaled).
-    """
-    import igl
-
-    v = np.ascontiguousarray(vertices, dtype=np.float64)
-    f = np.ascontiguousarray(faces, dtype=np.int64)
-    bnd = igl.boundary_loop(f) if boundary is None else np.asarray(boundary)
-    if bnd is None or len(bnd) == 0:
-        raise ValueError("No boundary loop found; patch is not a disk.")
-
-    if method == "tutte":
-        bc = igl.map_vertices_to_circle(v, bnd.astype(np.int32))
-        uv = igl.harmonic(v, f, bnd.astype(np.int64), np.ascontiguousarray(bc), 1)
-    elif method == "lscm":
-        # Pin the two most distant boundary vertices to (0,0) and (1,0).
-        b = np.array([bnd[0], bnd[len(bnd) // 2]], dtype=np.int64)
-        bc = np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.float64)
-        uv, _ = igl.lscm(v, f, b, bc)
-    else:
-        raise ValueError(f"Unknown init method: {method!r}")
-    return np.asarray(uv, dtype=np.float64)
-
-
-def scale_to_area(uv: np.ndarray, faces: np.ndarray, target_area: float) -> np.ndarray:
-    """Uniformly scale ``uv`` so its total (unsigned) 2D area matches ``target_area``.
-
-    Tutte/LSCM map to ~unit scale, while the geodesic targets are in mm; matching the 3D
-    patch area gives the refinement a sensible starting scale.
-    """
-    v0, v1, v2 = uv[faces[:, 0]], uv[faces[:, 1]], uv[faces[:, 2]]
-    area2d = float(
-        np.abs(
-            0.5
-            * (
-                (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
-                - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
-            )
-        ).sum()
-    )
-    if not (
-        np.isfinite(area2d)
-        and np.isfinite(target_area)
-        and area2d > 0
-        and target_area > 0
-    ):
-        return uv
-    s = np.sqrt(target_area / area2d)
-    centroid = uv.mean(axis=0)
-    return (uv - centroid) * s + centroid
-
-
-def _ensure_positive_ccw(uv: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Flip X if the median signed triangle area is negative."""
-    if len(faces) == 0:
-        return uv
-    v0 = uv[faces[:, 0]]
-    v1 = uv[faces[:, 1]]
-    v2 = uv[faces[:, 2]]
-    signed = 0.5 * (
-        (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
-        - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
-    )
-    if len(signed) > 0:
-        med = float(np.median(signed))
-        if med < 0.0 or (med == 0.0 and float(np.sum(signed)) < 0.0):
-            uv = uv.copy()
-            uv[:, 0] = -uv[:, 0]
-    return uv
+from ...distance import _build_adj_csr
+from ...mesh import (
+    compute_3d_surface_area_np,
+    count_boundary_loops,
+    remove_isolated_vertices,
+    remove_small_components,
+    scale_to_area,
+)
+from ..base import FlattenCancelledError
+from ..pyflatten.config import (
+    FinalNegativeAreaRemovalConfig,
+    KRingConfig,
+    LineSearchConfig,
+    PhaseConfig,
+    PyflattenConfig,
+    _default_phases,
+)
+from ..pyflatten.init import ensure_positive_ccw, flipfree_init
+from ..pyflatten.solver import SurfaceFlattener
+from .config import CoarseToFineConfig, PyflattenC2FConfig
 
 
 @njit(cache=True)
@@ -125,33 +41,7 @@ def prolongate_intrinsic_numba(
     n_fine: int,
     n_jacobi: int = 30,
 ) -> np.ndarray:
-    """Intrinsic graph-Voronoi + Jacobi harmonic prolongation from coarse anchors.
-
-    Propagation and harmonic relaxation operate strictly along edges of the
-    cut fine-patch graph so coordinates never interpolate across cuts or sulci.
-    Duplicate entries in ``anchor_fine_idx`` preserve the first anchor's
-    coordinate (first-wins).
-
-    Parameters
-    ----------
-    adj_flat : ndarray of shape (2*E,) of int
-        CSR neighbor indices for the fine patch graph.
-    adj_offsets : ndarray of shape (n_fine + 1,) of int
-        CSR row pointer offsets for the fine patch graph.
-    anchor_fine_idx : ndarray of shape (C,) of int
-        Fine-mesh vertex indices corresponding to coarse anchors.
-    anchor_uv : ndarray of shape (C, 2) of float
-        2D coordinates of the coarse anchor vertices.
-    n_fine : int
-        Total number of vertices in the fine patch.
-    n_jacobi : int, default=30
-        Number of intrinsic Jacobi harmonic smoothing iterations.
-
-    Returns
-    -------
-    uv : ndarray of shape (n_fine, 2) of float64
-        Prolonged 2D coordinates on the fine patch.
-    """
+    """Intrinsic graph-Voronoi + Jacobi harmonic prolongation from coarse anchors."""
     if n_fine <= 0:
         return np.zeros((0, 2), dtype=np.float64)
 
@@ -199,7 +89,6 @@ def prolongate_intrinsic_numba(
                 queue[q_tail] = nb
                 q_tail += 1
 
-    # Guard disconnected vertices without anchors against collapsing to (0, 0)
     if q_tail < n_fine:
         mean0 = anchor_sum0 / anchor_cnt
         mean1 = anchor_sum1 / anchor_cnt
@@ -245,43 +134,16 @@ def coarse_to_fine_init(
     patch_vertices: np.ndarray,
     faces: np.ndarray,
     orig_area: float,
-    c2f_config,
+    c2f_config: CoarseToFineConfig,
     boundary: np.ndarray | None = None,
     fallback_method: str = "tutte",
     verbose: bool = False,
     boundary_degree_balance: bool = False,
     metric_length_power: float = 0.0,
     stretch_stiffening: float = 0.0,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """Compute a coarse-to-fine intrinsic initialization for ``SurfaceFlattener``.
-
-    Parameters
-    ----------
-    fiducial_vertices : ndarray of shape (V, 3)
-        3D fiducial coordinates of the fine patch used for decimation and metric proxy.
-    patch_vertices : ndarray of shape (V, 3)
-        3D patch coordinates used if falling back to single-scale init.
-    faces : ndarray of shape (F, 3)
-        Fine patch triangle face indices.
-    orig_area : float
-        Original 3D surface area of the fine patch.
-    c2f_config : CoarseToFineConfig
-        Coarse-to-fine configuration parameters.
-    boundary : ndarray of int, optional
-        Precomputed boundary loop indices of the fine patch.
-    fallback_method : {"tutte", "lscm"}, default="tutte"
-        Init method used when the mesh is below threshold or decimation fails.
-    verbose : bool, default=False
-        Whether to log decimation statistics.
-
-    Returns
-    -------
-    uv : (V, 2) float64
-        Initial 2D coordinates scaled to ``orig_area`` with positive CCW winding.
-    used_coarse : bool
-        True if the coarse decimation + prolongation path ran; False if the
-        mesh was below the size threshold or decimation fell back to Tutte/LSCM.
-    """
+    """Compute a coarse-to-fine intrinsic initialization."""
     faces_i = np.asarray(faces, dtype=np.int64)
     if int(c2f_config.target_faces) <= 0 or len(faces_i) <= int(
         c2f_config.target_faces * 1.5
@@ -289,28 +151,15 @@ def coarse_to_fine_init(
         uv = flipfree_init(
             patch_vertices, faces_i, method=fallback_method, boundary=boundary
         )
-        uv = _ensure_positive_ccw(uv, faces_i)
+        uv = ensure_positive_ccw(uv, faces_i)
         uv = scale_to_area(uv, faces_i, orig_area)
         return uv, False
 
     import igl
     from scipy.sparse import csgraph
 
-    from .algorithm import (
-        SurfaceFlattener,
-        count_boundary_loops,
-        remove_isolated_vertices,
-        remove_small_components,
-    )
-    from .config import (
-        FinalNegativeAreaRemovalConfig,
-        FlattenConfig,
-        KRingConfig,
-        LineSearchConfig,
-        PhaseConfig,
-    )
-    from .distance import _build_adj_csr
-    from .energy import compute_3d_surface_area
+    if should_cancel is not None and should_cancel():
+        raise FlattenCancelledError()
 
     try:
         u_c, g_c, _, idx_i = igl.decimate(
@@ -329,7 +178,7 @@ def coarse_to_fine_init(
         n_edges = int(igl.edges(g_c).shape[0])
         euler = len(u_c) - n_edges + len(g_c)
         n_loops, _ = count_boundary_loops(g_c)
-        coarse_area = compute_3d_surface_area(u_c, g_c)
+        coarse_area = compute_3d_surface_area_np(u_c, g_c)
         if euler != 1 or n_loops != 1 or coarse_area <= 0:
             raise ValueError(
                 f"Coarse mesh failed disk check "
@@ -343,7 +192,7 @@ def coarse_to_fine_init(
             n //= 4
         sched.append(0)
 
-        coarse_cfg = FlattenConfig(
+        coarse_cfg = PyflattenConfig(
             kring=KRingConfig(
                 k_ring=int(c2f_config.coarse_k_ring),
                 n_neighbors_per_ring=c2f_config.coarse_n_neighbors_per_ring,
@@ -386,7 +235,6 @@ def coarse_to_fine_init(
             stretch_stiffening=stretch_stiffening,
         )
         coarse_cfg.distance_optimal_scale.enabled = False
-        coarse_cfg.coarse_to_fine.enabled = False
 
         if verbose:
             print(
@@ -402,12 +250,11 @@ def coarse_to_fine_init(
         fl_c.orig_area = coarse_area
         fl_c.compute_kring_distances()
         fl_c.prepare_optimization()
-        uv_c = fl_c.run()
+        uv_c = fl_c.run(should_cancel=should_cancel)
 
         adj_flat, adj_offsets = _build_adj_csr(
             np.asarray(faces_i, dtype=np.int32), len(fiducial_vertices)
         )
-        # Ensure coarse anchors cover every connected component of the fine mesh
         fine_adj = igl.adjacency_matrix(faces_i)
         n_comp_fine, comp_labels = csgraph.connected_components(
             fine_adj, directed=False
@@ -427,6 +274,8 @@ def coarse_to_fine_init(
             len(fiducial_vertices),
             int(c2f_config.prolongation_jacobi_iters),
         )
+    except FlattenCancelledError:
+        raise
     except Exception as exc:
         warnings.warn(
             f"Coarse-to-fine decimation fallback to {fallback_method!r}: {exc}",
@@ -436,10 +285,95 @@ def coarse_to_fine_init(
         uv = flipfree_init(
             patch_vertices, faces_i, method=fallback_method, boundary=boundary
         )
-        uv = _ensure_positive_ccw(uv, faces_i)
+        uv = ensure_positive_ccw(uv, faces_i)
         uv = scale_to_area(uv, faces_i, orig_area)
         return uv, False
 
-    uv_lifted = _ensure_positive_ccw(uv_lifted, faces_i)
+    uv_lifted = ensure_positive_ccw(uv_lifted, faces_i)
     uv_lifted = scale_to_area(uv_lifted, faces_i, orig_area)
     return uv_lifted, True
+
+
+def run_c2f_flattener(
+    flattener: SurfaceFlattener,
+    config: PyflattenC2FConfig,
+    *,
+    cache_path: str | None = None,
+    snapshot_callback=None,
+    uv_init: np.ndarray | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> np.ndarray:
+    """Execute coarse-to-fine initialization followed by fine SurfaceFlattener polish."""
+    if config.init_method == "freesurfer":
+        warnings.warn(
+            "init_method='freesurfer' is ignored for pyflatten_c2f "
+            "(using coarse-to-fine init with 'tutte' fallback).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    flattener.compute_kring_distances(
+        cache_path=cache_path, tqdm_position=config.tqdm_position
+    )
+    flattener.prepare_optimization()
+
+    if uv_init is not None:
+        uv_start = np.asarray(uv_init, dtype=np.float64)
+        used_coarse = True
+    else:
+        fallback = (
+            config.init_method if config.init_method in ("tutte", "lscm") else "tutte"
+        )
+        ref_v = (
+            flattener.fiducial_vertices
+            if flattener.fiducial_vertices is not None
+            else flattener.vertices
+        )
+        t0_c2f = time.perf_counter()
+        uv_start, used_coarse = coarse_to_fine_init(
+            fiducial_vertices=ref_v,
+            patch_vertices=flattener.vertices,
+            faces=np.asarray(flattener.faces),
+            orig_area=flattener.orig_area,
+            c2f_config=config.coarse,
+            boundary=flattener._boundary_loop,
+            fallback_method=fallback,
+            verbose=config.verbose,
+            should_cancel=should_cancel,
+        )
+        flattener._last_coarse_init_time_s = time.perf_counter() - t0_c2f
+        flattener._last_coarse_init_used = used_coarse
+
+    run_cfg = copy.copy(config)
+    if (
+        not used_coarse
+        and any(p.enabled for p in config.phases)
+        and max(
+            (
+                max(p.smoothing_schedule)
+                for p in config.phases
+                if p.enabled and p.smoothing_schedule
+            ),
+            default=0,
+        )
+        < 256
+    ):
+        warnings.warn(
+            "Coarse-to-fine init fell back to single-scale init; running default "
+            "coarse smoothing schedule to guarantee global unfolding.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        disabled_names = {p.name for p in config.phases if not p.enabled}
+        fallback_phases = _default_phases()
+        for p in fallback_phases:
+            if p.name in disabled_names:
+                p.enabled = False
+        run_cfg.phases = fallback_phases
+
+    flattener.config = run_cfg
+    return flattener.run(
+        snapshot_callback=snapshot_callback,
+        uv_init=uv_start,
+        should_cancel=should_cancel,
+    )

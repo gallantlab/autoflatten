@@ -3,9 +3,8 @@
 import networkx as nx
 import numpy as np
 from scipy.spatial.distance import cdist
-from sklearn.decomposition import PCA
 
-from .freesurfer import load_surface
+from ..io import load_surface
 
 
 def get_surface_data(subject, hemi):
@@ -357,6 +356,8 @@ def classify_cuts_anatomically(cut_components, pts_inflated, medial_wall):
     yz_points = pts_inflated[medial_wall][:, 1:3]  # Take only Y and Z coordinates
 
     # Step 2: Perform PCA on YZ points to normalize orientation
+    from sklearn.decomposition import PCA
+
     pca = PCA(n_components=2)
     pca.fit(yz_points)
 

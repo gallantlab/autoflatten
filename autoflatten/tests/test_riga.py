@@ -1,11 +1,13 @@
 """Unit and integration tests for the RIGA flattening solver."""
 
+import os
+
 import numpy as np
 import pytest
 from scipy.spatial import Delaunay
 
-from autoflatten.backends import get_backend
-from autoflatten.flatten.riga import (
+from autoflatten.backend import get_backend
+from autoflatten.backend.riga.solver import (
     RigaConfig,
     RigaFlattener,
     align_to_freesurfer_orientation_ccw,
@@ -14,7 +16,7 @@ from autoflatten.flatten.riga import (
     precompute_arap_frames,
     untangle_garanzha_all,
 )
-from autoflatten.freesurfer import extract_patch_faces, read_patch, write_patch
+from autoflatten.io import extract_patch_faces, read_patch, write_patch
 from autoflatten.viz import parse_log_file
 
 
@@ -230,7 +232,9 @@ class TestRigaSolver:
         assert count_flipped_triangles_np(uv, f_cut) == 0
         assert np.all(np.isfinite(uv))
 
-        from autoflatten.flatten.energy import compute_3d_surface_area
+        from autoflatten.mesh import (
+            compute_3d_surface_area_np as compute_3d_surface_area,
+        )
 
         _, _, _, tri_areas_3d = precompute_arap_frames(v_cut, f_cut)
         p0, p1, p2 = uv[f_cut[:, 0]], uv[f_cut[:, 1]], uv[f_cut[:, 2]]
@@ -270,12 +274,13 @@ class TestRigaEndToEnd:
             patch_path=str(patch_path),
             surface_path=str(surf_path),
             output_path=str(out_path),
+            preset="fast",
             verbose=True,
-            fast=True,
             snapshot_path=str(snap_path),
             snapshot_every=2,
         )
-        assert ret == str(out_path)
+        assert os.fspath(ret) == str(out_path)
+        assert ret.output_path == str(out_path)
         assert out_path.exists()
         log_path = tmp_path / "sub-test" / "surf" / "lh.autoflatten.flat.patch.3d.log"
         assert log_path.exists()
@@ -334,7 +339,7 @@ class TestRigaAdversarialFixes:
         """fine_coupled_fg returns full (n_v, 2) grad on det_j<=1e-15 and L-BFGS exits cleanly."""
         import igl
         import scipy.sparse as sp
-        from autoflatten.flatten.riga import (
+        from autoflatten.backend.riga.solver import (
             _build_positive_cot_laplacian,
             _degree_balanced_weights,
             _run_sobolev_lbfgs,
@@ -417,7 +422,7 @@ class TestRigaAdversarialFixes:
 
     def test_garanzha_deep_sliver_inversion_and_scale_invariance(self):
         """Garanzha untangler recovers 0 flips from d_min < -20 and is scale-invariant."""
-        from autoflatten.flatten.riga import _min_normalized_det
+        from autoflatten.backend.riga.solver import _min_normalized_det
 
         v3d, faces = _make_spherical_cap(radius=1.0, n_rings=6, max_theta=0.02)
         uv_rest = v3d[:, :2].copy()
@@ -489,7 +494,7 @@ class TestRigaAdversarialFixes:
         assert np.max(np.abs(m01)) <= 1e6
 
         # 3. _optimal_scale_grid ignores zero-length targets instead of returning 0.85
-        from autoflatten.flatten.distance import _optimal_scale_grid
+        from autoflatten.distance import _optimal_scale_grid
 
         d2 = np.array([1.0, 2.0, 3.0, 0.5])
         dg = np.array([1.0, 2.0, 3.0, 0.0])
@@ -499,7 +504,7 @@ class TestRigaAdversarialFixes:
         """Pinched decimation falls back cleanly; load_data & lifecycle enforce errors."""
         from unittest import mock
 
-        from autoflatten.flatten.mesh_utils import TopologyError
+        from autoflatten.mesh import TopologyError
 
         fl_uninit = RigaFlattener(RigaConfig(verbose=False))
         with pytest.raises(RuntimeError, match="load_data"):
@@ -543,7 +548,7 @@ class TestRigaAdversarialFixes:
         """RigaConfig.n_jobs works, configure_threading recovers, and RIGA runs without JAX."""
         import subprocess
         import sys
-        from autoflatten.flatten.threading import configure_threading
+        from autoflatten.backend._threading import configure_threading
 
         configure_threading(1)
         configure_threading(-1)
@@ -563,9 +568,9 @@ class TestRigaAdversarialFixes:
         # Subprocess test blocking jax completely
         code = (
             "import sys; sys.modules['jax'] = None; sys.modules['jaxlib'] = None; "
-            "from autoflatten.backends import get_backend; "
+            "from autoflatten.backend import get_backend; "
             "be = get_backend('riga'); assert be.is_available(); "
-            "import numpy as np; from autoflatten.flatten.riga import RigaFlattener, RigaConfig; "
+            "import numpy as np; from autoflatten.backend.riga import RigaFlattener, RigaConfig; "
             "fl = RigaFlattener(RigaConfig(verbose=False)); "
             "v = np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]]); "
             "f = np.array([[0,1,2]], dtype=np.int64); "
@@ -605,10 +610,12 @@ class TestRigaAdversarialFixes:
             verbose=True,
             snapshot_path=str(snap_path),
             snapshot_every=1,
-            coarse_target_faces=250,
-            coarse_smacof_iters=25,
-            coarse_polish_iters=8,
-            stage3_iters=10,
+            overrides={
+                "coarse_target_faces": 250,
+                "coarse_smacof_iters": 25,
+                "coarse_polish_iters": 8,
+                "stage3_iters": 10,
+            },
         )
         snaps = np.load(str(snap_path), allow_pickle=True)
         import json
@@ -661,7 +668,7 @@ class TestRigaAdversarialFixes:
 
     def test_warm_start_load_arrays_and_cancellation(self):
         """Verify load_arrays, flip-free warm-start, fallback, and cancellation."""
-        from autoflatten.flatten.riga import RigaCancelledError
+        from autoflatten.backend.riga import RigaCancelledError
 
         v, f = _make_spherical_cap(radius=25.0, n_rings=10, max_theta=1.1)
         cfg = RigaConfig(
@@ -713,3 +720,27 @@ class TestRigaAdversarialFixes:
                 should_cancel=lambda: len(seen) >= 2,
             )
         assert len(seen) >= 2
+
+    def test_lbfgs_memory_zero_validation_and_coincident_vertex(self):
+        """lbfgs_memory=0 runs cleanly, fine_k_ring<1 raises ValueError, zero-len target safe."""
+        with pytest.raises(ValueError, match="fine_k_ring"):
+            RigaConfig(fine_k_ring=0)
+        with pytest.raises(ValueError, match="lbfgs_memory"):
+            RigaConfig(lbfgs_memory=-1)
+
+        v, f = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.5)
+        rf = RigaFlattener(RigaConfig(lbfgs_memory=0, stage3_iters=4, verbose=False))
+        rf.load_arrays(v, f)
+        uv = rf.run()
+        assert np.all(np.isfinite(uv))
+        assert count_flipped_triangles_np(uv, f) == 0
+
+        # Coincident vertices sharing edge still produce finite energy in stage 3
+        v_dup = v.copy()
+        v_dup[1] = v_dup[0]
+        rf_dup = RigaFlattener(
+            RigaConfig(coarse_target_faces=100, stage3_iters=3, verbose=False)
+        )
+        rf_dup.load_arrays(v_dup, f)
+        uv_dup = rf_dup.run()
+        assert np.all(np.isfinite(uv_dup))

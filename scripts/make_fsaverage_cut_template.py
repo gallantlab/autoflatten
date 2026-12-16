@@ -1,10 +1,9 @@
 """This scripts stores the cut template for fsaverage in the default template directory.
 In this way we don't have to recompute it at every call of autoflatten."""
 
-from autoflatten.config import fsaverage_cut_template
-from autoflatten.freesurfer import setup_freesurfer
-from autoflatten.template import identify_surface_components
-from autoflatten.utils import save_json
+from autoflatten.backend.freesurfer import setup_freesurfer
+from autoflatten.io import save_json
+from autoflatten.project import fsaverage_cut_template, identify_surface_components
 
 if not setup_freesurfer():
     raise RuntimeError(

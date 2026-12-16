@@ -13,7 +13,7 @@ import matplotlib.tri as tri
 import numpy as np
 
 
-from autoflatten.freesurfer import read_patch, read_surface, extract_patch_faces
+from autoflatten.io import extract_patch_faces, read_patch, read_surface
 from autoflatten.viz import compute_triangle_areas, parse_log_file
 
 

@@ -1,47 +1,94 @@
-"""Tests for autoflatten.cli module."""
+"""Tests for the unified, backend-agnostic autoflatten CLI."""
+
+from __future__ import annotations
 
 import argparse
-import os
-import shutil
+import ast
+import json
 import sys
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest import mock
 
 import pytest
 
+from autoflatten.backend.base import FlattenResult
+from autoflatten.backend.riga import RigaBackend, RigaConfig
 from autoflatten.cli import (
-    add_backend_args,
+    _resolve_snapshot_path,
     add_common_args,
-    add_freesurfer_args,
+    add_flatten_args,
     add_projection_args,
-    add_pyflatten_args,
-    add_riga_args,
-    check_freesurfer_environment,
-    cmd_plot_flatmap,
-    cmd_plot_projection,
     main,
 )
+from autoflatten.project import ProjectionResult
 
 
 class TestArgumentParsers:
-    """Tests for argument parser helper functions."""
+    """Tests for unified CLI parser builders and legacy flag removal."""
+
+    def test_add_projection_args(self):
+        parser = argparse.ArgumentParser()
+        add_projection_args(parser)
+        args = parser.parse_args(
+            ["--template-file", "/tmp/tpl.json", "--refine-geodesic"]
+        )
+        assert args.template_file == "/tmp/tpl.json"
+        assert args.refine_geodesic is True
+
+    def test_add_flatten_args_unified(self):
+        parser = argparse.ArgumentParser()
+        add_flatten_args(parser)
+
+        args = parser.parse_args(
+            [
+                "--backend",
+                "pyflatten-c2f",
+                "--preset",
+                "fast",
+                "--backend-config",
+                "/tmp/cfg.json",
+                "--set",
+                "kring.k_ring=5",
+                "--set",
+                "verbose=false",
+                "--n-cores",
+                "4",
+                "--save-snapshots",
+                "/tmp/snaps.npz",
+                "--snapshot-every",
+                "5",
+                "--no-metrics",
+            ]
+        )
+        assert args.backend == "pyflatten_c2f"
+        assert args.preset == "fast"
+        assert args.backend_config == "/tmp/cfg.json"
+        assert args.backend_overrides == ["kring.k_ring=5", "verbose=false"]
+        assert args.n_cores == 4
+        assert args.snapshot_path == "/tmp/snaps.npz"
+        assert args.snapshot_every == 5
+        assert args.no_metrics is True
+
+        # Bare --save-snapshots without argument maps to AUTO
+        args_auto = parser.parse_args(["--save-snapshots"])
+        assert args_auto.snapshot_path == "AUTO"
+
+    def test_legacy_backend_specific_flags_rejected(self):
+        parser = argparse.ArgumentParser()
+        add_flatten_args(parser)
+        for legacy_flag in (
+            ["--pyflatten-config", "a.json"],
+            ["--riga-config", "b.json"],
+            ["--k-ring", "7"],
+            ["--distances", "15", "80"],
+            ["--fast"],
+        ):
+            with pytest.raises(SystemExit):
+                parser.parse_args(legacy_flag)
 
     def test_add_common_args(self):
-        """add_common_args should add output-dir, overwrite, hemispheres, parallel."""
         parser = argparse.ArgumentParser()
         add_common_args(parser)
-
-        # Parse with defaults
-        args = parser.parse_args([])
-        assert args.output_dir is None
-        assert args.overwrite is False
-        assert args.hemispheres == "both"
-        assert args.parallel is False
-
-    def test_add_common_args_with_values(self):
-        """add_common_args arguments should accept values."""
-        parser = argparse.ArgumentParser()
-        add_common_args(parser)
-
         args = parser.parse_args(
             [
                 "--output-dir",
@@ -50,644 +97,371 @@ class TestArgumentParsers:
                 "--hemispheres",
                 "lh",
                 "--parallel",
+                "--no-report",
             ]
         )
         assert args.output_dir == "/tmp/out"
         assert args.overwrite is True
         assert args.hemispheres == "lh"
         assert args.parallel is True
+        assert args.no_report is True
 
-    def test_add_common_args_hemispheres_choices(self):
-        """hemispheres should only accept lh, rh, or both."""
-        parser = argparse.ArgumentParser()
-        add_common_args(parser)
-
-        # Valid choices
-        for hemi in ["lh", "rh", "both"]:
-            args = parser.parse_args(["--hemispheres", hemi])
-            assert args.hemispheres == hemi
-
-        # Invalid choice
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--hemispheres", "invalid"])
-
-    def test_add_projection_args(self):
-        """add_projection_args should add template-file and refine-geodesic (off by default)."""
-        parser = argparse.ArgumentParser()
-        add_projection_args(parser)
-
-        args = parser.parse_args([])
-        assert args.template_file is None
-        assert args.refine_geodesic is False
-
-    def test_add_projection_args_with_values(self):
-        """add_projection_args arguments should accept values."""
-        parser = argparse.ArgumentParser()
-        add_projection_args(parser)
-
-        args = parser.parse_args(
-            ["--template-file", "/path/to/template.json", "--refine-geodesic"]
+    def test_resolve_snapshot_path(self, tmp_path):
+        flat = str(tmp_path / "lh.autoflatten.flat.patch.3d")
+        assert _resolve_snapshot_path(None, flat) is None
+        assert _resolve_snapshot_path("AUTO", flat) == str(
+            tmp_path / "lh.autoflatten.snapshots.npz"
         )
-        assert args.template_file == "/path/to/template.json"
-        assert args.refine_geodesic is True
-
-    def test_add_backend_args(self):
-        """add_backend_args should add backend choice with pyflatten default."""
-        parser = argparse.ArgumentParser()
-        add_backend_args(parser)
-
-        args = parser.parse_args([])
-        assert args.backend == "pyflatten"
-
-    def test_add_backend_args_choices(self):
-        """backend should accept pyflatten, riga, and freesurfer."""
-        parser = argparse.ArgumentParser()
-        add_backend_args(parser)
-
-        # Valid choices
-        for backend in ["pyflatten", "riga", "freesurfer"]:
-            args = parser.parse_args(["--backend", backend])
-            assert args.backend == backend
-
-        # Invalid choice
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--backend", "invalid"])
-
-    def test_add_pyflatten_args(self):
-        """add_pyflatten_args should add pyflatten-specific options."""
-        parser = argparse.ArgumentParser()
-        add_pyflatten_args(parser)
-
-        args = parser.parse_args([])
-        # k_ring/n_neighbors default to None at the parser level so --fast can
-        # supply its own values; _build_backend_kwargs resolves the effective
-        # defaults (7 / 12, or 6 with --fast).
-        assert args.k_ring is None
-        assert args.n_neighbors is None
-        assert args.print_every is None
-        assert args.skip_phase is None
-        assert args.skip_spring_smoothing is False
-        assert args.skip_neg_area is False
-        assert args.neg_area is False
-        assert args.init_method is None
-        assert args.fast is False
-        assert args.coarse_to_fine is False
-        assert args.pyflatten_config is None
-        assert args.n_cores == -1
-        assert args.debug_save_distances is False
-
-    def test_add_pyflatten_args_with_values(self):
-        """add_pyflatten_args arguments should accept values."""
-        parser = argparse.ArgumentParser()
-        add_pyflatten_args(parser)
-
-        args = parser.parse_args(
-            [
-                "--k-ring",
-                "5",
-                "--n-neighbors",
-                "8",
-                "--print-every",
-                "10",
-                "--skip-phase",
-                "epoch_1",
-                "epoch_2",
-                "--skip-spring-smoothing",
-                "--skip-neg-area",
-                "--pyflatten-config",
-                "/path/to/config.json",
-                "--n-cores",
-                "4",
-                "--debug-save-distances",
-            ]
+        custom = str(tmp_path / "snaps.npz")
+        assert _resolve_snapshot_path(custom, flat, hemi="lh", multi_hemi=True) == str(
+            tmp_path / "lh.snaps.npz"
         )
-        assert args.k_ring == 5
-        assert args.n_neighbors == 8
-        assert args.print_every == 10
-        assert args.skip_phase == ["epoch_1", "epoch_2"]
-        assert args.skip_spring_smoothing is True
-        assert args.skip_neg_area is True
-        assert args.pyflatten_config == "/path/to/config.json"
-        assert args.n_cores == 4
-        assert args.debug_save_distances is True
-
-    def test_add_pyflatten_args_skip_phase_choices(self):
-        """skip-phase should only accept valid epoch names."""
-        parser = argparse.ArgumentParser()
-        add_pyflatten_args(parser)
-
-        # Valid choices
-        for phase in ["epoch_1", "epoch_2", "epoch_3"]:
-            args = parser.parse_args(["--skip-phase", phase])
-            assert args.skip_phase == [phase]
-
-        # Invalid choice
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--skip-phase", "invalid_phase"])
-
-    def test_add_freesurfer_args(self):
-        """add_freesurfer_args should add FreeSurfer-specific options."""
-        parser = argparse.ArgumentParser()
-        add_freesurfer_args(parser)
-
-        args = parser.parse_args([])
-        assert args.seed is None
-        assert args.nthreads == 1
-        assert args.distances == [15, 80]
-        assert args.n_iterations == 200
-        assert args.dilate == 1
-        assert args.passes == 1
-        assert args.tol == 0.005
-        assert args.debug is False
-
-    def test_add_freesurfer_args_with_values(self):
-        """add_freesurfer_args arguments should accept values."""
-        parser = argparse.ArgumentParser()
-        add_freesurfer_args(parser)
-
-        args = parser.parse_args(
-            [
-                "--seed",
-                "42",
-                "--nthreads",
-                "4",
-                "--distances",
-                "10",
-                "100",
-                "--n-iterations",
-                "500",
-                "--dilate",
-                "2",
-                "--passes",
-                "3",
-                "--tol",
-                "0.001",
-                "--debug",
-            ]
-        )
-        assert args.seed == 42
-        assert args.nthreads == 4
-        assert args.distances == [10, 100]
-        assert args.n_iterations == 500
-        assert args.dilate == 2
-        assert args.passes == 3
-        assert args.tol == 0.001
-        assert args.debug is True
 
 
-class TestCheckFreesurferEnvironment:
-    """Tests for check_freesurfer_environment function."""
+class TestDeBranchedCLIStructure:
+    """Verify cli.py has zero backend-specific conditional branches."""
 
-    def test_missing_freesurfer_home(self):
-        """Should return False when FREESURFER_HOME is not set."""
-        with patch.dict(os.environ, {}, clear=True):
-            # Ensure FREESURFER_HOME and SUBJECTS_DIR are not set
-            os.environ.pop("FREESURFER_HOME", None)
-            os.environ.pop("SUBJECTS_DIR", None)
+    def test_no_backend_name_branches_in_cli(self):
+        import autoflatten.cli as cli_mod
 
-            success, env_vars = check_freesurfer_environment()
+        src = Path(cli_mod.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        backend_names = {
+            "pyflatten",
+            "pyflatten_c2f",
+            "pyflatten-c2f",
+            "riga",
+            "freesurfer",
+        }
 
-            assert success is False
-            assert env_vars["FREESURFER_HOME"] is None
-
-    def test_missing_subjects_dir(self):
-        """Should return False when SUBJECTS_DIR is not set."""
-        with patch.dict(os.environ, {"FREESURFER_HOME": "/opt/freesurfer"}, clear=True):
-            success, env_vars = check_freesurfer_environment()
-
-            assert success is False
-            assert env_vars["SUBJECTS_DIR"] is None
-
-    def test_missing_mris_flatten(self, mock_freesurfer_env):
-        """Should return False when mris_flatten is not in PATH."""
-        with patch.object(shutil, "which", return_value=None):
-            success, env_vars = check_freesurfer_environment()
-
-            assert success is False
-
-    def test_missing_mri_info(self, mock_freesurfer_env):
-        """Should return False when mri_info is not in PATH."""
-
-        def mock_which(cmd):
-            if cmd == "mris_flatten":
-                return "/opt/freesurfer/bin/mris_flatten"
-            return None
-
-        with patch.object(shutil, "which", side_effect=mock_which):
-            with patch("subprocess.run", side_effect=FileNotFoundError):
-                success, env_vars = check_freesurfer_environment()
-
-                assert success is False
-
-    def test_success_with_valid_environment(self, mock_freesurfer_env):
-        """Should return True when environment is properly configured."""
-
-        def mock_which(cmd):
-            return f"/opt/freesurfer/bin/{cmd}"
-
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "freesurfer-linux-ubuntu22_x86_64-7.4.1"
-
-        with patch.object(shutil, "which", side_effect=mock_which):
-            with patch("subprocess.run", return_value=mock_result):
-                success, env_vars = check_freesurfer_environment()
-
-                assert success is True
-                assert env_vars["FREESURFER_HOME"] is not None
-                assert env_vars["SUBJECTS_DIR"] is not None
-
-    def test_version_below_7_rejected(self, mock_freesurfer_env):
-        """Should return False when FreeSurfer version is below 7.0."""
-
-        def mock_which(cmd):
-            return f"/opt/freesurfer/bin/{cmd}"
-
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "freesurfer-linux-ubuntu22_x86_64-6.0.0"
-
-        with patch.object(shutil, "which", side_effect=mock_which):
-            with patch("subprocess.run", return_value=mock_result):
-                success, env_vars = check_freesurfer_environment()
-
-                assert success is False
-
-    def test_version_7_or_higher_accepted(self, mock_freesurfer_env):
-        """Should return True when FreeSurfer version is 7.0 or higher."""
-
-        def mock_which(cmd):
-            return f"/opt/freesurfer/bin/{cmd}"
-
-        for version in ["7.0.0", "7.4.1", "8.0.0"]:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = f"freesurfer-linux-ubuntu22_x86_64-{version}"
-
-            with patch.object(shutil, "which", side_effect=mock_which):
-                with patch("subprocess.run", return_value=mock_result):
-                    success, env_vars = check_freesurfer_environment()
-
-                    assert success is True, f"Version {version} should be accepted"
-
-    def test_warning_when_version_unknown(self, mock_freesurfer_env):
-        """Should still return True when version cannot be determined but commands exist."""
-
-        def mock_which(cmd):
-            return f"/opt/freesurfer/bin/{cmd}"
-
-        mock_result = MagicMock()
-        mock_result.returncode = 1  # Non-zero return code
-        mock_result.stdout = ""
-
-        with patch.object(shutil, "which", side_effect=mock_which):
-            with patch("subprocess.run", return_value=mock_result):
-                success, env_vars = check_freesurfer_environment()
-
-                # Should still succeed since commands are available
-                assert success is True
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare):
+                text = ast.unparse(node)
+                if "backend" in text:
+                    for bname in backend_names:
+                        assert (
+                            bname not in text
+                        ), f"Backend branch found in cli.py: {text}"
 
 
-class TestMainFunction:
-    """Tests for the main() CLI entry point."""
+class TestCLICommands:
+    """End-to-end mocked dispatch tests for every CLI subcommand."""
 
-    def test_no_args_prints_help(self, capsys):
-        """main() with no arguments should print help and return 1."""
-        with patch.object(sys, "argv", ["autoflatten"]):
-            result = main()
-
-        assert result == 1
+    def test_help_and_implicit_run(self, capsys):
+        with mock.patch.object(sys, "argv", ["autoflatten"]):
+            assert main() == 1
         captured = capsys.readouterr()
         assert "autoflatten" in captured.out or "usage" in captured.out.lower()
 
-    def test_run_subcommand_requires_subject_dir(self):
-        """run subcommand should require subject_dir argument."""
-        with patch.object(sys, "argv", ["autoflatten", "run"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            # argparse exits with code 2 for missing required arguments
-            assert exc_info.value.code == 2
+        with mock.patch.object(sys, "argv", ["autoflatten", "/nonexistent/sub"]):
+            assert main() == 1
 
-    def test_project_subcommand_requires_subject_dir(self):
-        """project subcommand should require subject_dir argument."""
-        with patch.object(sys, "argv", ["autoflatten", "project"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            assert exc_info.value.code == 2
-
-    def test_flatten_subcommand_requires_patch_file(self):
-        """flatten subcommand should require patch_file argument."""
-        with patch.object(sys, "argv", ["autoflatten", "flatten"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            assert exc_info.value.code == 2
-
-    def test_plot_flatmap_subcommand_requires_flat_patch(self):
-        """plot-flatmap subcommand should require flat_patch argument."""
-        with patch.object(sys, "argv", ["autoflatten", "plot-flatmap"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            assert exc_info.value.code == 2
-
-    def test_path_without_subcommand_inserts_run_no_freesurfer_check(self):
-        """A path as first arg runs default pyflatten without requiring FreeSurfer."""
-        with patch.object(sys, "argv", ["autoflatten", "/nonexistent/subject"]):
-            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
-                result = main()
-
-        mock_fs_check.assert_not_called()
-        assert result == 1
-
-    def test_run_freesurfer_backend_checks_freesurfer_environment(self):
-        """--backend freesurfer still gates on check_freesurfer_environment()."""
-        with patch.object(
-            sys, "argv", ["autoflatten", "/path/to/subject", "--backend", "freesurfer"]
-        ):
-            with patch(
-                "autoflatten.cli.check_freesurfer_environment",
-                return_value=(False, {}),
-            ) as mock_fs_check:
-                result = main()
-
-        mock_fs_check.assert_called_once()
-        assert result == 1
-
-    def test_project_subcommand_does_not_check_freesurfer_environment(self):
-        """autoflatten project does not require FreeSurfer environment."""
-        with patch.object(
-            sys, "argv", ["autoflatten", "project", "/nonexistent/subject"]
-        ):
-            with patch("autoflatten.cli.check_freesurfer_environment") as mock_fs_check:
-                result = main()
-
-        mock_fs_check.assert_not_called()
-        assert result == 1
-
-    def test_flatten_subcommand_parsing(self, tmp_path):
-        """flatten subcommand should parse all its arguments."""
-        patch_file = tmp_path / "lh.patch.3d"
-        patch_file.touch()
-
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "autoflatten",
-                "flatten",
-                str(patch_file),
-                "--backend",
-                "pyflatten",
-                "--k-ring",
-                "5",
-            ],
-        ):
-            # Mock the flatten command to avoid running it
-            with patch("autoflatten.cli.cmd_flatten", return_value=0) as mock_flatten:
-                result = main()
-
-                assert result == 0
-                mock_flatten.assert_called_once()
-                args = mock_flatten.call_args[0][0]
-                assert args.patch_file == str(patch_file)
-                assert args.backend == "pyflatten"
-                assert args.k_ring == 5
-
-    def test_plot_flatmap_subcommand_parsing(self, tmp_path):
-        """plot-flatmap subcommand should parse all its arguments."""
-        flat_patch = tmp_path / "lh.flat.patch.3d"
-        flat_patch.touch()
-
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "autoflatten",
-                "plot-flatmap",
-                str(flat_patch),
-                "--subject-dir",
-                "/path/to/subject/surf",
-                "--output",
-                "/tmp/output.png",
-            ],
-        ):
-            # Mock the plot command to avoid running it
-            with patch(
-                "autoflatten.cli.cmd_plot_flatmap", return_value=0
-            ) as mock_plot_flatmap:
-                result = main()
-
-                assert result == 0
-                mock_plot_flatmap.assert_called_once()
-                args = mock_plot_flatmap.call_args[0][0]
-                assert args.flat_patch == str(flat_patch)
-                assert args.subject_dir == "/path/to/subject/surf"
-                assert args.output == "/tmp/output.png"
-                assert args.linear_hist is False
-
-    def test_plot_flatmap_linear_hist_flag_forwarded(self, tmp_path):
-        """plot-flatmap --linear-hist should pass log_hist=False to plot_patch."""
-        subject_dir = tmp_path / "sub-01"
-        surf_dir = subject_dir / "surf"
+    def test_cmd_run_full_pipeline_unified(self, tmp_path):
+        sub_dir = tmp_path / "sub-01"
+        surf_dir = sub_dir / "surf"
         surf_dir.mkdir(parents=True)
-        patch_file = surf_dir / "lh.flat.patch.3d"
-        patch_file.touch()
-        (surf_dir / "lh.inflated").touch()
+        fid = surf_dir / "lh.fiducial"
+        fid.write_text("dummy")
 
-        with patch.object(
-            sys,
-            "argv",
-            ["autoflatten", "plot-flatmap", str(patch_file), "--linear-hist"],
+        patch_file = surf_dir / "lh.autoflatten.patch.3d"
+        flat_file = surf_dir / "lh.autoflatten.flat.patch.3d"
+
+        fake_be = RigaBackend()
+        fake_res = FlattenResult(
+            output_path=str(flat_file),
+            backend="riga",
+            preset="fast",
+            config=RigaConfig.from_preset("fast"),
+            metrics={"n_flipped": 0},
+            elapsed_seconds=1.2,
+        )
+
+        with (
+            mock.patch("autoflatten.cli.project_hemisphere") as mock_proj,
+            mock.patch("autoflatten.cli.get_backend", return_value=fake_be) as mock_gb,
+            mock.patch.object(
+                RigaBackend, "flatten", return_value=fake_res
+            ) as mock_flat,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    str(sub_dir),
+                    "--hemispheres",
+                    "lh",
+                    "--backend",
+                    "riga",
+                    "--preset",
+                    "fast",
+                    "--set",
+                    "coarse_target_faces=3500",
+                    "--n-cores",
+                    "2",
+                    "--no-report",
+                ],
+            ),
         ):
-            with patch(
-                "autoflatten.cli.plot_patch", return_value=str(tmp_path / "out.png")
-            ) as mock_plot_patch:
-                result = main()
-                assert result == 0
-                mock_plot_patch.assert_called_once()
-                assert mock_plot_patch.call_args.kwargs["log_hist"] is False
+            mock_proj.return_value = ProjectionResult(
+                patch_path=str(patch_file),
+                subject="sub-01",
+                hemi="lh",
+                elapsed_seconds=0.3,
+            )
+            rc = main()
 
-    def test_plot_projection_subcommand_requires_patch(self):
-        """plot-projection subcommand should require patch argument."""
-        with patch.object(sys, "argv", ["autoflatten", "plot-projection"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            assert exc_info.value.code == 2
+        assert rc == 0
+        mock_gb.assert_called_with("riga")
+        mock_proj.assert_called_once()
+        mock_flat.assert_called_once()
+        _, kwargs = mock_flat.call_args
+        assert kwargs["preset"] == "fast"
+        assert kwargs["overrides"] == ["coarse_target_faces=3500"]
+        assert kwargs["n_jobs"] == 2
+        assert kwargs["save_metrics"] is True
 
-    def test_plot_projection_subcommand_parsing(self, tmp_path):
-        """plot-projection subcommand should parse all its arguments."""
-        patch_file = tmp_path / "lh.autoflatten.patch.3d"
-        patch_file.touch()
-
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "autoflatten",
-                "plot-projection",
-                str(patch_file),
-                "--subject-dir",
-                "/path/to/subject",
-                "--output",
-                "/tmp/output.png",
-            ],
-        ):
-            with patch(
-                "autoflatten.cli.cmd_plot_projection", return_value=0
-            ) as mock_cmd:
-                result = main()
-                assert result == 0
-                mock_cmd.assert_called_once()
-                args = mock_cmd.call_args[0][0]
-                assert args.patch == str(patch_file)
-                assert args.subject_dir == "/path/to/subject"
-                assert args.output == "/tmp/output.png"
-
-    def test_cmd_plot_flatmap_auto_detects_subject_dir_from_surf(self, tmp_path):
-        """cmd_plot_flatmap should auto-detect subject_dir when patch is in surf/."""
-        # Create subject structure: tmp_path/sub-01/surf/
-        subject_dir = tmp_path / "sub-01"
-        surf_dir = subject_dir / "surf"
+    def test_cmd_flatten_with_backend_config_and_set(self, tmp_path):
+        surf_dir = tmp_path / "sub-02" / "surf"
         surf_dir.mkdir(parents=True)
+        patch = surf_dir / "lh.autoflatten.patch.3d"
+        fid = surf_dir / "lh.fiducial"
+        out_flat = surf_dir / "lh.custom.flat.patch.3d"
+        patch.write_text("p")
+        fid.write_text("s")
 
-        # Create patch file in surf/
-        patch_file = surf_dir / "lh.flat.patch.3d"
-        patch_file.touch()
+        cfg_json = tmp_path / "riga.json"
+        cfg_json.write_text(json.dumps({"stage3_iters": 12}))
 
-        # Create required surface file
-        (surf_dir / "lh.inflated").touch()
-
-        # Create mock args
-        args = argparse.Namespace(
-            flat_patch=str(patch_file),
-            subject_dir=None,  # Not provided - should auto-detect
-            output=None,
+        fake_res = FlattenResult(
+            output_path=str(out_flat),
+            backend="riga",
+            preset="default",
+            config=RigaConfig(stage3_iters=12, fine_k_ring=4),
+            metrics={},
+            elapsed_seconds=0.5,
         )
 
-        with patch(
-            "autoflatten.cli.plot_patch", return_value=str(tmp_path / "out.png")
+        with (
+            mock.patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            mock.patch.object(
+                RigaBackend, "flatten", return_value=fake_res
+            ) as mock_flat,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "flatten",
+                    str(patch),
+                    "-o",
+                    str(out_flat),
+                    "--backend",
+                    "riga",
+                    "--backend-config",
+                    str(cfg_json),
+                    "--set",
+                    "fine_k_ring=4",
+                    "--no-metrics",
+                    "--no-report",
+                ],
+            ),
         ):
-            result = cmd_plot_flatmap(args)
-            assert result == 0
+            rc = main()
 
-    def test_cmd_plot_flatmap_fails_without_subject_dir(self, tmp_path):
-        """cmd_plot_flatmap should fail when patch not in surf/ and no --subject-dir."""
-        # Create patch file NOT in surf/ directory
-        patch_file = tmp_path / "lh.flat.patch.3d"
-        patch_file.touch()
+        assert rc == 0
+        _, kwargs = mock_flat.call_args
+        assert kwargs["config"] == str(cfg_json)
+        assert kwargs["overrides"] == ["fine_k_ring=4"]
+        assert kwargs["save_metrics"] is False
 
-        args = argparse.Namespace(
-            flat_patch=str(patch_file),
-            subject_dir=None,
-            output=None,
-        )
+    def test_cmd_project_and_parallel_core_splitting(self, tmp_path):
+        sub_dir = tmp_path / "sub-03"
+        (sub_dir / "surf").mkdir(parents=True)
 
-        result = cmd_plot_flatmap(args)
-        assert result == 1  # Should fail
+        with mock.patch("autoflatten.cli.project_hemisphere") as mock_proj:
+            mock_proj.side_effect = lambda s, h, **kw: ProjectionResult(
+                patch_path=str(sub_dir / "surf" / f"{h}.autoflatten.patch.3d"),
+                subject="sub-03",
+                hemi=h,
+            )
+            with mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "project",
+                    str(sub_dir),
+                    "--hemispheres",
+                    "lh",
+                    "--no-report",
+                ],
+            ):
+                assert main() == 0
+            mock_proj.assert_called_once()
 
-    def test_cmd_plot_projection_with_valid_args(self, tmp_path):
-        """cmd_plot_projection should call plot_projection with correct args."""
-        patch_file = tmp_path / "lh.autoflatten.patch.3d"
-        patch_file.touch()
+        # Verify --parallel splits n_cores across 2 hemispheres when invoking executor
+        class _FakeFuture:
+            def __init__(self, val):
+                self._val = val
 
-        args = argparse.Namespace(
-            patch=str(patch_file),
-            subject_dir="/path/to/subject",
-            output=str(tmp_path / "output.png"),
-        )
+            def result(self):
+                return self._val
 
-        with patch(
-            "autoflatten.cli.plot_projection",
-            return_value=str(tmp_path / "output.png"),
+        captured_n_jobs = []
+
+        class _FakeExecutor:
+            def __init__(self, max_workers=None):
+                self.max_workers = max_workers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def submit(self, fn, *args, **kwargs):
+                captured_n_jobs.append(kwargs["n_jobs"])
+                return _FakeFuture(
+                    {
+                        "hemi": args[1],
+                        "patch_path": "p",
+                        "flat_path": "f",
+                        "base_surface_path": "s",
+                        "backend": "riga",
+                        "backend_params": {},
+                        "elapsed_time": 0.1,
+                    }
+                )
+
+        with (
+            mock.patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            mock.patch("autoflatten.cli.ProcessPoolExecutor", _FakeExecutor),
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    str(sub_dir),
+                    "--backend",
+                    "riga",
+                    "--parallel",
+                    "--n-cores",
+                    "8",
+                    "--no-report",
+                ],
+            ),
         ):
-            result = cmd_plot_projection(args)
-            assert result == 0
+            assert main() == 0
+        assert captured_n_jobs == [4, 4]
 
-    def test_project_subcommand_parsing(self, tmp_path):
-        """project subcommand should parse all its arguments."""
-        subject_dir = tmp_path / "sub-01"
-        subject_dir.mkdir()
+    def test_cmd_plot_render_and_edit_backend(self, tmp_path):
+        sub_dir = tmp_path / "sub-04"
+        surf_dir = sub_dir / "surf"
+        surf_dir.mkdir(parents=True)
+        flat = surf_dir / "lh.autoflatten.flat.patch.3d"
+        patch = surf_dir / "lh.autoflatten.patch.3d"
+        inf = surf_dir / "lh.inflated"
+        snaps = tmp_path / "snaps.npz"
+        for p in (flat, patch, inf, snaps):
+            p.write_text("x")
 
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "autoflatten",
-                "project",
-                str(subject_dir),
-                "--hemispheres",
-                "lh",
-                "--refine-geodesic",
-            ],
+        with (
+            mock.patch(
+                "autoflatten.cli.plot_patch", return_value=str(tmp_path / "lh.png")
+            ),
+            mock.patch("sys.argv", ["autoflatten", "plot-flatmap", str(flat)]),
         ):
-            # Mock the project command to avoid running it
-            with patch("autoflatten.cli.cmd_project", return_value=0) as mock_project:
-                result = main()
+            assert main() == 0
 
-                assert result == 0
-                mock_project.assert_called_once()
-                args = mock_project.call_args[0][0]
-                assert args.subject_dir == str(subject_dir)
-                assert args.hemispheres == "lh"
-                assert args.refine_geodesic is True
+        with (
+            mock.patch(
+                "autoflatten.cli.plot_projection",
+                return_value=str(tmp_path / "proj.png"),
+            ),
+            mock.patch("sys.argv", ["autoflatten", "plot-projection", str(patch)]),
+        ):
+            assert main() == 0
 
-    def test_coarse_to_fine_cli_flag(self):
-        """--coarse-to-fine and --fast should populate backend_kwargs cleanly."""
-        from autoflatten.cli import _build_backend_kwargs
+        with (
+            mock.patch("autoflatten.animation.render_snapshot_frames", return_value=[]),
+            mock.patch("sys.argv", ["autoflatten", "render-snapshots", str(snaps)]),
+        ):
+            assert main() == 0
 
-        parser = argparse.ArgumentParser()
-        add_backend_args(parser)
-        add_pyflatten_args(parser)
+        with (
+            mock.patch(
+                "autoflatten.gui.server.run_gui_server", return_value=0
+            ) as mock_gui,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "edit",
+                    str(sub_dir),
+                    "--backend",
+                    "pyflatten",
+                    "--no-browser",
+                ],
+            ),
+        ):
+            assert main() == 0
+        assert mock_gui.call_args.kwargs["backend"] == "pyflatten"
 
-        args = parser.parse_args(["--coarse-to-fine", "--fast", "--n-neighbors", "8"])
-        assert args.coarse_to_fine is True
-        assert args.fast is True
-        kwargs = _build_backend_kwargs(args)
-        assert kwargs["coarse_to_fine"] is True
-        assert kwargs["fast"] is True
-        assert kwargs["n_neighbors_per_ring"] == 8
+    def test_pr91_cli_set_overrides_flatten_overwrite_and_report_base_surface(
+        self, tmp_path
+    ):
+        from autoflatten.cli import _resolve_base_surface_for_hemi
 
-    def test_riga_cli_backend_kwargs(self):
-        """--backend riga with --fast, --n-cores, and --riga-config forwards cleanly."""
-        from autoflatten.cli import _build_backend_kwargs
+        surf_dir = tmp_path / "sub-05" / "surf"
+        surf_dir.mkdir(parents=True)
+        patch = surf_dir / "lh.autoflatten.patch.3d"
+        fid = surf_dir / "lh.fiducial"
+        rh_fid = surf_dir / "rh.fiducial"
+        out_flat = surf_dir / "lh.autoflatten.flat.patch.3d"
+        for p in (patch, fid, rh_fid):
+            p.write_text("x")
 
-        parser = argparse.ArgumentParser()
-        add_backend_args(parser)
-        add_pyflatten_args(parser)
-        add_riga_args(parser)
-
-        args = parser.parse_args(
-            [
-                "--backend",
-                "riga",
-                "--fast",
-                "--n-cores",
-                "4",
-                "--riga-config",
-                "/tmp/riga.json",
-                "--save-snapshots",
-                "/tmp/snaps.npz",
-                "--snapshot-every",
-                "2",
-            ]
+        # --set verbose=false / overwrite=false / save_metrics=false are not clobbered
+        fake_res = FlattenResult(
+            output_path=str(out_flat),
+            backend="riga",
+            preset="default",
+            config=RigaConfig(verbose=False, overwrite=False, save_metrics=False),
+            metrics={},
+            elapsed_seconds=0.1,
+            skipped=True,
         )
-        kwargs = _build_backend_kwargs(args)
-        assert kwargs == {
-            "config_path": "/tmp/riga.json",
-            "fast": True,
-            "n_jobs": 4,
-            "snapshot_path": "/tmp/snaps.npz",
-            "snapshot_every": 2,
-        }
+        with (
+            mock.patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            mock.patch.object(
+                RigaBackend, "flatten", return_value=fake_res
+            ) as mock_flat,
+            mock.patch("autoflatten.report.create_report") as mock_rep,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "flatten",
+                    str(patch),
+                    "--backend",
+                    "riga",
+                    "--set",
+                    "verbose=false",
+                    "--set",
+                    "overwrite=false",
+                    "--set",
+                    "save_metrics=false",
+                ],
+            ),
+        ):
+            assert main() == 0
+        _, f_kw = mock_flat.call_args
+        assert f_kw["verbose"] is None
+        assert f_kw["overwrite"] is None
+        assert f_kw["save_metrics"] is None
+        # Skipped run does not overwrite report provenance with new backend/params
+        assert mock_rep.call_args.kwargs["backend"] is None
+        assert mock_rep.call_args.kwargs["backend_params"] is None
 
-        # Omitted --n-cores must yield n_jobs=None so --riga-config n_jobs is kept
-        args_default = parser.parse_args(
-            ["--backend", "riga", "--riga-config", "/tmp/riga.json"]
-        )
-        assert args_default.n_cores == -1
-        assert _build_backend_kwargs(args_default)["n_jobs"] is None
-
-        # Explicit --n-cores -1 must override JSON n_jobs
-        args_explicit_all = parser.parse_args(
-            ["--backend", "riga", "--riga-config", "/tmp/riga.json", "--n-cores", "-1"]
-        )
-        assert _build_backend_kwargs(args_explicit_all)["n_jobs"] == -1
+        # Multi-hemi --base-surface resolves per hemisphere and errors if unprefixed
+        assert _resolve_base_surface_for_hemi(str(fid), "rh", True) == str(rh_fid)
+        unprefixed = surf_dir / "custom_surface"
+        unprefixed.write_text("x")
+        with pytest.raises(ValueError, match="prefix"):
+            _resolve_base_surface_for_hemi(str(unprefixed), "lh", True)

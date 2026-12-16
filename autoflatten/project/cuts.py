@@ -12,8 +12,8 @@ from scipy.sparse import csgraph
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from .freesurfer import load_surface
-from .flatten.mesh_utils import count_boundary_loops
+from ..io import load_surface
+from ..mesh import count_boundary_loops
 
 # Distance thresholds for geodesic refinement anchor selection (mm)
 # NEAR_MWALL_THRESHOLD_MM: Cut vertices within this distance are considered "near" medial wall

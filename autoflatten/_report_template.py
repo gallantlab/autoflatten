@@ -56,17 +56,11 @@ def _tip_attrs(
     return " ".join(parts)
 
 
-def _backend_badge_class(backend: str) -> str:
-    b = (backend or "").lower()
-    if b == "pyflatten":
-        return "badge-pyflatten"
-    if b == "riga":
-        return "badge-riga"
-    if b == "freesurfer":
-        return "badge-freesurfer"
-    if b == "projection":
-        return "badge-projection"
-    return "badge-unknown"
+def _tone_badge_class(tone: str | None) -> str:
+    """Map a semantic backend badge tone to its CSS class."""
+    allowed = {"indigo", "violet", "emerald", "amber", "sky", "neutral"}
+    t = (tone or "neutral").lower()
+    return f"badge-{t}" if t in allowed else "badge-neutral"
 
 
 def _status_badge(status: str, label: str | None = None) -> str:
@@ -107,7 +101,7 @@ def _render_overview_table(hemispheres_data: list[dict[str, Any]]) -> str:
             f'<tr class="overview-row" data-hemi-idx="{idx}">'
             f'<td><span class="hemi-tag">{html.escape(hemi_u)}</span></td>'
             f"<td>{_status_badge(hd['qc_status'])}</td>"
-            f'<td><span class="backend-chip {_backend_badge_class(hd["backend"])}">'
+            f'<td><span class="backend-chip {_tone_badge_class(hd.get("backend_tone"))}">'
             f"{html.escape(hd['backend'])}</span></td>"
             f'<td class="num">{_fmt_int(m.get("n_vertices"))}</td>'
             f'<td class="num">{_fmt_int(m.get("n_faces"))}</td>'
@@ -219,7 +213,7 @@ def _render_hemi_panel(hd: dict[str, Any], idx: int, active: bool) -> str:
             "Injectivity & Folding",
             "Checks both local injectivity (triangles with negative 2D signed area = local folds) and global boundary self-intersections (non-adjacent boundary edges crossing in 2D).",
             "Ideal: 0 flipped triangles, 0 degenerate faces, 0 boundary crossings",
-            "RIGA guarantees 0 flipped triangles; small boundary crossings (1–2) can still happen at tight cut notches.",
+            "Zero flipped triangles guarantees local injectivity; small boundary crossings (1–2) can still happen at tight cut notches.",
         )
         kpi_cards.append(
             '<div class="kpi-card">'
@@ -495,7 +489,7 @@ def _render_hemi_panel(hd: dict[str, Any], idx: int, active: bool) -> str:
                     "Log % distance error",
                     _fmt_num(m.get("log_distance_error"), ".2f", "%"),
                     "Reported by backend (e.g., 7-ring geodesic)",
-                    "Final mean % geodesic distance error logged by pyflatten or RIGA at its native neighborhood scale.",
+                    "Final mean % geodesic distance error logged by the flattening backend at its native neighborhood scale.",
                 ),
                 (
                     "2-ring geodesic distortion (mean / med / p95)",
@@ -622,7 +616,7 @@ def _render_hemi_panel(hd: dict[str, Any], idx: int, active: bool) -> str:
         <div class="hemi-banner-left">
           <div class="hemi-title-row">
             <h2>{html.escape(hemi_name)}</h2>
-            <span class="backend-chip {_backend_badge_class(hd["backend"])}">{html.escape(hd["backend_label"])}</span>
+            <span class="backend-chip {_tone_badge_class(hd.get("backend_tone"))}">{html.escape(hd["backend_label"])}</span>
             {_status_badge(hd["qc_status"])}
           </div>
           <div class="qc-strip">{"".join(checks_html)}</div>
@@ -692,23 +686,18 @@ def render_report_html(
     else:
         overall_status = "pass"
 
-    backends = []
+    seen_backends: dict[str, tuple[str, str]] = {}
     for hd in hemispheres_data:
         b = hd["backend"]
-        if b not in backends:
-            backends.append(b)
-    backend_badges = "".join(
-        f'<span class="backend-chip {_backend_badge_class(b)}">'
-        f"{html.escape(hd_label)}</span>"
-        for b, hd_label in [
-            (
-                b,
-                next(
-                    hd["backend_label"] for hd in hemispheres_data if hd["backend"] == b
-                ),
+        if b not in seen_backends:
+            seen_backends[b] = (
+                hd.get("backend_label", b),
+                hd.get("backend_tone", "neutral"),
             )
-            for b in backends
-        ]
+    backend_badges = "".join(
+        f'<span class="backend-chip {_tone_badge_class(tone)}">'
+        f"{html.escape(hd_label)}</span>"
+        for hd_label, tone in seen_backends.values()
     )
 
     # Compact telemetry strip in header (consistent with AutoFlatten Studio)
@@ -976,13 +965,15 @@ header.topbar {
   display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px;
   font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap;
 }
-.badge-pyflatten { background: rgba(99,102,241,0.18); border-color: rgba(129,140,248,0.4); color: #a5b4fc; }
-.badge-riga { background: rgba(16,185,129,0.18); border-color: rgba(52,211,153,0.45); color: #6ee7b7; }
-.badge-freesurfer { background: var(--amber-dim); border-color: rgba(245,158,11,0.4); color: var(--amber-text); }
-.badge-projection { background: var(--accent-dim); border-color: rgba(56,189,248,0.4); color: var(--accent); }
-.badge-unknown { background: var(--bg-elev); border-color: var(--border-hi); color: var(--text-dim); }
-[data-theme="light"] .badge-pyflatten { background: #e0e7ff; color: #3730a3; border-color: #c7d2fe; }
-[data-theme="light"] .badge-riga { background: #d1fae5; color: #065f46; border-color: #a7f3d0; }
+.badge-indigo { background: rgba(99,102,241,0.18); border-color: rgba(129,140,248,0.4); color: #a5b4fc; }
+.badge-violet { background: rgba(139,92,246,0.18); border-color: rgba(167,139,250,0.4); color: #c4b5fd; }
+.badge-emerald { background: rgba(16,185,129,0.18); border-color: rgba(52,211,153,0.45); color: #6ee7b7; }
+.badge-amber { background: var(--amber-dim); border-color: rgba(245,158,11,0.4); color: var(--amber-text); }
+.badge-sky { background: var(--accent-dim); border-color: rgba(56,189,248,0.4); color: var(--accent); }
+.badge-neutral { background: var(--bg-elev); border-color: var(--border-hi); color: var(--text-dim); }
+[data-theme="light"] .badge-indigo { background: #e0e7ff; color: #3730a3; border-color: #c7d2fe; }
+[data-theme="light"] .badge-violet { background: #ede9fe; color: #5b21b6; border-color: #ddd6fe; }
+[data-theme="light"] .badge-emerald { background: #d1fae5; color: #065f46; border-color: #a7f3d0; }
 
 /* --- Buttons & Inputs --- */
 .btn {

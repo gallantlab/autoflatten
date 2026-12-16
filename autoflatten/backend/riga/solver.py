@@ -25,11 +25,8 @@ and spatially uniform local distortion:
 
 from __future__ import annotations
 
-import json
 import os
 import time
-import warnings
-from dataclasses import asdict, dataclass, fields
 from typing import Callable, Optional
 
 import igl
@@ -41,110 +38,26 @@ import scipy.sparse as sp
 import scipy.sparse.csgraph as csgraph
 from numba import njit, prange
 
-from .distance import _optimal_scale_grid
-from .init import scale_to_area
-from .mesh_utils import (
+from ...distance import _optimal_scale_grid
+from ...io import extract_patch_faces, read_patch, read_surface, write_patch
+from ...mesh import (
     TopologyError,
     _emit_snapshot,
     _wrap_callback,
+    align_to_freesurfer_orientation_ccw,
     compute_3d_surface_area_np,
     count_boundary_loops,
-    freesurfer_projection,
+    count_flipped_triangles_np,
     remove_isolated_vertices,
     remove_small_components,
+    scale_to_area,
     validate_topology,
 )
-from ..freesurfer import extract_patch_faces, read_patch, read_surface, write_patch
+from ..base import FlattenCancelledError
+from .config import RigaConfig
 
 
-# =============================================================================
-# Configuration & Exceptions
-# =============================================================================
-
-
-class RigaCancelledError(Exception):
-    """Raised when a RIGA solve is cancelled via ``should_cancel``."""
-
-
-@dataclass
-class RigaConfig:
-    """Configuration for the RIGA (Rapid Injective Geodesic-ARAP) flattener."""
-
-    coarse_target_faces: int = 6500
-    coarse_k_ring: int = 7
-    coarse_graph_distance_correction: float = 1.05
-    graph_distance_correction: float = 1.078
-    tutte_min_cot_weight: float = 0.05
-    coarse_smacof_iters: int = 130
-    coarse_arap_weight: float = 0.14
-    coarse_polish_iters: int = 45
-    coarse_polish_ring_weight: float = 14.0
-    coarse_polish_stiff_beta: float = 2.0
-    coarse_polish_arap_weight: float = 0.10
-    coarse_polish_area_weight: float = 0.30
-    coarse_polish_symdir_weight: float = 0.05
-    prolong_tether_weight: float = 10.0
-    prolong_arap_iters: int = 3
-    fine_k_ring: int = 5
-    stage3_ring_weight: float = 15.0
-    stage3_stiff_beta: float = 2.5
-    stage3_arap_weight: float = 0.08
-    stage3_area_weight: float = 0.22
-    stage3_symdir_weight: float = 0.04
-    stage3_iters: int = 30
-    anderson_memory: int = 8
-    lbfgs_memory: int = 8
-    untangle_max_passes: int = 6
-    smacof_tol: float = 1e-6
-    lbfgs_gtol: float = 1e-6
-    lbfgs_ftol: float = 1e-7
-    record_history: bool = False
-    strict_topology: bool = True
-    align_orientation: bool = True
-    distance_optimal_scale: bool = True
-    n_jobs: int = -1
-    verbose: bool = True
-
-    @classmethod
-    def fast(cls) -> "RigaConfig":
-        """Return a faster preset with fewer coarse faces, hops, and iterations."""
-        return cls(
-            coarse_target_faces=4500,
-            coarse_k_ring=6,
-            coarse_smacof_iters=85,
-            coarse_polish_iters=25,
-            fine_k_ring=4,
-            stage3_iters=18,
-        )
-
-    def to_dict(self) -> dict:
-        """Convert configuration to a JSON-serializable dictionary."""
-        return asdict(self)
-
-    def to_json_file(self, path: str) -> None:
-        """Save configuration to a JSON file."""
-        with open(path, "w") as f:
-            json.dump(self.to_dict(), f, indent=2)
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "RigaConfig":
-        """Create configuration from a dictionary, warning on unknown keys."""
-        valid = {f.name for f in fields(cls)}
-        unknown = [k for k in data if k not in valid]
-        if unknown:
-            warnings.warn(
-                f"Ignoring unknown RigaConfig key(s): {', '.join(sorted(unknown))}",
-                UserWarning,
-                stacklevel=2,
-            )
-        filtered = {k: v for k, v in data.items() if k in valid}
-        return cls(**filtered)
-
-    @classmethod
-    def from_json_file(cls, path: str) -> "RigaConfig":
-        """Load configuration from a JSON file."""
-        with open(path, "r") as f:
-            return cls.from_dict(json.load(f))
+RigaCancelledError = FlattenCancelledError
 
 
 # =============================================================================
@@ -955,13 +868,15 @@ def fine_coupled_fg(
             j = ev[e]
             w = ew[e]
             tgt = ed[e]
+            if tgt <= 1e-12:
+                continue
             dx = uv[i, 0] - uv[j, 0]
             dy = uv[i, 1] - uv[j, 1]
             d = np.sqrt(dx * dx + dy * dy)
             diff = d - tgt
-            d_min_valid = 1e-15 * max(tgt, 1e-300)
+            d_min_valid = 1e-15 * tgt
             if diff > 0.0 and beta_stiff > 0.0:
-                rel = diff / max(tgt, 1e-300)
+                rel = diff / tgt
                 eg += 0.5 * w * diff * diff * (1.0 + beta_stiff * rel * rel)
                 if want_grad and d > d_min_valid:
                     gf = w * diff * (1.0 + 2.0 * beta_stiff * rel * rel) / d
@@ -1016,20 +931,6 @@ def fine_coupled_fg(
 # =============================================================================
 
 
-def count_flipped_triangles_np(uv: np.ndarray, faces: np.ndarray) -> int:
-    """Count triangles with non-positive signed area in pure NumPy."""
-    if len(faces) == 0:
-        return 0
-    v0 = uv[faces[:, 0]]
-    v1 = uv[faces[:, 1]]
-    v2 = uv[faces[:, 2]]
-    areas = 0.5 * (
-        (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
-        - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
-    )
-    return int(np.sum(areas <= 0.0))
-
-
 def _min_normalized_det(
     uv: np.ndarray, faces: np.ndarray, tri_areas: np.ndarray
 ) -> float:
@@ -1044,35 +945,6 @@ def _min_normalized_det(
         - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
     )
     return float(np.min(areas / np.maximum(tri_areas, 1e-300)))
-
-
-def align_to_freesurfer_orientation_ccw(
-    uv: np.ndarray, vertices: np.ndarray, faces: np.ndarray
-) -> np.ndarray:
-    """Proper-rotation align ``uv`` to FreeSurfer orientation, preserving CCW chirality.
-
-    Uses ``freesurfer_projection`` as the anatomical reference and solves orthogonal
-    Procrustes restricted to ``SO(2)`` (``det(rot) = +1``) so positive signed triangle
-    areas (and ``0`` flipped triangles) are strictly preserved.
-    """
-    uv = np.asarray(uv, dtype=np.float64)
-    uc = uv - uv.mean(axis=0, keepdims=True)
-    ref = freesurfer_projection(np.asarray(vertices), np.asarray(faces))
-    if not np.all(np.isfinite(ref)) or not np.all(np.isfinite(uc)):
-        return uc
-    rc = ref - ref.mean(axis=0, keepdims=True)
-    cross = uc.T @ rc
-    if float(np.linalg.norm(cross)) <= 1e-30:
-        return uc
-    try:
-        u_mat, _, vt = np.linalg.svd(cross)
-    except np.linalg.LinAlgError:
-        return uc
-    if np.linalg.det(u_mat @ vt) < 0.0:
-        vt = vt.copy()
-        vt[-1, :] *= -1.0
-    rot = u_mat @ vt
-    return uc @ rot
 
 
 def untangle_garanzha_all(
@@ -1637,7 +1509,7 @@ def _run_sobolev_lbfgs(
         y_vec = grad_new - grad
         sy = float(np.sum(s_vec * y_vec))
         s_q_s = float(np.sum(s_vec * q_prec.dot(s_vec)))
-        if s_q_s > eps_area and sy > 1e-8 * s_q_s:
+        if lbfgs_mem > 0 and s_q_s > eps_area and sy > 1e-8 * s_q_s:
             gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 25.0))
             if len(s_list) >= lbfgs_mem:
                 s_list.pop(0)
@@ -1646,6 +1518,8 @@ def _run_sobolev_lbfgs(
             s_list.append(s_vec)
             y_list.append(y_vec)
             rho_list.append(1.0 / sy)
+        elif s_q_s > eps_area and sy > 1e-8 * s_q_s:
+            gamma_bb = float(np.clip(s_q_s / sy, 1e-3, 25.0))
 
         rel_f = (f_val - f_try) / max(abs(f_val), area_scale * 1e-12)
         uv = uv_try
@@ -1692,13 +1566,17 @@ def _run_sobolev_lbfgs(
             ):
                 last_snap_t = now_t
                 uv_snap = prolong_fn(uv) if prolong_fn is not None else uv
+                snap_kwargs: dict = {
+                    "iteration": it + 1,
+                    "max_iters": int(n_iters),
+                    "energy": float(f_val),
+                }
+                if prolong_fn is None:
+                    snap_kwargs["n_flipped"] = 0
                 cb = _emit_snapshot(
                     cb,
                     uv_snap,
-                    iteration=it + 1,
-                    max_iters=int(n_iters),
-                    energy=float(f_val),
-                    n_flipped=0,
+                    **snap_kwargs,
                 )
 
         if small_f_streak >= 2:
@@ -1771,6 +1649,9 @@ class RigaFlattener:
         self.history: list[dict] = []
         self.last_kring: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
         self.last_mean_pct_error: float = 0.0
+        self.last_optimal_scale: Optional[float] = None
+        self.last_flipped_init: Optional[int] = None
+        self.last_flipped_final: Optional[int] = None
         self.used_warm_start: bool = False
 
     def load_arrays(
@@ -1922,9 +1803,17 @@ class RigaFlattener:
         """Execute RIGA solver stages inside configured threading scope."""
         t_start = time.perf_counter()
         cfg = self.config
+        cfg.validate()
+        if not hasattr(igl, "min_quad_with_fixed_data"):
+            raise RuntimeError(
+                "RIGA requires libigl>=2.6.0 (missing igl.min_quad_with_fixed_data)."
+            )
         self.history = []
         self.last_kring = None
         self.last_mean_pct_error = 0.0
+        self.last_optimal_scale = None
+        self.last_flipped_init = None
+        self.last_flipped_final = None
         self.used_warm_start = False
         history = self.history if cfg.record_history else None
 
@@ -2020,7 +1909,6 @@ class RigaFlattener:
                 )
                 if float(np.sum(signed_w)) < 0.0:
                     cand[:, 0] = -cand[:, 0]
-                n_flipped_init = count_flipped_triangles_np(cand, faces)
                 if _min_normalized_det(cand, faces, tri_areas) <= 1e-12:
                     cand_unt = untangle_garanzha_all(
                         cand,
@@ -2041,6 +1929,7 @@ class RigaFlattener:
                         cand = cand_unt
                 if _min_normalized_det(cand, faces, tri_areas) > 1e-12:
                     uv = cand
+                    n_flipped_init = count_flipped_triangles_np(cand, faces)
                     self.used_warm_start = True
                     if snapshot_callback is not None:
                         cb_init = _wrap_callback(snapshot_callback, "warm_start")
@@ -2063,13 +1952,16 @@ class RigaFlattener:
             if coarse_data is not None:
                 u_c, g_c, idx_i = coarse_data
                 mq_p = igl.min_quad_with_fixed_data()
-                ok_p = igl.min_quad_with_fixed_precompute(
-                    l_pos_f,
-                    idx_i.astype(np.int64),
-                    sp.csc_matrix((0, n_v)),
-                    True,
-                    mq_p,
-                )
+                try:
+                    ok_p = igl.min_quad_with_fixed_precompute(
+                        l_pos_f,
+                        idx_i.astype(np.int64),
+                        sp.csc_matrix((0, n_v)),
+                        True,
+                        mq_p,
+                    )
+                except RuntimeError:
+                    ok_p = False
                 if ok_p is False:
                     coarse_data = None
 
@@ -2316,6 +2208,8 @@ class RigaFlattener:
             print(f"  Stage 3 (Untethered Sobolev Equiareal L-BFGS): E={e_s3:.4f}")
 
         n_flipped_final = count_flipped_triangles_np(uv, faces)
+        self.last_flipped_init = int(n_flipped_init)
+        self.last_flipped_final = int(n_flipped_final)
 
         # Proper SO(2) alignment + fine k-ring geodesic optimal scale
         if cfg.align_orientation:
@@ -2332,6 +2226,7 @@ class RigaFlattener:
                 centroid = uv.mean(axis=0, keepdims=True)
                 uv = (uv - centroid) * s_opt + centroid
                 d2_k = d2_k * s_opt
+            self.last_optimal_scale = float(s_opt)
             if cfg.verbose:
                 print(f"Distance-optimal output scale: x{s_opt:.4f}")
 
@@ -2474,6 +2369,10 @@ class RigaFlattener:
             _emit_snapshot(
                 cb_init, uv_init_p, iteration=0, energy=0.0, n_flipped=n_fl_init
             )
+        elif snapshot_callback is not None:
+            n_fl_c = count_flipped_triangles_np(uv_c, g_c)
+            cb_init = _wrap_callback(snapshot_callback, "initial")
+            _emit_snapshot(cb_init, uv_c, iteration=0, energy=0.0, n_flipped=n_fl_c)
 
         g_csr_c = _build_edge_graph_csr(u_c, g_c)
         eu_c0, ev_c0, ed_c_approx = build_kring_fast(

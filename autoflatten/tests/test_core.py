@@ -6,7 +6,7 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from autoflatten.core import (
+from autoflatten.project.cuts import (
     _build_surface_csr,
     _dijkstra_csr_nb,
     _find_trapped_vertices,
@@ -92,7 +92,7 @@ def test_ensure_continuous_cuts(mock_surface_data, monkeypatch):
             raise ValueError(f"Unexpected surface type: {surf_type}")
 
     # Apply the monkeypatch to the imported function in core.py
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     # Run the function with the mock data
     vertex_dict = mock_surface_data["vertex_dict"].copy()
@@ -198,7 +198,7 @@ def test_ensure_continuous_cuts_with_disconnected_cut(
             raise ValueError(f"Unexpected surface type: {surf_type}")
 
     # Apply the monkeypatch to the imported function in core.py
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     # Run the function with the mock data
     vertex_dict = mock_surface_data_with_disconnected_cut["vertex_dict"].copy()
@@ -261,7 +261,7 @@ def test_ensure_continuous_cuts_custom_key_and_skips(
             return d["vertices_fiducial"], d["faces"]
         raise ValueError(f"Unexpected surface type: {surf_type}")
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     excluded = np.array([2, 6])  # solid-region key: must be untouched
     # Internal bookkeeping key: must be untouched. Disconnected, so it would be
@@ -302,7 +302,7 @@ def test_ensure_continuous_cuts_custom_solid_keys(
             return d["vertices_fiducial"], d["faces"]
         raise ValueError(f"Unexpected surface type: {surf_type}")
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     myregion = np.array([0, 8])  # disconnected, but declared solid: must be untouched
     vertex_dict = {
@@ -485,7 +485,7 @@ def test_refine_cuts_degenerate_endpoints(mock_grid_surface, monkeypatch):
     def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
         return vertices, faces
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     # Create a cut that has two adjacent mwall border endpoints
     # mwall is the bottom row (0-4), cut touches mwall at vertices 1 and 2 (adjacent)
@@ -526,7 +526,7 @@ def test_refine_cuts_no_mwall_border(mock_grid_surface, monkeypatch):
     def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
         return vertices, faces
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     # Create a cut that is completely disconnected from mwall
     # mwall is the bottom row (0-4), cut is in the middle of the grid
@@ -562,7 +562,7 @@ def test_refine_cuts_does_not_modify_input(mock_grid_surface, monkeypatch):
     def mock_load_surface(subject, surf_type, hemi, subjects_dir=None):
         return vertices, faces
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     vertex_dict = {
         "mwall": np.array([0, 1, 2, 3, 4]),
@@ -886,7 +886,7 @@ def test_ensure_continuous_cuts_preloaded_partial_and_refine(monkeypatch):
         calls.append(surf_type)
         return pts, faces
 
-    monkeypatch.setattr("autoflatten.core.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.project.cuts.load_surface", mock_load_surface)
 
     # Partial kwargs: pts_inflated provided, polys is None -> keeps custom pts_inflated
     custom_pts = pts * 2.0

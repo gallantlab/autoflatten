@@ -29,7 +29,8 @@ except ImportError as exc:
         "Install it with: pip install tornado"
     ) from exc
 
-from autoflatten.flatten.mesh_utils import TopologyError
+from autoflatten.backend import normalize_backend_name, registered_backends
+from autoflatten.mesh import TopologyError
 from autoflatten.gui.engine import (
     _MAX_PATCH_UPLOAD_BYTES,
     RealtimeFlattenEngine,
@@ -83,7 +84,9 @@ def _allowed_hosts_for_bind(bind_host: str) -> frozenset[str]:
 
 
 def _safe_error_message(exc: Exception) -> str:
-    if isinstance(exc, (ValueError, KeyError, FileNotFoundError, TopologyError, RuntimeError)):
+    if isinstance(
+        exc, (ValueError, KeyError, FileNotFoundError, TopologyError, RuntimeError)
+    ):
         return str(exc)
     return "Internal server error."
 
@@ -99,6 +102,7 @@ class ServerState:
         bind_host: str = "127.0.0.1",
         auth_token: str | None = None,
         default_export_suffix: str = "",
+        browser_launch_token: str | None = None,
     ):
         if engines is not None and len(engines) > 0:
             self.engines: dict[str, RealtimeFlattenEngine] = dict(engines)
@@ -113,8 +117,13 @@ class ServerState:
         self.bind_host = bind_host
         self.allowed_hosts: frozenset[str] = _allowed_hosts_for_bind(bind_host)
         self.auth_token: str | None = auth_token
+        self._browser_launch_token: str | None = browser_launch_token
+        self._launch_token_lock = threading.Lock()
+        self.session_id: str = secrets.token_hex(8)
         self.csrf_token: str = secrets.token_urlsafe(24)
         self.default_export_suffix: str = sanitize_export_suffix(default_export_suffix)
+        self._clients_lock = threading.Lock()
+        self.clients: set[Any] = set()
         self.lock = threading.Lock()
         self.seq_lock = threading.Lock()
         self._pending_lock = threading.Lock()
@@ -137,6 +146,29 @@ class ServerState:
         with self._pending_lock:
             if self._pending_jobs > 0:
                 self._pending_jobs -= 1
+
+    def consume_launch_token(self, candidate: str) -> bool:
+        """Consume a single-use browser bootstrap token in constant time."""
+        if not candidate:
+            return False
+        with self._launch_token_lock:
+            tok = self._browser_launch_token
+            if tok and secrets.compare_digest(candidate, tok):
+                self._browser_launch_token = None
+                return True
+            return False
+
+    def add_client(self, handler: Any) -> None:
+        with self._clients_lock:
+            self.clients.add(handler)
+
+    def remove_client(self, handler: Any) -> None:
+        with self._clients_lock:
+            self.clients.discard(handler)
+
+    def active_clients(self) -> list[Any]:
+        with self._clients_lock:
+            return list(self.clients)
 
     @property
     def engine(self) -> RealtimeFlattenEngine:
@@ -250,7 +282,6 @@ class _SecurityMixin:
             self.get_cookie(self._cookie_name("af_auth"), default=""),  # type: ignore[attr-defined]
             self.get_cookie("af_auth", default=""),  # type: ignore[attr-defined]
             self.request.headers.get("X-AutoFlatten-Auth", ""),  # type: ignore[attr-defined]
-            self.get_query_argument("token", default=""),  # type: ignore[attr-defined]
         ]
         for cand in candidates:
             if cand and secrets.compare_digest(str(cand), expected):
@@ -282,7 +313,14 @@ class IndexHandler(_SecurityMixin, tornado.web.RequestHandler):
     def get(self) -> None:
         if self.state.auth_token:
             q_tok = self.get_query_argument("token", default="")
-            if q_tok and secrets.compare_digest(q_tok, self.state.auth_token):
+            valid_tok = bool(
+                q_tok
+                and (
+                    secrets.compare_digest(q_tok, self.state.auth_token)
+                    or self.state.consume_launch_token(q_tok)
+                )
+            )
+            if valid_tok:
                 self.set_cookie(
                     self._cookie_name("af_auth"),
                     self.state.auth_token,
@@ -321,7 +359,9 @@ class SafeStaticFileHandler(_SecurityMixin, tornado.web.StaticFileHandler):
 
     _require_auth = False
 
-    def initialize(self, path: str, state: ServerState, default_filename: str | None = None) -> None:
+    def initialize(
+        self, path: str, state: ServerState, default_filename: str | None = None
+    ) -> None:
         super().initialize(path=path, default_filename=default_filename)
         self.state = state
 
@@ -336,13 +376,11 @@ class HealthHandler(_SecurityMixin, tornado.web.RequestHandler):
         # Read lightweight per-engine summaries without taking the worker job lock
         # so /api/health stays instant and accurately reports busy=True during solves.
         eng = self.state.engine
-        per_hemi = {
-            h: e.get_health_summary() for h, e in self.state.engines.items()
-        }
+        per_hemi = {h: e.get_health_summary() for h, e in self.state.engines.items()}
         primary = per_hemi[eng.hemi]
         payload = {
             "status": "ok",
-            "solver": "riga",
+            "solver": eng._backend.name,
             "subject": eng.subject,
             "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
             "hemis": list(self.state.hemis),
@@ -508,10 +546,9 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
             )
             return
 
-        raw_name = (
-            self.request.headers.get("X-Patch-Filename")
-            or self.get_query_argument("filename", default="uploaded.patch.3d")
-        )
+        raw_name = self.request.headers.get(
+            "X-Patch-Filename"
+        ) or self.get_query_argument("filename", default="uploaded.patch.3d")
         safe_name = Path(str(raw_name)).name[:96] or "uploaded.patch.3d"
 
         if not self.state.try_acquire_job_slot():
@@ -577,38 +614,61 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
         self.ioloop = tornado.ioloop.IOLoop.current()
         self._closed = False
 
+    def prepare(self) -> None:
+        super().prepare()
+        if self._finished:
+            return
+        if self.state.auth_token is not None and not self.request.headers.get(
+            "X-AutoFlatten-Auth"
+        ):
+            origin = self.request.headers.get("Origin", "")
+            if not origin or not self._is_origin_allowed(origin):
+                self.set_status(403)
+                self.set_header("Content-Type", "application/json")
+                self.finish(json.dumps({"error": "Forbidden Origin."}))
+
     def check_origin(self, origin: str) -> bool:
         return self._is_origin_allowed(origin)
 
     def open(self) -> None:
         self._closed = False
+        self.state.add_client(self)
 
         def _build_and_send_init() -> None:
-            avail_hemis = list(self.state.hemis)
-            total_startup_ms = float(
-                round(sum(e.startup_ms for e in self.state.engines.values()), 2)
-            )
-            for h in avail_hemis:
-                if self._closed:
-                    return
-                eng = self.state.engines[h]
-                with eng._read_lock:
-                    payload = eng.get_init_payload()
-                payload["available_hemis"] = avail_hemis
-                payload["total_startup_ms"] = total_startup_ms
-                payload["can_autoload_cuts"] = eng.can_autoload_cuts(
-                    [self.state.export_dir]
+            try:
+                avail_hemis = list(self.state.hemis)
+                total_startup_ms = float(
+                    round(sum(e.startup_ms for e in self.state.engines.values()), 2)
                 )
-                payload["default_export_suffix"] = self.state.default_export_suffix
-                payload["available_patches"] = eng.list_available_patches(
-                    [self.state.export_dir]
+                for h in avail_hemis:
+                    if self._closed:
+                        return
+                    eng = self.state.engines[h]
+                    with eng._read_lock:
+                        payload = eng.get_init_payload()
+                    payload["session_id"] = self.state.session_id
+                    payload["available_hemis"] = avail_hemis
+                    payload["total_startup_ms"] = total_startup_ms
+                    payload["can_autoload_cuts"] = eng.can_autoload_cuts(
+                        [self.state.export_dir]
+                    )
+                    payload["default_export_suffix"] = self.state.default_export_suffix
+                    payload["available_patches"] = eng.list_available_patches(
+                        [self.state.export_dir]
+                    )
+                    self._emit_from_worker(payload, broadcast=False)
+            except Exception as exc:
+                traceback.print_exc()
+                self._emit_from_worker(
+                    {"type": "error", "message": _safe_error_message(exc)},
+                    broadcast=False,
                 )
-                self._emit_from_worker(payload)
 
-        self.state._read_executor.submit(_build_and_send_init)
+        self.state.executor.submit(_build_and_send_init)
 
     def on_close(self) -> None:
         self._closed = True
+        self.state.remove_client(self)
 
     def _safe_write(self, text: str) -> None:
         if self._closed:
@@ -618,17 +678,45 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
         except tornado.websocket.WebSocketClosedError:
             self._closed = True
 
-    def _emit_from_worker(self, event: dict[str, Any]) -> None:
-        if self._closed:
-            return
+    def _emit_from_worker(
+        self, event: dict[str, Any], *, broadcast: bool = True
+    ) -> None:
         text = json.dumps(event)
-        self.ioloop.add_callback(self._safe_write, text)
+        if broadcast:
+            targets = self.state.active_clients()
+            if not targets and not self._closed:
+                targets = [self]
+            for client in targets:
+                if not client._closed:
+                    client.ioloop.add_callback(client._safe_write, text)
+        elif not self._closed:
+            self.ioloop.add_callback(self._safe_write, text)
+
+    def _build_error_payload(
+        self, exc_or_msg: Exception | str, sync_hemi: str | None = None
+    ) -> dict[str, Any]:
+        msg_str = (
+            _safe_error_message(exc_or_msg)
+            if isinstance(exc_or_msg, Exception)
+            else str(exc_or_msg)
+        )
+        payload: dict[str, Any] = {"type": "error", "message": msg_str}
+        if sync_hemi and sync_hemi in self.state.engines:
+            eng = self.state.engines[sync_hemi]
+            with eng._read_lock:
+                payload["hemi"] = sync_hemi
+                payload["cuts"] = eng.get_cuts_payload()
+                payload["mwall"] = eng.get_mwall_payload()
+                payload["patch"] = eng.get_patch_payload()
+                payload.update(eng.get_history_payload())
+        return payload
 
     def _submit_job(
         self,
         fn: Callable[..., None],
         *,
         bump_hemis: list[str] | None = None,
+        sync_hemi: str | None = None,
     ) -> bool:
         if not self.state.try_acquire_job_slot():
             self._safe_write(
@@ -652,7 +740,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             except Exception as exc:
                 traceback.print_exc()
                 self._emit_from_worker(
-                    {"type": "error", "message": _safe_error_message(exc)}
+                    self._build_error_payload(exc, sync_hemi=sync_hemi)
                 )
             finally:
                 self.state.release_job_slot()
@@ -681,7 +769,10 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
         if not isinstance(msg, dict):
             self._safe_write(
                 json.dumps(
-                    {"type": "error", "message": "WebSocket payload must be a JSON object."}
+                    {
+                        "type": "error",
+                        "message": "WebSocket payload must be a JSON object.",
+                    }
                 )
             )
             return
@@ -956,7 +1047,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h])
+            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
             return
 
         if mtype == "update_cut":
@@ -975,13 +1066,10 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             if not cut_id or (not has_fine and not has_coarse):
                 self._safe_write(
                     json.dumps(
-                        {
-                            "type": "error",
-                            "message": (
-                                "update_cut requires 'cut_id' and at least 2 "
-                                "'waypoints_fine' or 'waypoints_coarse'."
-                            ),
-                        }
+                        self._build_error_payload(
+                            "update_cut requires 'cut_id' and at least 2 'waypoints_fine' or 'waypoints_coarse'.",
+                            sync_hemi=eng.hemi,
+                        )
                     )
                 )
                 return
@@ -990,10 +1078,10 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             ):
                 self._safe_write(
                     json.dumps(
-                        {
-                            "type": "error",
-                            "message": f"Too many waypoints (max {_MAX_WAYPOINTS}).",
-                        }
+                        self._build_error_payload(
+                            f"Too many waypoints (max {_MAX_WAYPOINTS}).",
+                            sync_hemi=eng.hemi,
+                        )
                     )
                 )
                 return
@@ -1043,7 +1131,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h])
+            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
             return
 
         if mtype == "set_patch":
@@ -1180,7 +1268,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h])
+            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
             return
 
         if mtype in ("toggle_mwall", "set_mwall"):
@@ -1234,7 +1322,11 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=target_hemis)
+            self._submit_job(
+                task,
+                bump_hemis=target_hemis,
+                sync_hemi=target_hemis[0] if len(target_hemis) == 1 else None,
+            )
             return
 
         if mtype == "toggle_cut":
@@ -1284,7 +1376,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h])
+            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
             return
 
         if mtype == "delete_cut":
@@ -1330,7 +1422,7 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h])
+            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
             return
 
         if mtype == "clear_cuts":
@@ -1750,6 +1842,7 @@ def make_app(
     bind_host: str = "127.0.0.1",
     auth_token: str | None = None,
     default_export_suffix: str = "",
+    browser_launch_token: str | None = None,
 ) -> tuple[tornado.web.Application, ServerState]:
     """Create the Tornado web and WebSocket application for the interactive GUI.
 
@@ -1788,6 +1881,7 @@ def make_app(
         bind_host=bind_host,
         auth_token=auth_token,
         default_export_suffix=default_export_suffix,
+        browser_launch_token=browser_launch_token,
     )
     app = tornado.web.Application(
         [
@@ -1864,6 +1958,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--export-suffix",
         default="",
         help="Optional default filename suffix for exported patches and flatmaps (e.g. v2)",
+    )
+    parser.add_argument(
+        "--backend",
+        type=normalize_backend_name,
+        choices=registered_backends(),
+        default="riga",
+        help="Flattening backend for interactive preview and full-res export (default: riga)",
     )
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
@@ -2009,6 +2110,7 @@ async def _serve(
     patches: list[str] | str | None = None,
     export_suffix: str = "",
     auto_port: bool = False,
+    backend: str = "riga",
 ) -> None:
     if not (0 <= int(port) <= 65535):
         raise ValueError(f"port must be between 0 and 65535, got {port}.")
@@ -2038,6 +2140,7 @@ async def _serve(
             template_path=template_path,
             parcellation=parc_h,
             patch_path=patch_map.get(h),
+            backend=backend,
         )
 
     first_eng = next(iter(engines.values()))
@@ -2052,6 +2155,7 @@ async def _serve(
     # Always require a per-session random token (including on loopback) to protect
     # shared workstations / login nodes from unauthorized local clients.
     auth_token: str = secrets.token_urlsafe(24)
+    browser_launch_token: str = secrets.token_urlsafe(24)
     if not _is_loopback_host(host):
         print(
             f"WARNING: Binding to non-loopback host {host!r}. "
@@ -2064,6 +2168,7 @@ async def _serve(
         bind_host=host,
         auth_token=auth_token,
         default_export_suffix=clean_suffix,
+        browser_launch_token=browser_launch_token,
     )
     sockets, bound_port = _bind_server_sockets(port, host, auto_port=auto_port)
     http_server = tornado.httpserver.HTTPServer(
@@ -2073,6 +2178,7 @@ async def _serve(
     if auto_port and bound_port != port:
         print(f"Port {port} is in use; bound to port {bound_port} instead.")
     url = _format_browser_url(host, bound_port, auth_token=auth_token)
+    launch_url = _format_browser_url(host, bound_port, auth_token=browser_launch_token)
     total_ms = sum(e.startup_ms for e in engines.values())
     stats_str = ", ".join(
         f"{h}: {e.v_max:,} coarse / {len(e.pts_inf):,} fine verts ({e.startup_ms:.0f} ms)"
@@ -2080,7 +2186,8 @@ async def _serve(
     )
     print(f"Ready in {total_ms:.0f} ms [{stats_str}]. Serving {url}")
     if open_browser:
-        webbrowser.open(url)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, webbrowser.open, launch_url)
     try:
         await asyncio.Event().wait()
     finally:
@@ -2102,6 +2209,7 @@ def run_gui_server(
     patches: list[str] | str | None = None,
     export_suffix: str = "",
     auto_port: bool = False,
+    backend: str = "riga",
 ) -> int:
     """Launch the interactive cut-and-flatten web server.
 
@@ -2156,6 +2264,7 @@ def run_gui_server(
                 patches=patches,
                 export_suffix=export_suffix,
                 auto_port=auto_port,
+                backend=backend,
             )
         )
     except KeyboardInterrupt:
@@ -2179,6 +2288,7 @@ def main(argv: list[str] | None = None) -> int:
         patches=args.patches,
         export_suffix=args.export_suffix,
         auto_port=args.port is None,
+        backend=args.backend,
     )
 
 
