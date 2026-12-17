@@ -339,6 +339,7 @@ class TestRigaAdversarialFixes:
         """fine_coupled_fg returns full (n_v, 2) grad on det_j<=1e-15 and L-BFGS exits cleanly."""
         import igl
         import scipy.sparse as sp
+
         from autoflatten.backend.riga.solver import (
             _build_positive_cot_laplacian,
             _degree_balanced_weights,
@@ -485,7 +486,7 @@ class TestRigaAdversarialFixes:
         v_cap, f_cap = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.4)
         v_sliv = v_cap.copy()
         v_sliv[0] = 0.5 * (v_sliv[1] + v_sliv[2])
-        m00, m01, m11, areas = precompute_arap_frames(v_sliv, f_cap)
+        m00, m01, m11, _areas = precompute_arap_frames(v_sliv, f_cap)
         assert (
             np.all(np.isfinite(m00))
             and np.all(np.isfinite(m01))
@@ -548,6 +549,7 @@ class TestRigaAdversarialFixes:
         """RigaConfig.n_jobs works, configure_threading recovers, and RIGA runs without JAX."""
         import subprocess
         import sys
+
         from autoflatten.backend._threading import configure_threading
 
         configure_threading(1)
@@ -794,6 +796,7 @@ class TestRigaIssue90StallFixes:
         """Local Jacobi velocity smoothing is translation-invariant and escapes sliver step-capping."""
         import igl
         import scipy.sparse as sp
+
         from autoflatten.backend.riga.solver import (
             _build_positive_cot_laplacian,
             _run_sobolev_lbfgs,
@@ -1032,3 +1035,278 @@ class TestRigaIssue90StallFixes:
         assert stats["iters_run"] == 0
         assert stats["stalled"] is False
         assert stats["exit_reason"] == "line_search"
+
+
+class TestRigaModularStructure:
+    """Tests for RIGA submodules, exports, docstrings, and core primitives."""
+
+    def test_submodule_direct_imports_and_all_exports(self):
+        """Submodules expose expected APIs, __all__ exports, and solver re-exports."""
+        from autoflatten.backend.riga import (
+            _energies,
+            _geodesic,
+            _geometry,
+            _optimizers,
+            _untangle,
+            solver,
+        )
+
+        expected_exports = {
+            _geodesic: {
+                "KRingSprings",
+                "build_edge_graph_csr",
+                "build_kring_fast",
+                "compute_degree_balanced_weights",
+                "exact_fine_dijkstra_for_coarse_pairs",
+            },
+            _geometry: {
+                "TriangleRestFrames",
+                "assemble_arap_laplacian",
+                "build_exact_jacobian_laplacian_coo",
+                "build_positive_cot_laplacian",
+                "compute_rest_frames",
+                "compute_tutte_embedding",
+                "map_boundary_to_unit_circle",
+                "min_normalized_jacobian_det",
+                "precompute_arap_frames",
+                "signed_triangle_areas_2d",
+                "trivial_single_triangle_uv",
+            },
+            _energies: {
+                "compute_arap_rhs_parallel",
+                "fine_coupled_fg",
+                "garanzha_subpatch_fg",
+                "smacof_coarse_rhs",
+            },
+            _untangle: {"untangle_garanzha_all"},
+            _optimizers: {
+                "anderson_extrapolate",
+                "max_flipfree_step",
+                "per_face_flipfree_steps",
+                "run_smacof_loop",
+                "run_sobolev_lbfgs",
+                "sparse_local_velocity_smooth",
+            },
+        }
+        for mod, expected in expected_exports.items():
+            exported = set(mod.__all__)
+            assert expected <= exported
+            for sym in exported:
+                assert hasattr(mod, sym)
+
+        for sym in (
+            "RigaCancelledError",
+            "RigaConfig",
+            "RigaFlattener",
+            "warmup_riga_numba",
+            "align_to_freesurfer_orientation_ccw",
+            "count_flipped_triangles_np",
+            "build_kring_fast",
+            "exact_fine_dijkstra_for_coarse_pairs",
+            "precompute_arap_frames",
+            "build_exact_jacobian_laplacian_coo",
+            "smacof_coarse_rhs",
+            "compute_arap_rhs_parallel",
+            "garanzha_subpatch_fg",
+            "per_face_flipfree_steps",
+            "max_flipfree_step",
+            "sparse_local_velocity_smooth",
+            "fine_coupled_fg",
+            "untangle_garanzha_all",
+            "_min_normalized_det",
+            "_anderson_extrapolate",
+            "_build_positive_cot_laplacian",
+            "_build_edge_graph_csr",
+            "_degree_balanced_weights",
+            "_map_boundary_to_circle",
+            "_tutte_init_positive_cot",
+            "_run_smacof_loop",
+            "_run_sobolev_lbfgs",
+            "_trivial_single_triangle_uv",
+        ):
+            assert hasattr(solver, sym)
+
+    def test_numpy_docstrings_present(self):
+        """Public classes and core functions include NumPy-style docstrings."""
+        import inspect
+
+        from autoflatten.backend.riga import (
+            RigaBackend,
+            RigaConfig,
+            RigaFlattener,
+            _energies,
+            _geodesic,
+            _geometry,
+            _optimizers,
+            _untangle,
+        )
+
+        class_targets = [
+            (RigaConfig, ("Parameters",)),
+            (RigaBackend, ("Attributes",)),
+            (RigaFlattener, ("Parameters", "Attributes")),
+            (_geodesic.KRingSprings, ("Attributes",)),
+            (_geometry.TriangleRestFrames, ("Attributes",)),
+        ]
+        for obj, sections in class_targets:
+            doc = inspect.getdoc(obj) or ""
+            for sec in sections:
+                assert sec in doc, f"Missing {sec!r} in docstring of {obj}"
+
+        func_targets = [
+            (RigaBackend.flatten_mesh, ("Parameters", "Returns")),
+            (RigaFlattener.load_arrays, ("Parameters",)),
+            (RigaFlattener.load_data, ("Parameters",)),
+            (RigaFlattener.run, ("Parameters", "Returns")),
+            (RigaFlattener.save_result, ("Parameters",)),
+            (_geodesic.build_kring_fast, ("Parameters", "Returns")),
+            (
+                _geodesic.exact_fine_dijkstra_for_coarse_pairs,
+                ("Parameters", "Returns"),
+            ),
+            (_geodesic.build_edge_graph_csr, ("Parameters", "Returns")),
+            (_geodesic.compute_degree_balanced_weights, ("Parameters", "Returns")),
+            (_geometry.precompute_arap_frames, ("Parameters", "Returns")),
+            (_geometry.compute_rest_frames, ("Parameters", "Returns")),
+            (_geometry.build_exact_jacobian_laplacian_coo, ("Parameters", "Returns")),
+            (_geometry.assemble_arap_laplacian, ("Parameters", "Returns")),
+            (_geometry.build_positive_cot_laplacian, ("Parameters", "Returns")),
+            (_geometry.signed_triangle_areas_2d, ("Parameters", "Returns")),
+            (_geometry.min_normalized_jacobian_det, ("Parameters", "Returns")),
+            (_geometry.map_boundary_to_unit_circle, ("Parameters", "Returns")),
+            (_geometry.compute_tutte_embedding, ("Parameters", "Returns")),
+            (_geometry.trivial_single_triangle_uv, ("Parameters", "Returns")),
+            (_energies.smacof_coarse_rhs, ("Parameters", "Returns")),
+            (_energies.compute_arap_rhs_parallel, ("Parameters", "Returns")),
+            (_energies.garanzha_subpatch_fg, ("Parameters", "Returns")),
+            (_energies.fine_coupled_fg, ("Parameters", "Returns")),
+            (_untangle.untangle_garanzha_all, ("Parameters", "Returns")),
+            (_optimizers.per_face_flipfree_steps, ("Parameters", "Returns")),
+            (_optimizers.max_flipfree_step, ("Parameters", "Returns")),
+            (_optimizers.sparse_local_velocity_smooth, ("Parameters",)),
+            (_optimizers.anderson_extrapolate, ("Parameters", "Returns")),
+            (_optimizers.run_smacof_loop, ("Parameters", "Returns")),
+            (_optimizers.run_sobolev_lbfgs, ("Parameters", "Returns")),
+        ]
+        for obj, sections in func_targets:
+            doc = inspect.getdoc(obj) or ""
+            for sec in sections:
+                assert sec in doc, f"Missing {sec!r} in docstring of {obj}"
+
+    def test_kring_springs_and_geodesic_graph(self):
+        """KRingSprings stores immutable degree-balanced area-scaled k-ring pairs."""
+        from dataclasses import FrozenInstanceError
+
+        from autoflatten.backend.riga._geodesic import (
+            KRingSprings,
+            build_edge_graph_csr,
+            build_kring_fast,
+            compute_degree_balanced_weights,
+        )
+        from autoflatten.mesh import compute_3d_surface_area_np
+
+        v3d, faces = _make_spherical_cap(radius=10.0, n_rings=4, max_theta=0.6)
+        orig_area = compute_3d_surface_area_np(v3d, faces)
+        graph = build_edge_graph_csr(v3d, faces)
+        src, dst, dists = build_kring_fast(
+            graph.indptr.astype(np.int32),
+            graph.indices.astype(np.int32),
+            graph.data,
+            k_hops=3,
+            distance_correction=1.078,
+            n_threads=1,
+        )
+        weights = compute_degree_balanced_weights(
+            src, dst, dists, len(v3d), orig_area, scale_mult=2.5
+        )
+        springs = KRingSprings(src=src, dst=dst, target_dist=dists, weights=weights)
+
+        assert len(springs.src) > 0
+        assert np.all(springs.src < springs.dst)
+        assert np.all(springs.target_dist > 0.0)
+        assert float(np.sum(springs.weights * springs.target_dist**2)) == pytest.approx(
+            2.5 * orig_area
+        )
+        with pytest.raises(FrozenInstanceError):
+            springs.weights = weights  # type: ignore[misc]
+
+    def test_triangle_rest_frames_and_signed_areas(self):
+        """compute_rest_frames and signed_triangle_areas_2d satisfy exact identities."""
+        from dataclasses import FrozenInstanceError
+
+        from autoflatten.backend.riga._geometry import (
+            TriangleRestFrames,
+            compute_rest_frames,
+            signed_triangle_areas_2d,
+        )
+
+        # 3D rotated right triangle with legs 3 and 4 -> area = 6.0
+        v3d = np.array(
+            [
+                [1.0, 2.0, -1.0],
+                [4.0, 2.0, -1.0],
+                [1.0, 2.0 + 4.0 * 0.6, -1.0 + 4.0 * 0.8],
+            ],
+            dtype=np.float64,
+        )
+        faces = np.array([[0, 1, 2]], dtype=np.int64)
+        frames = compute_rest_frames(v3d, faces)
+        assert isinstance(frames, TriangleRestFrames)
+        assert frames.areas[0] == pytest.approx(6.0)
+        assert frames.m00[0] == pytest.approx(1.0 / 3.0)
+        assert frames.m01[0] == pytest.approx(0.0, abs=1e-12)
+        assert frames.m11[0] == pytest.approx(1.0 / 4.0)
+        assert frames.m00[0] * frames.m11[0] == pytest.approx(
+            1.0 / (2.0 * frames.areas[0])
+        )
+        with pytest.raises(FrozenInstanceError):
+            frames.areas = frames.areas  # type: ignore[misc]
+
+        # signed_triangle_areas_2d: CCW (+), CW (-), collinear (0), and empty faces
+        uv = np.array(
+            [[0.0, 0.0], [3.0, 0.0], [0.0, 4.0], [6.0, 0.0]], dtype=np.float64
+        )
+        test_faces = np.array([[0, 1, 2], [0, 2, 1], [0, 1, 3]], dtype=np.int64)
+        signed = signed_triangle_areas_2d(uv, test_faces)
+        np.testing.assert_allclose(signed, [6.0, -6.0, 0.0], atol=1e-14)
+        assert len(signed_triangle_areas_2d(uv, np.empty((0, 3), dtype=np.int64))) == 0
+
+    def test_anderson_extrapolate_linear_fixed_point(self):
+        """anderson_extrapolate solves linear fixed points and guards edge cases."""
+        from autoflatten.backend.riga._optimizers import anderson_extrapolate
+
+        # Insufficient or zero-residual histories return None cleanly
+        g0 = np.array([1.0, 2.0, 3.0, 4.0])
+        f0 = np.array([0.1, -0.2, 0.3, -0.4])
+        assert anderson_extrapolate([g0], [f0], 2) is None
+        assert anderson_extrapolate([g0, g0], [np.zeros(4), np.zeros(4)], 2) is None
+
+        # Linear contraction G(u) = 0.5 * u + b_vec -> fixed point u* = 2 * b_vec
+        b_vec = np.array([[1.5, -0.5], [2.5, 3.5]], dtype=np.float64)
+        u_star = 2.0 * b_vec
+        u0 = np.array([[0.0, 0.0], [1.0, -1.0]], dtype=np.float64)
+        u1 = 0.5 * u0 + b_vec
+        u2 = 0.5 * u1 + b_vec
+        g_hist = [u1.ravel(), u2.ravel()]
+        f_hist = [(u1 - u0).ravel(), (u2 - u1).ravel()]
+
+        acc = anderson_extrapolate(g_hist, f_hist, 2, center=False)
+        assert acc is not None
+        np.testing.assert_allclose(acc, u_star, atol=1e-9)
+
+        acc_centered = anderson_extrapolate(g_hist, f_hist, 2, center=True)
+        assert acc_centered is not None
+        np.testing.assert_allclose(acc_centered.mean(axis=0), [0.0, 0.0], atol=1e-12)
+
+    def test_lazy_fine_context_without_load_arrays(self):
+        """Direct attribute assignment lazily populates orig_area and boundary_loop."""
+        v3d, faces = _make_spherical_cap(radius=5.0, n_rings=4, max_theta=0.5)
+        fl = RigaFlattener(RigaConfig(verbose=False))
+        fl.vertices = v3d.copy()
+        fl.fiducial_vertices = v3d
+        fl.faces = faces
+
+        fine = fl._build_fine_mesh_context()
+        assert fine.orig_area > 0.0
+        assert len(fine.boundary_loop) >= 3
+        assert fine.n_vertices == len(v3d)
