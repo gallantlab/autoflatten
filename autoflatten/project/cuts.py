@@ -1,18 +1,19 @@
 """Core functions for autoflatten."""
 
 import os
-import shutil
-import subprocess
-import tempfile
 import warnings
-from collections import defaultdict, deque
+from collections import deque
 
 import networkx as nx
 import numpy as np
+from numba import njit
+from scipy import sparse
+from scipy.sparse import csgraph
+from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from .freesurfer import create_label_file, load_surface, read_freesurfer_label
-from .flatten.algorithm import count_boundary_loops
+from ..io import load_surface
+from ..mesh import count_boundary_loops
 
 # Distance thresholds for geodesic refinement anchor selection (mm)
 # NEAR_MWALL_THRESHOLD_MM: Cut vertices within this distance are considered "near" medial wall
@@ -29,6 +30,13 @@ TRAPPED_VERTEX_MAX_BFS = 200
 # Maximum iterations for hole filling to prevent infinite loops
 # Typically 1-2 iterations suffice; 10 provides ample margin for complex cases
 HOLE_FILL_MAX_ITERATIONS = 10
+
+# Template keys that denote a *solid* removed region (a 2D area, not a 1D cut line):
+# the anatomical medial wall, or a parcel complement under "excluded". These are excluded
+# from cut-continuity repair (already one connected blob). Note that
+# refine_cuts_with_geodesic only special-cases "mwall", so templates with an "excluded"
+# region should not be combined with geodesic refinement.
+_SOLID_REGION_KEYS = frozenset({"mwall", "excluded"})
 
 
 def _find_geometric_endpoints(cut_vertices, pts):
@@ -92,6 +100,177 @@ def _build_surface_graph(pts, polys):
     return G
 
 
+def _build_surface_csr(pts, polys):
+    """Build a deduplicated symmetric weighted CSR adjacency matrix from faces."""
+    n_verts = len(pts)
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
+    polys = np.asarray(polys)
+    if len(polys) == 0:
+        return sparse.csr_matrix((n_verts, n_verts), dtype=np.float64)
+    if np.any(polys < 0) or np.any(polys >= n_verts):
+        raise IndexError(
+            f"Face vertex index out of range [0, {n_verts}): "
+            f"min={int(polys.min())}, max={int(polys.max())}"
+        )
+
+    e0 = polys[:, [0, 1, 2]].ravel()
+    e1 = polys[:, [1, 2, 0]].ravel()
+    u = np.minimum(e0, e1)
+    v = np.maximum(e0, e1)
+    valid = u != v
+    u = u[valid].astype(np.int64, copy=False)
+    v = v[valid].astype(np.int64, copy=False)
+
+    # Deduplicate undirected edges so interior edges keep 1x distance (not 2x)
+    keys = (u << 32) | v
+    _, unique_idx = np.unique(keys, return_index=True)
+    u = u[unique_idx]
+    v = v[unique_idx]
+
+    w = np.linalg.norm(pts[u] - pts[v], axis=1).astype(np.float64)
+    w = np.maximum(w, np.finfo(np.float64).tiny)
+
+    rows = np.concatenate([u, v])
+    cols = np.concatenate([v, u])
+    data = np.concatenate([w, w])
+    return sparse.csr_matrix((data, (rows, cols)), shape=(n_verts, n_verts))
+
+
+@njit(cache=True)
+def _dijkstra_csr_nb(indptr, indices, data, src, dst, n_verts):
+    """Early-stopping binary-heap Dijkstra on a weighted CSR graph."""
+    dist = np.full(n_verts, np.inf, dtype=np.float64)
+    pred = np.full(n_verts, -1, dtype=np.int64)
+    closed = np.zeros(n_verts, dtype=np.bool_)
+    dist[src] = 0.0
+
+    cap = 1024
+    heap_d = np.empty(cap, dtype=np.float64)
+    heap_v = np.empty(cap, dtype=np.int64)
+    h_size = 1
+    heap_d[0] = 0.0
+    heap_v[0] = src
+
+    found = False
+    while h_size > 0:
+        d = heap_d[0]
+        u = heap_v[0]
+        h_size -= 1
+        if h_size > 0:
+            last_d = heap_d[h_size]
+            last_v = heap_v[h_size]
+            idx = 0
+            while True:
+                left = 2 * idx + 1
+                if left >= h_size:
+                    break
+                right = left + 1
+                smallest = left
+                if right < h_size and heap_d[right] < heap_d[left]:
+                    smallest = right
+                if heap_d[smallest] < last_d:
+                    heap_d[idx] = heap_d[smallest]
+                    heap_v[idx] = heap_v[smallest]
+                    idx = smallest
+                else:
+                    break
+            heap_d[idx] = last_d
+            heap_v[idx] = last_v
+
+        if closed[u]:
+            continue
+        closed[u] = True
+        if u == dst:
+            found = True
+            break
+
+        for k in range(indptr[u], indptr[u + 1]):
+            v = indices[k]
+            if closed[v]:
+                continue
+            nd = d + data[k]
+            if nd < dist[v]:
+                dist[v] = nd
+                pred[v] = u
+                if h_size >= cap:
+                    cap *= 2
+                    new_d = np.empty(cap, dtype=np.float64)
+                    new_v = np.empty(cap, dtype=np.int64)
+                    new_d[:h_size] = heap_d[:h_size]
+                    new_v[:h_size] = heap_v[:h_size]
+                    heap_d = new_d
+                    heap_v = new_v
+                cur = h_size
+                h_size += 1
+                while cur > 0:
+                    parent = (cur - 1) // 2
+                    if heap_d[parent] > nd:
+                        heap_d[cur] = heap_d[parent]
+                        heap_v[cur] = heap_v[parent]
+                        cur = parent
+                    else:
+                        break
+                heap_d[cur] = nd
+                heap_v[cur] = v
+
+    if not found:
+        return np.empty(0, dtype=np.int64)
+
+    n_p = 1
+    cur = dst
+    while cur != src and cur >= 0:
+        n_p += 1
+        cur = pred[cur]
+    if cur != src:
+        return np.empty(0, dtype=np.int64)
+    out = np.empty(n_p, dtype=np.int64)
+    cur = dst
+    for i in range(n_p - 1, -1, -1):
+        out[i] = cur
+        cur = pred[cur]
+    return out
+
+
+def _shortest_path_csr(csr, src, dst):
+    """Return shortest vertex path between ``src`` and ``dst`` on ``csr``, or None."""
+    n_verts = csr.shape[0]
+    src_i = int(src)
+    dst_i = int(dst)
+    if not (0 <= src_i < n_verts and 0 <= dst_i < n_verts):
+        raise IndexError(
+            f"Vertex index out of range [0, {n_verts}): src={src_i}, dst={dst_i}"
+        )
+    if src_i == dst_i:
+        return [src_i]
+
+    # When NUMBA_DISABLE_JIT=1 (e.g. coverage CI), @njit executes in pure Python;
+    # dispatch to SciPy's C csgraph.dijkstra instead to avoid pure-Python loop cost.
+    if not hasattr(_dijkstra_csr_nb, "signatures"):
+        dist, pred = csgraph.dijkstra(
+            csr, directed=False, indices=src_i, return_predecessors=True
+        )
+        if not np.isfinite(dist[dst_i]):
+            return None
+        path = []
+        cur = dst_i
+        while cur != src_i and cur >= 0:
+            path.append(cur)
+            cur = int(pred[cur])
+        if cur != src_i:
+            return None
+        path.append(src_i)
+        path.reverse()
+        return path
+
+    path = _dijkstra_csr_nb(csr.indptr, csr.indices, csr.data, src_i, dst_i, n_verts)
+    if path.size == 0:
+        return None
+    return path.tolist()
+
+
 def _find_farthest_vertex(start, candidates, pts):
     """Find the vertex in candidates farthest from start.
 
@@ -119,7 +298,16 @@ def _find_farthest_vertex(start, candidates, pts):
     return candidates[idx], dists[idx]
 
 
-def ensure_continuous_cuts(vertex_dict, subject, hemi):
+def ensure_continuous_cuts(
+    vertex_dict,
+    subject,
+    hemi,
+    solid_keys=None,
+    subjects_dir=None,
+    pts_inflated=None,
+    polys=None,
+    pts_fiducial=None,
+):
     """
     Make cuts continuous using Euclidean distances on the inflated surface for speed.
 
@@ -131,84 +319,131 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi):
         Subject identifier.
     hemi : str
         Hemisphere identifier ('lh' or 'rh').
+    solid_keys : set of str, optional
+        Keys that denote *solid* removed regions (2D areas, not 1D cut lines) and should
+        be skipped by continuity repair. Defaults to ``_SOLID_REGION_KEYS``
+        (``{"mwall", "excluded"}``) when None.
+    subjects_dir : str, optional
+        Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
+    pts_inflated : ndarray of shape (V, 3), optional
+        Preloaded inflated surface vertex coordinates.
+    polys : ndarray of shape (F, 3), optional
+        Preloaded triangle face indices.
+    pts_fiducial : ndarray of shape (V, 3), optional
+        Preloaded fiducial surface vertex coordinates.
 
     Returns
     -------
     vertex_dict : dict
         Updated dictionary with continuous cuts.
+
+    Notes
+    -----
+    Every key in ``vertex_dict`` that is not in ``solid_keys`` and not underscore-prefixed
+    gets continuity repair. Solid 2D removed regions (e.g. the medial wall, or a parcel
+    complement) must be listed in ``solid_keys`` -- the defaults cover the shipped
+    ``mwall`` and the demo's ``excluded``. This matters because repairing a
+    multi-component solid region connects its components with shortest paths that cut
+    straight through the patch, silently deleting a line of patch vertices. "Solid vs
+    thin" cannot be inferred geometrically: a dilated relaxation cut is thin by intent
+    but can look solid by any interior-vertex or interior-fraction test.
     """
+    solid_keys = _SOLID_REGION_KEYS if solid_keys is None else frozenset(solid_keys)
+
     # Get INFLATED surface geometry instead of fiducial
-    print("Loading inflated surface...")
-    pts_inflated, polys = load_surface(subject, "inflated", hemi)
+    if pts_inflated is None or polys is None:
+        print("Loading inflated surface...")
+        loaded_pts, loaded_polys = load_surface(
+            subject, "inflated", hemi, subjects_dir=subjects_dir
+        )
+        if pts_inflated is None:
+            pts_inflated = loaded_pts
+        if polys is None:
+            polys = loaded_polys
 
     # Also get fiducial for accurate path finding
-    try:
-        pts_fiducial, _ = load_surface(subject, "fiducial", hemi)
-    except FileNotFoundError:
-        print("Fiducial surface not found, computing it from smoothwm and pial.")
-        # Need to compute it from smoothwm and pial
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi)
-        pts_pial, _ = load_surface(subject, "pial", hemi)
-        pts_fiducial = (pts_wm + pts_pial) / 2.0
+    if pts_fiducial is None:
+        try:
+            pts_fiducial, _ = load_surface(
+                subject, "fiducial", hemi, subjects_dir=subjects_dir
+            )
+        except FileNotFoundError:
+            print("Fiducial surface not found, computing it from smoothwm and pial.")
+            # Need to compute it from smoothwm and pial
+            pts_wm, _ = load_surface(
+                subject, "smoothwm", hemi, subjects_dir=subjects_dir
+            )
+            pts_pial, _ = load_surface(subject, "pial", hemi, subjects_dir=subjects_dir)
+            pts_fiducial = (pts_wm + pts_pial) / 2.0
 
-    # Create surface graph for path finding (using fiducial)
+    # Create sparse surface graph for path finding (using fiducial)
     print("Creating surface graph...")
-    G = _build_surface_graph(pts_fiducial, polys)
+    csr = _build_surface_csr(pts_fiducial, polys)
 
-    # Process each cut (using anatomical names from template)
-    cut_names = ["calcarine", "medial1", "medial2", "medial3", "temporal"]
-    for cut_key in cut_names:
-        if cut_key not in vertex_dict or len(vertex_dict[cut_key]) == 0:
+    # Process every thin-cut key in the template. Solid removed regions (listed in
+    # solid_keys) are skipped: they are already a single connected blob, so "making them
+    # continuous" is a meaningless no-op on a huge subgraph. Internal bookkeeping keys
+    # (e.g. "_hole_fill") are skipped too. This lets a custom cut (e.g. a relaxation cut
+    # on an arbitrary patch) get continuity repair, not just the five shipped anatomical
+    # cuts.
+    cut_keys = [
+        key
+        for key in vertex_dict
+        if key not in solid_keys and not str(key).startswith("_")
+    ]
+    for cut_key in cut_keys:
+        if len(vertex_dict[cut_key]) == 0:
             continue
 
         print(f"Processing {cut_key}...")
-        cut_vertices = list(vertex_dict[cut_key])
+        cut_arr = np.unique(np.asarray(list(vertex_dict[cut_key]), dtype=np.int64))
+        if (cut_arr < 0).any() or (cut_arr >= len(pts_fiducial)).any():
+            raise IndexError(
+                f"Cut {cut_key!r} contains out-of-range vertex index for "
+                f"mesh with {len(pts_fiducial)} vertices"
+            )
 
-        # Step 1: Find connected components
-        G_cut = G.subgraph(cut_vertices).copy()
-        components = list(nx.connected_components(G_cut))
+        # Step 1: Find connected components on induced cut subgraph
+        sub_csr = csr[cut_arr][:, cut_arr]
+        n_comp, labels = csgraph.connected_components(sub_csr, directed=False)
 
-        if len(components) == 1:
+        if n_comp == 1:
             print(f"{cut_key} is already continuous.")
             continue
 
-        print(f"{cut_key} has {len(components)} disconnected components")
+        print(f"{cut_key} has {n_comp} disconnected components")
 
         # Step 2: Find endpoints of each component using Euclidean distances
+        sub_deg = np.diff(sub_csr.indptr)
+        component_list = [cut_arr[labels == comp_id] for comp_id in range(n_comp)]
         component_endpoints = []
 
-        for comp in components:
-            # Convert to list for indexing
-            comp_list = list(comp)
-            if len(comp_list) == 1:
+        for comp_id, comp_verts in enumerate(component_list):
+            if len(comp_verts) == 1:
                 # Single vertex component
-                component_endpoints.append((comp_list[0], comp_list[0]))
+                v0 = int(comp_verts[0])
+                component_endpoints.append((v0, v0))
                 continue
 
-            # Create subgraph for topological analysis
-            comp_graph = G_cut.subgraph(comp).copy()
+            comp_mask = labels == comp_id
+            deg1_vertices = comp_verts[sub_deg[comp_mask] == 1]
 
-            # Find degree-1 vertices (natural endpoints)
-            deg1_vertices = [v for v in comp_graph.nodes() if comp_graph.degree(v) == 1]
-
-            if deg1_vertices:
+            if len(deg1_vertices) > 0:
                 if len(deg1_vertices) == 1:
-                    # Find most distant vertex from the degree-1 vertex
-                    start = deg1_vertices[0]
-                    end, _ = _find_farthest_vertex(start, comp, pts_inflated)
-                    component_endpoints.append((start, end))
+                    start = int(deg1_vertices[0])
+                    end, _ = _find_farthest_vertex(start, comp_verts, pts_inflated)
+                    component_endpoints.append((start, int(end)))
                 else:
-                    # Find most distant pair among degree-1 vertices
                     start, end, _ = _find_geometric_endpoints(
                         deg1_vertices, pts_inflated
                     )
-                    component_endpoints.append((start, end))
+                    component_endpoints.append((int(start), int(end)))
             else:
                 # No degree-1 vertices - find diameter using two-pass approach
-                start = comp_list[0]
-                far_vertex, _ = _find_farthest_vertex(start, comp, pts_inflated)
-                end, _ = _find_farthest_vertex(far_vertex, comp, pts_inflated)
-                component_endpoints.append((far_vertex, end))
+                start = int(comp_verts[0])
+                far_vertex, _ = _find_farthest_vertex(start, comp_verts, pts_inflated)
+                end, _ = _find_farthest_vertex(far_vertex, comp_verts, pts_inflated)
+                component_endpoints.append((int(far_vertex), int(end)))
 
         # Step 3: Find global start and end points using Euclidean distances
         flat_endpoints = [
@@ -217,8 +452,8 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi):
             for v in (start, end)
         ]
 
-        ep_vertices = np.array([v for v, _ in flat_endpoints])
-        ep_comps = np.array([c for _, c in flat_endpoints])
+        ep_vertices = np.array([v for v, _ in flat_endpoints], dtype=np.int64)
+        ep_comps = np.array([c for _, c in flat_endpoints], dtype=np.int64)
         ep_coords = pts_inflated[ep_vertices]
         ep_dist_matrix = cdist(ep_coords, ep_coords)
 
@@ -244,12 +479,12 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi):
 
         # Step 4: Connect components from start to end
         # Initialize with original vertices
-        final_vertices = set(cut_vertices)
+        final_vertices = set(cut_arr.tolist())
 
-        # Track connected and remaining components
-        component_list = list(components)
+        # Track connected, remaining, and unreachable components
         connected = {start_comp}
-        remaining = set(range(len(component_list))) - connected
+        remaining = set(range(n_comp)) - connected
+        unreachable = set()
 
         # If start and end are in same component, no need to connect
         if start_comp == end_comp:
@@ -260,18 +495,18 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi):
         while remaining and end_comp in remaining:
             # Find closest remaining component to any connected component
             min_dist = float("inf")
-            best_conn = None
             best_remain = None
             closest_v1 = None
             closest_v2 = None
 
-            # Use cdist for pairwise distance computation between component vertex sets
             for conn_idx in connected:
-                conn_verts = np.array(list(component_list[conn_idx]))
+                conn_verts = component_list[conn_idx]
                 conn_coords = pts_inflated[conn_verts]
 
                 for remain_idx in remaining:
-                    remain_verts = np.array(list(component_list[remain_idx]))
+                    if remain_idx in unreachable:
+                        continue
+                    remain_verts = component_list[remain_idx]
                     remain_coords = pts_inflated[remain_verts]
 
                     dist_matrix = cdist(conn_coords, remain_coords)
@@ -280,58 +515,55 @@ def ensure_continuous_cuts(vertex_dict, subject, hemi):
 
                     if dist < min_dist:
                         min_dist = dist
-                        best_conn = conn_idx
                         best_remain = remain_idx
-                        closest_v1 = conn_verts[min_idx[0]]
-                        closest_v2 = remain_verts[min_idx[1]]
+                        closest_v1 = int(conn_verts[min_idx[0]])
+                        closest_v2 = int(remain_verts[min_idx[1]])
 
             if closest_v1 is not None and closest_v2 is not None:
-                # Use surface graph to find shortest path between closest vertices
-                try:
-                    path = nx.shortest_path(G, closest_v1, closest_v2, weight="weight")
-                    # Add path to final vertices
+                path = _shortest_path_csr(csr, closest_v1, closest_v2)
+                if path is not None:
                     final_vertices.update(path)
                     connected.add(best_remain)
                     remaining.remove(best_remain)
                     print(
                         f"Connected component {best_remain} with path of length {len(path)}"
                     )
-
-                    # If we've reached the end component, we're done
                     if best_remain == end_comp:
                         break
-                except nx.NetworkXNoPath:
+                else:
                     print(
                         f"Warning: No path between closest vertices ({closest_v1}, {closest_v2})"
                     )
-                    # Remove this pair from consideration
-                    min_dist = float("inf")
+                    if best_remain == end_comp:
+                        break
+                    unreachable.add(best_remain)
+                    remaining.remove(best_remain)
             else:
                 print("Warning: Could not connect all components")
                 break
 
         # Step 5: Ensure global start and end points are connected
-        G_final = G.subgraph(final_vertices).copy()
-
-        try:
-            path = nx.shortest_path(G_final, global_start, global_end, weight="weight")
+        final_arr = np.fromiter(final_vertices, dtype=np.int64)
+        final_arr.sort()
+        sub_final = csr[final_arr][:, final_arr]
+        gs_pos = int(np.searchsorted(final_arr, global_start))
+        ge_pos = int(np.searchsorted(final_arr, global_end))
+        path = _shortest_path_csr(sub_final, gs_pos, ge_pos)
+        if path is not None:
             print(f"Verified connection from start to end: path length {len(path)}")
-        except nx.NetworkXNoPath:
-            # Add direct path if not connected
-            try:
-                direct_path = nx.shortest_path(
-                    G, global_start, global_end, weight="weight"
-                )
+        else:
+            direct_path = _shortest_path_csr(csr, global_start, global_end)
+            if direct_path is not None:
                 final_vertices.update(direct_path)
                 print(f"Added direct path from start to end: length {len(direct_path)}")
-            except nx.NetworkXNoPath:
+            else:
                 print("Warning: Could not connect global endpoints")
 
         # Update the vertex dictionary
-        vertex_dict[cut_key] = np.array(sorted(list(final_vertices)))
+        vertex_dict[cut_key] = np.array(sorted(final_vertices), dtype=np.int64)
         print(
             f"Final continuous cut has {len(final_vertices)} vertices "
-            f"(originally {len(cut_vertices)})"
+            f"(originally {len(cut_arr)})"
         )
 
     return vertex_dict
@@ -418,64 +650,72 @@ def fill_holes_in_patch(faces, excluded_vertices):
     hole_vertices : set
         Additional vertices to exclude to fill holes. Empty set if no holes.
     """
-    # Handle empty faces array
+    # Convert first so Python lists are supported before checking .size
+    faces = np.asarray(faces, dtype=np.int64)
     if faces.size == 0:
         return set()
+    if np.any(faces < 0):
+        raise ValueError(f"Face indices must be non-negative (min={int(faces.min())})")
 
-    # Ensure faces are int for consistent set operations
-    faces = np.asarray(faces, dtype=int)
+    n_verts = int(faces.max()) + 1
+    if n_verts >= (1 << 31):
+        raise ValueError(
+            f"Vertex count {n_verts} exceeds int32 bit-packing limit for edge keys"
+        )
+
+    in_patch = np.ones(n_verts, dtype=bool)
+    for v in excluded_vertices:
+        vi = int(v)
+        if 0 <= vi < n_verts:
+            in_patch[vi] = False
 
     all_hole_vertices = set()
 
     for iteration in range(HOLE_FILL_MAX_ITERATIONS):
-        # Build patch faces (faces where all 3 vertices are in patch)
-        patch_vertex_set = (
-            set(range(faces.max() + 1)) - excluded_vertices - all_hole_vertices
+        # Build patch faces via vectorized vertex membership mask
+        face_mask = (
+            in_patch[faces[:, 0]] & in_patch[faces[:, 1]] & in_patch[faces[:, 2]]
         )
-        patch_faces = []
-        for face in faces:
-            if all(v in patch_vertex_set for v in face):
-                patch_faces.append(face.tolist())
+        patch_faces = faces[face_mask]
 
         if len(patch_faces) == 0:
             break
 
-        patch_faces = np.array(patch_faces)
+        # Extract boundary edges (appearing in exactly 1 face) using bit-packed int64 keys
+        e0 = patch_faces[:, [0, 1, 2]].ravel()
+        e1 = patch_faces[:, [1, 2, 0]].ravel()
+        u = np.minimum(e0, e1)
+        v = np.maximum(e0, e1)
+        keys = np.sort((u << 32) | v)
+        diff_prev = np.empty(len(keys), dtype=bool)
+        diff_prev[0] = True
+        diff_prev[1:] = keys[1:] != keys[:-1]
+        diff_next = np.empty(len(keys), dtype=bool)
+        diff_next[:-1] = keys[:-1] != keys[1:]
+        diff_next[-1] = True
+        boundary_keys = keys[diff_prev & diff_next]
 
-        # Build boundary adjacency to detect T-junctions
-        # Count how many faces each edge belongs to
-        edge_face_count = defaultdict(int)
-        for face in patch_faces:
-            for i in range(3):
-                edge = tuple(sorted([face[i], face[(i + 1) % 3]]))
-                edge_face_count[edge] += 1
-
-        # Boundary edges appear in exactly 1 face
-        boundary_edges = {e for e, count in edge_face_count.items() if count == 1}
-
-        if not boundary_edges:
+        if boundary_keys.size == 0:
             break
 
-        # Build adjacency from boundary edges
-        boundary_adj = defaultdict(set)
-        for v1, v2 in boundary_edges:
-            boundary_adj[v1].add(v2)
-            boundary_adj[v2].add(v1)
+        # Detect T-junction vertices (boundary vertices with >2 boundary neighbors)
+        bnd_u = boundary_keys >> 32
+        bnd_v = boundary_keys & 0xFFFFFFFF
+        non_self = bnd_u != bnd_v
+        bnd_deg = np.bincount(
+            np.concatenate([bnd_u[non_self], bnd_v[non_self]]), minlength=n_verts
+        )
+        tjunction_vertices = np.flatnonzero(bnd_deg > 2)
 
-        # Detect T-junction vertices (boundary vertices with >2 neighbors)
-        # These occur when a hole boundary meets the main boundary at a single vertex
-        tjunction_vertices = {
-            v for v, neighbors in boundary_adj.items() if len(neighbors) > 2
-        }
-
-        if tjunction_vertices:
+        if tjunction_vertices.size > 0:
             # T-junctions found: mark them as hole vertices and continue
             # This "breaks" the junction, allowing proper loop detection next iteration
             print(
-                f"  Iteration {iteration + 1}: Found {len(tjunction_vertices)} "
+                f"  Iteration {iteration + 1}: Found {tjunction_vertices.size} "
                 f"T-junction vertices, excluding them"
             )
-            all_hole_vertices.update(tjunction_vertices)
+            in_patch[tjunction_vertices] = False
+            all_hole_vertices.update(tjunction_vertices.tolist())
             continue
 
         # No T-junctions: count boundary loops normally
@@ -492,7 +732,7 @@ def fill_holes_in_patch(faces, excluded_vertices):
         # Collect all vertices in hole boundary loops
         new_hole_vertices = set()
         for loop in hole_loops:
-            new_hole_vertices.update(loop)
+            new_hole_vertices.update(int(x) for x in loop)
 
         if not new_hole_vertices:
             break
@@ -501,6 +741,8 @@ def fill_holes_in_patch(faces, excluded_vertices):
             f"  Iteration {iteration + 1}: Found {len(hole_loops)} hole(s) with "
             f"{len(new_hole_vertices)} boundary vertices"
         )
+        idx_arr = np.fromiter(new_hole_vertices, dtype=np.int64)
+        in_patch[idx_arr] = False
         all_hole_vertices.update(new_hole_vertices)
     else:
         # Loop completed without break - max iterations reached
@@ -513,7 +755,16 @@ def fill_holes_in_patch(faces, excluded_vertices):
     return all_hole_vertices
 
 
-def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=None):
+def refine_cuts_with_geodesic(
+    vertex_dict,
+    subject,
+    hemi,
+    medial_wall_vertices=None,
+    subjects_dir=None,
+    pts_inflated=None,
+    polys=None,
+    pts_fiducial=None,
+):
     """
     Refine cuts by replacing them with geodesic shortest paths between endpoints.
 
@@ -533,6 +784,14 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     medial_wall_vertices : array-like, optional
         Vertices of the medial wall. If provided, endpoints will be chosen from
         vertices that border the medial wall. If None, uses geometric endpoints.
+    subjects_dir : str, optional
+        Path to the FreeSurfer subjects directory. If None, uses ``$SUBJECTS_DIR``.
+    pts_inflated : ndarray of shape (V, 3), optional
+        Preloaded inflated surface vertex coordinates.
+    polys : ndarray of shape (F, 3), optional
+        Preloaded triangle face indices.
+    pts_fiducial : ndarray of shape (V, 3), optional
+        Preloaded fiducial surface vertex coordinates.
 
     Returns
     -------
@@ -545,18 +804,31 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     vertex_dict = {k: np.array(v) for k, v in vertex_dict.items()}
 
     # Load fiducial surface for accurate geodesic distances
-    print("Loading fiducial surface...")
-    try:
-        pts_fiducial, polys = load_surface(subject, "fiducial", hemi)
-    except FileNotFoundError:
-        print("Fiducial surface not found, computing it from smoothwm and pial.")
-        pts_wm, _ = load_surface(subject, "smoothwm", hemi)
-        pts_pial, _ = load_surface(subject, "pial", hemi)
-        pts_fiducial = (pts_wm + pts_pial) / 2.0
-        _, polys = load_surface(subject, "smoothwm", hemi)
+    if pts_fiducial is None or polys is None:
+        print("Loading fiducial surface...")
+        try:
+            loaded_fid, loaded_polys = load_surface(
+                subject, "fiducial", hemi, subjects_dir=subjects_dir
+            )
+        except FileNotFoundError:
+            print("Fiducial surface not found, computing it from smoothwm and pial.")
+            pts_wm, _ = load_surface(
+                subject, "smoothwm", hemi, subjects_dir=subjects_dir
+            )
+            pts_pial, loaded_polys = load_surface(
+                subject, "pial", hemi, subjects_dir=subjects_dir
+            )
+            loaded_fid = (pts_wm + pts_pial) / 2.0
+        if pts_fiducial is None:
+            pts_fiducial = loaded_fid
+        if polys is None:
+            polys = loaded_polys
 
     # Also load inflated for reference
-    pts_inflated, _ = load_surface(subject, "inflated", hemi)
+    if pts_inflated is None:
+        pts_inflated, _ = load_surface(
+            subject, "inflated", hemi, subjects_dir=subjects_dir
+        )
 
     # Create surface graph with geodesic weights
     print("Creating surface graph with geodesic weights...")
@@ -821,97 +1093,168 @@ def refine_cuts_with_geodesic(vertex_dict, subject, hemi, medial_wall_vertices=N
     return vertex_dict
 
 
-def map_cuts_to_subject(vertex_dict, target_subject, hemi, source_subject="fsaverage"):
-    """
-    Map cutting vertices from a source subject to a target subject using FreeSurfer's
-    mri_label2label.
+def map_label_surface(
+    src_sphere, trg_sphere, src_label_idx, nearest_src=None, trg_tree=None
+):
+    """Map surface vertex indices between subjects via ``sphere.reg`` nearest neighbors.
 
-    Parameters:
-    -----------
+    Reproduces FreeSurfer's ``mri_label2label --regmethod surface`` as the union
+    of two nearest-neighbor passes on the registered sphere:
+
+    - *pull* (target-driven): include every target vertex whose nearest source
+      vertex is in ``src_label_idx``.
+    - *push* (source-driven): include the nearest target vertex for each vertex in
+      ``src_label_idx`` (recovering boundary target vertices when target density
+      differs from source density).
+
+    Parameters
+    ----------
+    src_sphere : ndarray of shape (Ns, 3)
+        Source ``sphere.reg`` coordinates.
+    trg_sphere : ndarray of shape (Nt, 3)
+        Target ``sphere.reg`` coordinates.
+    src_label_idx : array-like of int
+        Source-subject vertex indices to map.
+    nearest_src : ndarray of shape (Nt,), optional
+        Precomputed target-to-nearest-source index array (shared across cuts).
+    trg_tree : scipy.spatial.cKDTree, optional
+        Prebuilt ``cKDTree(trg_sphere)`` (shared across cuts).
+
+    Returns
+    -------
+    ndarray of int64
+        Sorted unique target-subject vertex indices.
+    """
+    src_label = np.unique(np.asarray(src_label_idx, dtype=np.int64))
+    if src_label.size == 0:
+        return np.array([], dtype=np.int64)
+
+    if nearest_src is None:
+        _, nearest_src = cKDTree(src_sphere).query(trg_sphere, k=1)
+    in_label = np.zeros(src_sphere.shape[0], dtype=bool)
+    in_label[src_label] = True
+    pull = np.nonzero(in_label[nearest_src])[0]
+
+    if trg_tree is None:
+        trg_tree = cKDTree(trg_sphere)
+    _, push = trg_tree.query(src_sphere[src_label], k=1)
+
+    return np.union1d(pull, push).astype(np.int64)
+
+
+def _load_sphere_reg(subject, hemi, subjects_dir=None, search_freesurfer_home=False):
+    """Load ``{hemi}.sphere.reg`` coordinates from candidate subjects directories."""
+    candidates = []
+    fs_home = os.environ.get("FREESURFER_HOME")
+    for candidate in (
+        subjects_dir,
+        os.environ.get("SUBJECTS_DIR"),
+        os.path.join(fs_home, "subjects")
+        if (search_freesurfer_home and fs_home)
+        else None,
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    if not candidates:
+        coords, _ = load_surface(subject, "sphere.reg", hemi, subjects_dir=None)
+        return np.asarray(coords, dtype=np.float64)
+
+    checked = []
+    for cand in candidates:
+        try:
+            coords, _ = load_surface(subject, "sphere.reg", hemi, subjects_dir=cand)
+            return np.asarray(coords, dtype=np.float64)
+        except FileNotFoundError:
+            checked.append(os.path.join(cand, subject, "surf", f"{hemi}.sphere.reg"))
+
+    raise FileNotFoundError(
+        f"Could not find {hemi}.sphere.reg for '{subject}'. Checked:\n  - "
+        + "\n  - ".join(checked)
+        + f"\nProvide {subject}/surf/{hemi}.sphere.reg in your subjects directory, "
+        "$SUBJECTS_DIR, or $FREESURFER_HOME/subjects."
+    )
+
+
+def map_cuts_to_subject(
+    vertex_dict,
+    target_subject,
+    hemi,
+    source_subject="fsaverage",
+    subjects_dir=None,
+    src_sphere=None,
+    trg_sphere=None,
+):
+    """Map cutting vertices from a source subject to a target subject via ``sphere.reg``.
+
+    Uses pure-Python ``cKDTree`` ``union(pull, push)`` nearest-neighbor lookup on
+    ``{hemi}.sphere.reg``, matching ``mri_label2label --regmethod surface`` without
+    requiring a FreeSurfer installation.
+
+    Parameters
+    ----------
     vertex_dict : dict
-        Dictionary with keys 'mwall', 'cut1', 'cut2', 'cut3', 'cut4', 'cut5'
-        Each key contains a list/array of vertex IDs from the source subject
+        Dictionary mapping cut names to sequences/arrays of source vertex indices.
     target_subject : str
-        Subject ID for the target subject
+        Subject ID for the target subject.
     hemi : str
-        Hemisphere ('lh' or 'rh')
-    source_subject : str
-        Source subject ID (default: "fsaverage")
+        Hemisphere (``'lh'`` or ``'rh'``).
+    source_subject : str, optional
+        Source subject ID (default: ``"fsaverage"``).
+    subjects_dir : str, optional
+        Subjects directory containing ``target_subject`` (and optionally
+        ``source_subject``). Falls back to ``$SUBJECTS_DIR``, and for
+        ``source_subject`` also ``$FREESURFER_HOME/subjects``.
+    src_sphere : ndarray of shape (Ns, 3), optional
+        Preloaded source ``sphere.reg`` coordinates.
+    trg_sphere : ndarray of shape (Nt, 3), optional
+        Preloaded target ``sphere.reg`` coordinates.
 
-    Returns:
-    --------
-    mapped_cuts : dict
-        Dictionary with the same keys as vertex_dict, but with vertex IDs
-        mapped to the target subject's surface
+    Returns
+    -------
+    dict
+        Dictionary with the same keys as ``vertex_dict``, mapped to target-subject
+        vertex index arrays.
     """
+    if src_sphere is None:
+        src_sphere = _load_sphere_reg(
+            source_subject, hemi, subjects_dir=subjects_dir, search_freesurfer_home=True
+        )
+    else:
+        src_sphere = np.asarray(src_sphere, dtype=np.float64)
+
+    if trg_sphere is None:
+        trg_sphere = _load_sphere_reg(
+            target_subject,
+            hemi,
+            subjects_dir=subjects_dir,
+            search_freesurfer_home=False,
+        )
+    else:
+        trg_sphere = np.asarray(trg_sphere, dtype=np.float64)
+
+    # Precompute KD-tree lookups once and reuse across all cuts
+    _, nearest_src = cKDTree(src_sphere).query(trg_sphere, k=1)
+    trg_tree = cKDTree(trg_sphere)
+
     mapped_cuts = {}
+    for cut_name, vertices in vertex_dict.items():
+        if not isinstance(vertices, (list, np.ndarray)) or len(vertices) == 0:
+            print(f"Warning: No vertices for {cut_name}, skipping")
+            mapped_cuts[cut_name] = np.array([], dtype=np.int64)
+            continue
 
-    # Create a temporary directory for intermediate files
-    temp_dir = tempfile.mkdtemp()
-    try:
-        # Process each cut
-        for cut_name, vertices in vertex_dict.items():
-            if not isinstance(vertices, (list, np.ndarray)) or len(vertices) == 0:
-                print(f"Warning: No vertices for {cut_name}, skipping")
-                mapped_cuts[cut_name] = []
-                continue
-
-            # Convert vertices to array if needed
-            if isinstance(vertices, list):
-                vertices = np.array(vertices)
-
-            # Create source label file in temp directory
-            source_label = os.path.join(temp_dir, f"{cut_name}_{hemi}.label")
-            create_label_file(vertices, source_subject, hemi, source_label)
-
-            # Create target label filename
-            target_label = os.path.join(
-                temp_dir, f"{cut_name}_{hemi}_{target_subject}.label"
-            )
-
-            # Map label from source to target using mri_label2label
-            cmd = [
-                "mri_label2label",
-                "--srcsubject",
-                source_subject,
-                "--trgsubject",
-                target_subject,
-                "--srclabel",
-                source_label,
-                "--trglabel",
-                target_label,
-                "--hemi",
-                hemi,
-                "--regmethod",
-                "surface",
-            ]
-
-            # Run the command
-            try:
-                subprocess.run(
-                    cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-                )
-            except subprocess.CalledProcessError as e:
-                print(f"Error mapping {cut_name}: {e}")
-                print(f"Command: {' '.join(cmd)}")
-                print(f"Stderr: {e.stderr.decode()}")
-                mapped_cuts[cut_name] = []
-                continue
-
-            # Read the target label file to get mapped vertices
-            try:
-                mapped_vertices = read_freesurfer_label(target_label)
-                mapped_cuts[cut_name] = mapped_vertices
-                print(
-                    f"Successfully mapped {len(vertices)} source vertices to "
-                    f"{len(mapped_vertices)} target vertices for {cut_name}"
-                )
-            except Exception as e:
-                print(f"Error reading mapped label for {cut_name}: {e}")
-                mapped_cuts[cut_name] = []
-
-    finally:
-        # Clean up temporary directory
-        shutil.rmtree(temp_dir)
+        mapped_vertices = map_label_surface(
+            src_sphere,
+            trg_sphere,
+            vertices,
+            nearest_src=nearest_src,
+            trg_tree=trg_tree,
+        )
+        mapped_cuts[cut_name] = mapped_vertices
+        print(
+            f"Successfully mapped {len(vertices)} source vertices to "
+            f"{len(mapped_vertices)} target vertices for {cut_name}"
+        )
 
     return mapped_cuts

@@ -13,9 +13,12 @@
 ## Features
 
 - **Automatic cut mapping** from a template to individual subjects
-- **Two backends for the flattening process**:
-    - **pyflatten** (default): JAX-accelerated Python implementation - fast and reliable
-    - **freesurfer**: FreeSurfer `mris_flatten` wrapper
+- **Interactive web editor** (`autoflatten edit`) for real-time cut inspection, drag-to-edit cuts, FreeSurfer parcellation (`aparc`) overlays, and custom regional sub-patches (ATL, VTC, etc.)
+- **Four backends for the flattening process**:
+    - **pyflatten** (default): Single-scale JAX-accelerated Python implementation
+    - **pyflatten_c2f**: Coarse-to-fine multigrid JAX optimizer (`--backend pyflatten_c2f`)
+    - **riga**: Multiscale second-order Geodesic-ARAP CPU solver (`--backend riga`)
+    - **freesurfer**: FreeSurfer `mris_flatten` wrapper (`--backend freesurfer`)
 - **Visualization** of 3D projections and 2D flatmaps with distortion metrics
 - **Animation** of the flattening process — capture optimization snapshots and render videos
 
@@ -37,6 +40,9 @@ autoflatten /path/to/subjects/sub-01 --output-dir /path/to/output
 # Process both hemispheres in parallel
 autoflatten /path/to/subjects/sub-01 --parallel
 
+# Launch the interactive web editor to inspect or adjust cuts
+autoflatten edit /path/to/subjects/sub-01
+
 # Visualize the 3D surface with cuts
 autoflatten plot-projection lh.autoflatten.patch.3d
 
@@ -53,7 +59,7 @@ autoflatten render-snapshots snapshots.npz --subject-dir /path/to/subject
 - Python 3.10+
 - FreeSurfer 6.0+ (for projection phase only)
 
-See the [Getting Started](getting-started.md) guide for detailed installation instructions.
+See the [Getting Started](getting-started.md) guide for detailed installation instructions, or the [Interactive Editor](interactive-editor.md) guide to inspect and edit cuts interactively.
 
 ## Links
 

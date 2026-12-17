@@ -2,15 +2,17 @@
 
 This page describes all available CLI commands and options.
 
-autoflatten provides a CLI with six commands:
+autoflatten provides a CLI with eight commands:
 
 | Command | Description |
 |---------|-------------|
-| `autoflatten /path/to/subject` | Full pipeline: projection + flattening |
-| `autoflatten project /path/to/subject` | Projection only: create patch file |
-| `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch |
-| `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted |
-| `autoflatten plot-flatmap FLAT_PATCH` | Plot 2D flatmap with distortion metrics |
+| `autoflatten /path/to/subject` | Full pipeline: projection + flattening + HTML QC report |
+| `autoflatten edit /path/to/subject` | Interactively inspect and edit cuts or patches in the browser (alias: `autoflatten gui`) |
+| `autoflatten project /path/to/subject` | Projection only: create patch file + projection HTML report |
+| `autoflatten flatten PATCH_FILE` | Flattening only: flatten existing patch + HTML QC report |
+| `autoflatten report TARGET` | Generate an interactive HTML QC report from existing outputs |
+| `autoflatten plot-projection PATCH` | Plot 3D surface with cuts highlighted (static PNG) |
+| `autoflatten plot-flatmap FLAT_PATCH` | Plot 2D flatmap with distortion metrics (static PNG) |
 | `autoflatten render-snapshots NPZ` | Render animation frames from optimization snapshots |
 
 ## Full Pipeline
@@ -21,8 +23,17 @@ Process a subject through the complete pipeline (projection + flattening):
 # Basic usage with default pyflatten backend
 autoflatten /path/to/subjects/sub-01 --output-dir /path/to/output
 
+# Use coarse-to-fine PyFlatten backend
+autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f
+
+# Use RIGA multiscale second-order backend with a named preset
+autoflatten /path/to/subjects/sub-01 --backend riga --preset fast
+
 # Use FreeSurfer backend instead
 autoflatten /path/to/subjects/sub-01 --backend freesurfer
+
+# Override any backend parameter via JSON config or --set KEY=VALUE
+autoflatten /path/to/subjects/sub-01 --backend pyflatten --set kring.k_ring=5 --set verbose=false
 
 # Process both hemispheres in parallel
 autoflatten /path/to/subjects/sub-01 --parallel
@@ -52,13 +63,55 @@ autoflatten flatten lh.autoflatten.patch.3d
 # Specify base surface explicitly
 autoflatten flatten lh.autoflatten.patch.3d --base-surface /path/to/lh.smoothwm
 
-# Customize pyflatten parameters
-autoflatten flatten lh.autoflatten.patch.3d --k-ring 25 --n-neighbors 40
+# Customize backend parameters via --preset or --set KEY=VALUE
+autoflatten flatten lh.autoflatten.patch.3d --preset fast --set kring.k_ring=25 --set kring.n_neighbors_per_ring=40
 ```
 
-## Visualization
+## Interactive Editor
 
-### Plot 3D Projection
+Launch the real-time browser editor to inspect flatmaps, drag-edit cuts, overlay FreeSurfer `.annot` parcellations, switch between `8k` and `16k` coarse mesh resolutions, or author custom regional patches (see [Interactive Editor](interactive-editor.md) for the full guide):
+
+```bash
+# Open interactive editor with both hemispheres side-by-side
+autoflatten edit /path/to/subjects/sub-01
+
+# Preload FreeSurfer aparc parcellation (or pass --hemi lh / --hemi rh)
+autoflatten edit /path/to/subjects/sub-01 --parcellation aparc
+
+# Headless server on custom port without opening a local browser
+autoflatten edit /path/to/subjects/sub-01 --port 8765 --no-browser
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--hemi` | `both` | Hemisphere(s) to load and flatten (`both`, `lh`, or `rh`) |
+| `--parcellation` | - | FreeSurfer parcellation name (`aparc`, `aparc.a2009s`, `aparc.DKTatlas`) or `.annot` path to preload |
+| `-o`, `--output-dir` | subject's `surf/` | Output directory for exported `.patch.3d` and `*_cuts.json` files |
+| `--subjects-dir` | parent of `subject_dir` | FreeSurfer `SUBJECTS_DIR` containing `fsaverage` |
+| `--template-file` | built-in template | Custom JSON template file defining default cuts |
+| `--target-faces` | `16000` | Initial coarse mesh face count (`16000` ≈ 8k vertices, `32000` ≈ 16k vertices) |
+| `--host` | `127.0.0.1` | Bind host address |
+| `--port` | `8765` | HTTP/WebSocket server port |
+| `--no-browser` | `False` | Do not open a browser window automatically |
+
+## Visualization & QC Reports
+
+### Generate Interactive HTML QC Report
+
+HTML QC reports are created automatically at the end of `autoflatten`, `autoflatten project`, and `autoflatten flatten` (pass `--no-report` to skip). You can also generate or regenerate a report from existing outputs at any time:
+
+```bash
+# Report for a subject directory (both hemispheres)
+autoflatten report /path/to/subjects/sub-01
+
+# Report for a subject whose outputs live in a separate directory
+autoflatten report /path/to/subjects/sub-01 --output-dir /path/to/output
+
+# Report for a single flat patch file
+autoflatten report lh.autoflatten.flat.patch.3d -o lh_qc.html
+```
+
+### Plot 3D Projection (Static PNG)
 
 Plot the 3D surface with cuts highlighted from multiple views:
 
@@ -115,7 +168,7 @@ autoflatten /path/to/subjects/sub-01 --save-snapshots snapshots.npz
 autoflatten flatten lh.autoflatten.patch.3d --save-snapshots snapshots.npz --snapshot-every 5
 ```
 
-When processing both hemispheres, snapshot paths are automatically suffixed (e.g., `snapshots_lh.npz`, `snapshots_rh.npz`).
+When processing both hemispheres, snapshot paths are automatically prefixed per hemisphere (e.g., `lh.snapshots.npz`, `rh.snapshots.npz`).
 ### Step 2: Render Frames
 
 ```bash
@@ -166,10 +219,11 @@ For each processed hemisphere, the pipeline creates:
 |------|-------------|
 | `{hemi}.autoflatten.patch.3d` | 3D patch file with cuts |
 | `{hemi}.autoflatten.flat.patch.3d` | 2D flattened surface |
-| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log (pyflatten) |
-| `{hemi}.autoflatten.patch.png` | 3D projection visualization |
-| `{hemi}.autoflatten.flat.patch.png` | 2D flatmap visualization |
+| `{hemi}.autoflatten.flat.patch.3d.log` | Optimization log |
+| `{hemi}.autoflatten.flat.metrics.tsv` | Single-row flatmap QC metrics table (fMRIPrep/MRIQC style) |
+| `{hemi}.autoflatten.flat.metrics.json` | Full provenance, backend config, metrics, and QC checks |
 | `{hemi}.autoflatten.projection.log` | Projection phase log |
+| `autoflatten_report.html` | Interactive HTML QC report (or `{hemi}.autoflatten.report.html` for a single hemisphere) |
 | `snapshots.npz` | Optimization snapshots (with `--save-snapshots`) |
 
 ## Common Options
@@ -180,28 +234,39 @@ For each processed hemisphere, the pipeline creates:
 | `--hemispheres` | both | Hemispheres to process (lh, rh, or both) |
 | `--parallel` | False | Process hemispheres in parallel |
 | `--overwrite` | False | Overwrite existing files |
+| `--no-report` | False | Skip generating the HTML QC report |
 
-## pyflatten Options
+## Unified Flattening Options
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--k-ring` | 7 | K-ring neighborhood size |
-| `--n-neighbors` | 12 | Neighbors per ring (angular sampling) |
-| `--n-cores` | -1 | CPU cores (-1 = all) |
-| `--skip-phase` | - | Skip specific optimization phases |
-| `--skip-spring-smoothing` | False | Skip final smoothing |
-| `--save-snapshots` | - | Save optimization snapshots to `.npz` file |
-| `--snapshot-every` | 10 | Save snapshot every N iterations |
-
-## FreeSurfer Backend Options
+All registered backends (`pyflatten`, `pyflatten_c2f`, `riga`, `freesurfer`) share one CLI interface:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--seed` | random | Random seed for mris_flatten |
-| `--nthreads` | 1 | Number of threads |
-| `--distances` | 15 80 | Distance parameters |
-| `--n-iterations` | 200 | Maximum iterations |
-| `--tol` | 0.005 | Flatness tolerance |
+| `--backend` | `pyflatten` (or first available) | Flattening backend (`pyflatten`, `pyflatten_c2f`, `riga`, `freesurfer`) |
+| `--preset` | `default` | Named parameter preset (e.g., `default`, `fast`, `interactive`, `legacy_freesurfer`) |
+| `--backend-config` | - | Path to JSON configuration file for the selected backend |
+| `--set KEY=VALUE` | - | Override any backend config field (repeatable; supports dotted keys like `kring.k_ring=5`, `coarse.target_faces=8000`, `distances=10,40`) |
+| `--n-cores` | -1 | CPU threads/cores (`-1` = all CPUs; split across hemispheres with `--parallel`) |
+| `--save-snapshots [PATH]` | - | Save intermediate optimization UV snapshots as `.npz` |
+| `--snapshot-every` | backend default | Capture snapshot every N iterations/epochs |
+| `--no-metrics` | False | Skip writing `.metrics.tsv` and `.metrics.json` sidecars |
+
+## Python API
+
+The two pipeline units can be imported and used independently:
+
+```python
+from autoflatten.project import ProjectionConfig, project_hemisphere
+from autoflatten.flatten import flatten
+from autoflatten.backend import freesurfer, pyflatten, pyflatten_c2f, riga, get_backend
+
+# Unit 1: Projection only
+proj = project_hemisphere("/path/to/sub-01", "lh")
+
+# Unit 2: Flattening via top-level helper or explicit backend
+res = flatten(proj.patch_path, backend="riga", preset="fast")
+print(res.output_path, res.metrics["n_flipped"], res.metrics_tsv_path)
+```
 
 ## Custom Templates
 

@@ -28,6 +28,7 @@ theme:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
+  - Interactive Editor: interactive-editor.md
   - Example Output: example-output.md
   - Detailed Options: detailed-options.md
 

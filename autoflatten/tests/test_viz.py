@@ -429,7 +429,6 @@ class TestLoadCurvature:
 
     def test_load_curvature_returns_array(self):
         """Test that load_curvature returns a numpy array."""
-        import nibabel
         import struct
 
         # Create a minimal curv file in FreeSurfer format
@@ -522,7 +521,7 @@ class TestPlotProjection:
         import struct
         import nibabel.freesurfer.io as fsio
 
-        from autoflatten.freesurfer import write_patch
+        from autoflatten.io import write_patch
 
         subject_dir = tmp_path / "test_subject"
         surf_dir = subject_dir / "surf"
@@ -772,3 +771,87 @@ class TestPlotProjection:
         captured = capsys.readouterr()
         assert "Curvature file not found" in captured.out
         assert "uniform gray" in captured.out
+
+
+class TestPlotFlatmapHistogram:
+    """Tests for plot_flatmap default unclipped log-Y vs legacy clipped linear-Y histogram."""
+
+    @staticmethod
+    def _create_hotspot_flat_patch(tmp_path):
+        import nibabel.freesurfer.io as fsio
+        from autoflatten.io import write_patch
+        from autoflatten.viz import plot_flatmap  # noqa: F401
+
+        # Build a 4x4 grid where one corner vertex is stretched 3x (>140% distortion)
+        xs, ys = np.meshgrid(
+            np.arange(4, dtype=np.float32), np.arange(4, dtype=np.float32)
+        )
+        v3d = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(16, dtype=np.float32)])
+        faces = []
+        for r in range(3):
+            for c in range(3):
+                i0 = r * 4 + c
+                faces.append([i0, i0 + 1, i0 + 5])
+                faces.append([i0, i0 + 5, i0 + 4])
+        faces = np.asarray(faces, dtype=np.int32)
+
+        surf_path = tmp_path / "lh.fiducial"
+        fsio.write_geometry(str(surf_path), v3d, faces)
+
+        flat_v = v3d.copy()
+        # Stretch corner vertex (3, 3) = index 15 far outward to create a >150% hotspot tail
+        flat_v[15, 0] = 9.0
+        flat_v[15, 1] = 9.0
+        orig_idx = np.arange(16, dtype=np.int32)
+        is_border = np.zeros(16, dtype=bool)
+        is_border[[0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15]] = True
+        flat_path = tmp_path / "lh.flat.patch.3d"
+        write_patch(str(flat_path), flat_v, orig_idx, is_border)
+        return flat_path, surf_path
+
+    def test_plot_flatmap_default_log_hist_unclipped(self, tmp_path):
+        import matplotlib.pyplot as plt
+        from autoflatten.viz import plot_flatmap
+
+        flat_path, surf_path = self._create_hotspot_flat_patch(tmp_path)
+
+        # Default (signed=True, log_hist=True)
+        fig_s = plot_flatmap(str(flat_path), base_surface_path=str(surf_path))
+        hist_ax_s = [ax for ax in fig_s.axes if "Distortion" in ax.get_title()][-1]
+        assert hist_ax_s.get_yscale() == "log"
+        assert "log scale" in hist_ax_s.get_ylabel()
+        legend_texts_s = [t.get_text() for t in hist_ax_s.get_legend().get_texts()]
+        assert any("99th pct" in t for t in legend_texts_s)
+        plt.close(fig_s)
+
+        # Unsigned + default log_hist=True expands xlim past 100% for the >150% hotspot
+        fig_u = plot_flatmap(
+            str(flat_path), base_surface_path=str(surf_path), signed=False
+        )
+        hist_ax_u = [
+            ax for ax in fig_u.axes if "Distortion Distribution" in ax.get_title()
+        ][0]
+        assert hist_ax_u.get_yscale() == "log"
+        assert hist_ax_u.get_xlim()[1] > 100.0
+        legend_texts_u = [t.get_text() for t in hist_ax_u.get_legend().get_texts()]
+        assert any("99th pct" in t for t in legend_texts_u)
+        plt.close(fig_u)
+
+    def test_plot_flatmap_linear_hist_opt_out(self, tmp_path):
+        import matplotlib.pyplot as plt
+        from autoflatten.viz import plot_flatmap
+
+        flat_path, surf_path = self._create_hotspot_flat_patch(tmp_path)
+        fig = plot_flatmap(
+            str(flat_path),
+            base_surface_path=str(surf_path),
+            signed=False,
+            log_hist=False,
+        )
+        hist_ax = [
+            ax for ax in fig.axes if "Distortion Distribution" in ax.get_title()
+        ][0]
+        assert hist_ax.get_yscale() == "linear"
+        assert hist_ax.get_ylabel() == "Vertex Count"
+        assert hist_ax.get_xlim() == (0.0, 100.0)
+        plt.close(fig)
