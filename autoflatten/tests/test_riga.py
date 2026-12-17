@@ -957,3 +957,78 @@ class TestRigaIssue90StallFixes:
         )
         assert cfg.untangle_min_det_margin == pytest.approx(0.05)
         assert cfg.stage3_local_step_smoothing is False
+
+    def test_local_velocity_smoothing_keeps_updates_inside_roi(self):
+        """Local smoothing only changes ROI vertices, even with a rough velocity field."""
+        import scipy.sparse as sp
+
+        from autoflatten.backend.riga.solver import sparse_local_velocity_smooth
+
+        v3d, faces = _make_spherical_cap(radius=20.0, n_rings=12, max_theta=0.6)
+        uv = v3d[:, :2].copy()
+        n_v = len(uv)
+        rows = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+        cols = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+        adj = sp.coo_matrix(
+            (np.ones(len(rows)), (rows, cols)), shape=(n_v, n_v)
+        ).tocsr()
+        adj = ((adj + adj.T) > 0).astype(np.int8).tocsr()
+        indptr = adj.indptr.astype(np.int32)
+        indices = adj.indices.astype(np.int32)
+
+        expand_rings = 1
+        seed = np.array([0], dtype=np.int32)
+        roi = np.zeros(n_v, dtype=bool)
+        roi[faces[0]] = True
+        for _ in range(expand_rings):
+            roi = roi | (adj.dot(roi.astype(np.int32)) > 0)
+
+        vel = np.random.default_rng(0).standard_normal(uv.shape)
+        vel_before = vel.copy()
+        sparse_local_velocity_smooth(
+            uv, vel, faces, seed, indptr, indices, expand_rings=expand_rings
+        )
+        assert np.any(vel[roi] != vel_before[roi])
+        np.testing.assert_array_equal(vel[~roi], vel_before[~roi])
+
+    def test_stage3_failed_line_search_with_loose_flip_bound_is_not_stall(self):
+        """A line search that fails far from the flip bound is convergence, not a stall."""
+        import igl
+        import scipy.sparse as sp
+
+        from autoflatten.backend.riga.solver import _run_sobolev_lbfgs
+
+        v3d, faces = _make_spherical_cap(radius=20.0, n_rings=6, max_theta=0.6)
+        n_v = len(v3d)
+        _, _, _, areas = precompute_arap_frames(v3d, faces)
+        orig_area = float(np.sum(areas))
+        q_prec = sp.identity(n_v, format="csc")
+        mq_s = igl.min_quad_with_fixed_data()
+        igl.min_quad_with_fixed_precompute(
+            q_prec, np.array([], dtype=np.int64), sp.csc_matrix((0, n_v)), True, mq_s
+        )
+        grad_noise = 1e-3 * np.random.default_rng(1).standard_normal((n_v, 2))
+        grad_noise -= grad_noise.mean(axis=0, keepdims=True)
+
+        def _flat_fg(u, wg):
+            # Energy at a numerical minimum: f cannot decrease, the gradient is noise.
+            return 1.0, (grad_noise if wg else np.zeros((1, 2))), np.zeros(4)
+
+        stats: dict = {}
+        uv0 = v3d[:, :2].copy()
+        uv_out, _ = _run_sobolev_lbfgs(
+            uv0.copy(),
+            mq_s,
+            q_prec,
+            _flat_fg,
+            faces,
+            areas,
+            orig_area,
+            n_iters=20,
+            lbfgs_mem=8,
+            stats_out=stats,
+        )
+        np.testing.assert_array_equal(uv_out, uv0)
+        assert stats["iters_run"] == 0
+        assert stats["stalled"] is False
+        assert stats["exit_reason"] == "line_search"

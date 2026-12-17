@@ -833,7 +833,9 @@ def sparse_local_velocity_smooth(
             if a < 1.15:
                 for c in range(3):
                     v = sub_faces[k, c]
-                    if active[v] == 0:
+                    # Only ROI vertices may be activated: act_list and tmp hold
+                    # ``tail`` entries and the reset above clears ROI vertices only.
+                    if visited[v] and active[v] == 0:
                         active[v] = 1
                         act_list[n_act] = v
                         n_act += 1
@@ -1104,6 +1106,9 @@ def untangle_garanzha_all(
     )
     ndet0 = areas_init / np.maximum(tri_areas, 1e-300)
     effective_margin = 0.0 if local_only else max(0.0, float(min_det_margin))
+    # Local-only callers (warm start, Stage 1b) accept the result only when the
+    # displacement stays small, so they keep the minimal 1e-4 untangling target.
+    main_stop_det = 1e-4 if local_only else max(0.02, effective_margin)
     if float(np.min(ndet0)) > max(1e-4, effective_margin):
         return uv.copy()
 
@@ -1133,24 +1138,25 @@ def untangle_garanzha_all(
     else:
         u_areas, u_m00, u_m01, u_m11 = tri_areas, m00, m01, m11
 
+    # Number of faces incident to each vertex, used to find subpatch vertices that
+    # also touch faces outside the subpatch without scanning the whole mesh.
+    vf_count = np.bincount(faces.ravel(), minlength=n_v)
+
     def _solve_subpatch(
         cur_uv: np.ndarray,
-        in_f: np.ndarray,
+        in_f_idx: np.ndarray,
         stop_det: float = 1e-4,
         maxiter: int = 90,
     ) -> np.ndarray:
-        in_f_idx = np.flatnonzero(in_f)
         if len(in_f_idx) == 0:
             return cur_uv
-        out_touch = np.zeros(n_v, dtype=bool)
-        if not np.all(in_f):
-            out_touch[faces[~in_f].ravel()] = True
         cf = faces[in_f_idx]
-        sv = np.unique(cf)
-        g2l = np.full(n_v, -1, dtype=np.int32)
-        g2l[sv] = np.arange(len(sv), dtype=np.int32)
-        sf = g2l[cf].astype(np.int64)
-        free_idx = np.flatnonzero(~out_touch[sv]).astype(np.int64)
+        sv, sf_flat = np.unique(cf, return_inverse=True)
+        sf = sf_flat.reshape(cf.shape).astype(np.int64)
+        # A vertex is pinned when some incident face lies outside the subpatch.
+        in_count = np.bincount(sf_flat.ravel(), minlength=len(sv))
+        out_touch_sv = vf_count[sv] > in_count
+        free_idx = np.flatnonzero(~out_touch_sv).astype(np.int64)
         if len(free_idx) == len(sv) and len(free_idx) > 1:
             # Whole mesh selected on small synthetic meshes: pin 1 vertex for translation.
             free_idx = free_idx[1:]
@@ -1242,19 +1248,22 @@ def untangle_garanzha_all(
         if len(sel_v) == 0:
             return cur_uv
         sub_adj = v_adj[sel_v][:, sel_v]
-        n_comp, labels = csgraph.connected_components(sub_adj, directed=False)
-        for cid in range(n_comp):
-            comp_mask_v = np.zeros(n_v, dtype=bool)
-            comp_mask_v[sel_v[labels == cid]] = True
-            in_f = (
-                comp_mask_v[faces[:, 0]]
-                & comp_mask_v[faces[:, 1]]
-                & comp_mask_v[faces[:, 2]]
-            )
-            if np.any(in_f):
-                cur_uv = _solve_subpatch(
-                    cur_uv, in_f, stop_det=stop_det, maxiter=maxiter
-                )
+        _, labels = csgraph.connected_components(sub_adj, directed=False)
+        # Faces with all three vertices selected belong to exactly one component,
+        # because their edges connect those vertices in ``sub_adj``.
+        in_sel = mask_v[faces[:, 0]] & mask_v[faces[:, 1]] & mask_v[faces[:, 2]]
+        sel_f = np.flatnonzero(in_sel)
+        if len(sel_f) == 0:
+            return cur_uv
+        v_label = np.full(n_v, -1, dtype=np.int64)
+        v_label[sel_v] = labels
+        f_label = v_label[faces[sel_f, 0]]
+        order = np.argsort(f_label, kind="stable")
+        sel_f = sel_f[order]
+        f_label = f_label[order]
+        bounds = np.flatnonzero(np.diff(f_label)) + 1
+        for comp_f in np.split(sel_f, bounds):
+            cur_uv = _solve_subpatch(cur_uv, comp_f, stop_det=stop_det, maxiter=maxiter)
         return cur_uv
 
     for p_idx in range(max_passes):
@@ -1271,7 +1280,7 @@ def untangle_garanzha_all(
             uv,
             bad_f,
             ring_r=ring_r,
-            stop_det=max(0.02, effective_margin),
+            stop_det=main_stop_det,
             maxiter=90,
         )
 
@@ -1300,7 +1309,7 @@ def untangle_garanzha_all(
 
     if not local_only and _min_normalized_det(uv, faces, tri_areas) <= min_det_tol:
         uv_full = _solve_subpatch(
-            uv.copy(), np.ones(len(faces), dtype=bool), stop_det=0.01, maxiter=100
+            uv.copy(), np.arange(len(faces)), stop_det=0.01, maxiter=100
         )
         if _min_normalized_det(uv_full, faces, tri_areas) > min_det_tol:
             return uv_full
@@ -1650,18 +1659,31 @@ def _run_sobolev_lbfgs(
     flip_capped_iters = 0
     local_smoothed_iters = 0
     converged_tol = False
+    # Why the loop ended: "max_iters", "gtol", "ftol", "line_search" or "no_descent".
+    exit_reason = "max_iters"
+    # Flip-free step bound of the search that failed, when exit_reason is "line_search".
+    failed_a_flip = np.inf
 
     def _populate_stats(*, nonfinite_abort: bool = False) -> None:
         if stats_out is None:
             return
         step_sum = float(sum(alphas_taken))
         median_step = float(np.median(alphas_taken)) if alphas_taken else 0.0
+        small_steps = len(alphas_taken) == 0 or (step_sum < 1.0 and median_step < 1e-2)
+        # A stall means the flip-free bound kept the steps small. A line search that
+        # fails with a loose bound, or a non-descent exit, means the energy is already
+        # at a numerical minimum, which is convergence rather than a stall.
+        cap_binding = (exit_reason == "line_search" and failed_a_flip < 1e-2) or (
+            len(alphas_taken) > 0 and 2 * flip_capped_iters >= len(alphas_taken)
+        )
         stalled = bool(
             nonfinite_abort
             or (
                 n_iters >= 10
                 and not converged_tol
-                and (len(alphas_taken) == 0 or (step_sum < 1.0 and median_step < 1e-2))
+                and exit_reason in ("max_iters", "line_search")
+                and small_steps
+                and cap_binding
             )
         )
         stats_out.clear()
@@ -1673,6 +1695,7 @@ def _run_sobolev_lbfgs(
                 "flip_capped_iters": int(flip_capped_iters),
                 "local_smoothed_iters": int(local_smoothed_iters),
                 "converged_tol": bool(converged_tol),
+                "exit_reason": "nonfinite" if nonfinite_abort else exit_reason,
                 "nonfinite_abort": bool(nonfinite_abort),
                 "stalled": stalled,
             }
@@ -1723,6 +1746,7 @@ def _run_sobolev_lbfgs(
         grad_rms = float(np.sqrt(np.sum(grad * grad) / area_scale))
         if gtol > 0.0 and grad_rms < gtol:
             converged_tol = True
+            exit_reason = "gtol"
             break
 
         q = grad.copy()
@@ -1754,6 +1778,7 @@ def _run_sobolev_lbfgs(
             p -= p.mean(axis=0, keepdims=True)
             gtp = float(np.sum(grad * p))
             if gtp >= 0.0:
+                exit_reason = "no_descent"
                 break
 
         def _armijo_search(search_dir: np.ndarray, dir_deriv: float):
@@ -1848,6 +1873,8 @@ def _run_sobolev_lbfgs(
                 )
 
         if not accepted:
+            exit_reason = "line_search"
+            failed_a_flip = float(a_flip)
             break
 
         alphas_taken.append(float(alpha))
@@ -1938,6 +1965,7 @@ def _run_sobolev_lbfgs(
 
         if small_f_streak >= 2:
             converged_tol = True
+            exit_reason = "ftol"
             break
 
     _populate_stats(nonfinite_abort=False)
