@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import time
+import warnings
 from typing import Callable, Optional
 
 import igl
@@ -702,11 +703,13 @@ def garanzha_subpatch_fg(
 
 
 @njit(parallel=True, cache=True)
-def max_flipfree_step(uv: np.ndarray, step: np.ndarray, faces: np.ndarray) -> float:
-    """Compute exact maximum step size alpha > 0 before any triangle flips."""
+def per_face_flipfree_steps(
+    uv: np.ndarray, step: np.ndarray, faces: np.ndarray
+) -> np.ndarray:
+    """Compute exact per-face maximum step alpha > 0 before triangle inversion."""
     n_f = len(faces)
     if n_f == 0:
-        return 1e30
+        return np.empty(0, dtype=np.float64)
     min_per_face = np.full(n_f, 1e30, dtype=np.float64)
 
     for t in prange(n_f):
@@ -744,7 +747,133 @@ def max_flipfree_step(uv: np.ndarray, step: np.ndarray, faces: np.ndarray) -> fl
                     best = r1
         min_per_face[t] = best
 
-    return float(np.min(min_per_face))
+    return min_per_face
+
+
+@njit(cache=True)
+def max_flipfree_step(uv: np.ndarray, step: np.ndarray, faces: np.ndarray) -> float:
+    """Compute exact maximum step size alpha > 0 before any triangle flips."""
+    if len(faces) == 0:
+        return 1e30
+    return float(np.min(per_face_flipfree_steps(uv, step, faces)))
+
+
+@njit(cache=True)
+def sparse_local_velocity_smooth(
+    uv: np.ndarray,
+    cur_dir: np.ndarray,
+    faces: np.ndarray,
+    seed_faces: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    expand_rings: int = 5,
+    max_sweeps: int = 10,
+    n_jacobi: int = 3,
+    omega: float = 0.75,
+) -> None:
+    """Apply translation-invariant Jacobi velocity smoothing around flip-limiting faces."""
+    n_v = len(uv)
+    if len(seed_faces) == 0 or n_v == 0 or len(faces) == 0:
+        return
+
+    visited = np.zeros(n_v, dtype=np.int8)
+    q_v = np.empty(n_v, dtype=np.int32)
+    q_r = np.empty(n_v, dtype=np.int32)
+    tail = 0
+    for k in range(len(seed_faces)):
+        t = seed_faces[k]
+        for c in range(3):
+            v = faces[t, c]
+            if visited[v] == 0 and tail < n_v:
+                visited[v] = 1
+                q_v[tail] = v
+                q_r[tail] = 0
+                tail += 1
+
+    head = 0
+    while head < tail:
+        u = q_v[head]
+        r = q_r[head]
+        head += 1
+        if r >= expand_rings:
+            continue
+        for idx in range(indptr[u], indptr[u + 1]):
+            nb = indices[idx]
+            if visited[nb] == 0 and tail < n_v:
+                visited[nb] = 1
+                q_v[tail] = nb
+                q_r[tail] = r + 1
+                tail += 1
+
+    roi_verts = q_v[:tail]
+    sub_f_idx = np.empty(len(faces), dtype=np.int32)
+    n_sf = 0
+    for t in range(len(faces)):
+        if visited[faces[t, 0]] or visited[faces[t, 1]] or visited[faces[t, 2]]:
+            sub_f_idx[n_sf] = t
+            n_sf += 1
+    if n_sf == 0:
+        return
+    sub_faces = faces[sub_f_idx[:n_sf]]
+
+    active = np.zeros(n_v, dtype=np.int8)
+    act_list = np.empty(tail, dtype=np.int32)
+    tmp = np.empty((tail, 2), dtype=np.float64)
+
+    for _ in range(max_sweeps):
+        af_sub = per_face_flipfree_steps(uv, cur_dir, sub_faces)
+        min_af = 1e30
+        for k in range(tail):
+            active[roi_verts[k]] = 0
+        n_act = 0
+        for k in range(n_sf):
+            a = af_sub[k]
+            if a < min_af:
+                min_af = a
+            if a < 1.15:
+                for c in range(3):
+                    v = sub_faces[k, c]
+                    # Only ROI vertices may be activated: act_list and tmp hold
+                    # ``tail`` entries and the reset above clears ROI vertices only.
+                    if visited[v] and active[v] == 0:
+                        active[v] = 1
+                        act_list[n_act] = v
+                        n_act += 1
+        if min_af >= 1.12 or n_act == 0:
+            break
+        for _ in range(2):
+            prev_n = n_act
+            for k in range(prev_n):
+                u = act_list[k]
+                for idx in range(indptr[u], indptr[u + 1]):
+                    nb = indices[idx]
+                    if visited[nb] and active[nb] == 0 and n_act < tail:
+                        active[nb] = 1
+                        act_list[n_act] = nb
+                        n_act += 1
+
+        for _ in range(n_jacobi):
+            for k in range(n_act):
+                v = act_list[k]
+                p0 = indptr[v]
+                p1 = indptr[v + 1]
+                deg = p1 - p0
+                if deg <= 0:
+                    tmp[k, 0] = cur_dir[v, 0]
+                    tmp[k, 1] = cur_dir[v, 1]
+                    continue
+                sx = 0.0
+                sy = 0.0
+                for idx in range(p0, p1):
+                    nb = indices[idx]
+                    sx += cur_dir[nb, 0]
+                    sy += cur_dir[nb, 1]
+                tmp[k, 0] = (1.0 - omega) * cur_dir[v, 0] + omega * (sx / deg)
+                tmp[k, 1] = (1.0 - omega) * cur_dir[v, 1] + omega * (sy / deg)
+            for k in range(n_act):
+                v = act_list[k]
+                cur_dir[v, 0] = tmp[k, 0]
+                cur_dir[v, 1] = tmp[k, 1]
 
 
 @njit(parallel=True, cache=True)
@@ -958,12 +1087,31 @@ def untangle_garanzha_all(
     uv_fallback: Optional[np.ndarray] = None,
     local_only: bool = False,
     min_det_tol: float = 1e-12,
+    min_det_margin: float = 0.03,
 ) -> np.ndarray:
-    """Eliminate inverted or degenerate triangles via expanding-ring Garanzha untangling.
+    """Eliminate inverted or nearly collapsed triangles via Garanzha untangling.
 
-    Falls back to a full-mesh pass (fixing 1 translation anchor, or returning
-    ``uv_fallback`` if provided) unless ``local_only=True``.
+    Solves each disconnected pocket independently with a decaying continuation
+    schedule, safeguards degenerate micro-triangles, and optionally lifts
+    barely-positive triangles above ``min_det_margin``. Falls back to a
+    full-mesh pass (fixing 1 translation anchor, or returning ``uv_fallback``
+    if provided) unless ``local_only=True``.
     """
+    if len(faces) == 0:
+        return uv.copy()
+    v0_init, v1_init, v2_init = uv[faces[:, 0]], uv[faces[:, 1]], uv[faces[:, 2]]
+    areas_init = 0.5 * (
+        (v1_init[:, 0] - v0_init[:, 0]) * (v2_init[:, 1] - v0_init[:, 1])
+        - (v2_init[:, 0] - v0_init[:, 0]) * (v1_init[:, 1] - v0_init[:, 1])
+    )
+    ndet0 = areas_init / np.maximum(tri_areas, 1e-300)
+    effective_margin = 0.0 if local_only else max(0.0, float(min_det_margin))
+    # Local-only callers (warm start, Stage 1b) accept the result only when the
+    # displacement stays small, so they keep the minimal 1e-4 untangling target.
+    main_stop_det = 1e-4 if local_only else max(0.02, effective_margin)
+    if float(np.min(ndet0)) > max(1e-4, effective_margin):
+        return uv.copy()
+
     uv = uv.copy()
     n_v = len(uv)
     u_e = np.concatenate(
@@ -976,71 +1124,146 @@ def untangle_garanzha_all(
         (np.ones(len(u_e), dtype=np.int8), (u_e, v_e)), shape=(n_v, n_v)
     )
 
-    def _solve_subpatch(cur_uv: np.ndarray, in_f: np.ndarray) -> np.ndarray:
-        in_f_idx = np.flatnonzero(in_f)
-        out_touch = np.zeros(n_v, dtype=bool)
-        if not np.all(in_f):
-            out_touch[faces[~in_f].ravel()] = True
+    # Regularize ultra-tiny 3D defect triangles (< 0.1% of mean area) with equilateral
+    # frames so neighbors cannot crush them during barrier untangling.
+    mean_a_global = float(np.mean(tri_areas))
+    micro_mask = tri_areas < (1e-3 * mean_a_global)
+    if np.any(micro_mask):
+        u_areas = np.maximum(tri_areas, 1e-3 * mean_a_global)
+        u_m00, u_m01, u_m11 = m00.copy(), m01.copy(), m11.copy()
+        side = np.sqrt((4.0 / np.sqrt(3.0)) * u_areas[micro_mask])
+        u_m00[micro_mask] = 1.0 / side
+        u_m01[micro_mask] = -1.0 / (np.sqrt(3.0) * side)
+        u_m11[micro_mask] = 2.0 / (np.sqrt(3.0) * side)
+    else:
+        u_areas, u_m00, u_m01, u_m11 = tri_areas, m00, m01, m11
+
+    # Number of faces incident to each vertex, used to find subpatch vertices that
+    # also touch faces outside the subpatch without scanning the whole mesh.
+    vf_count = np.bincount(faces.ravel(), minlength=n_v)
+
+    def _solve_subpatch(
+        cur_uv: np.ndarray,
+        in_f_idx: np.ndarray,
+        stop_det: float = 1e-4,
+        maxiter: int = 90,
+    ) -> np.ndarray:
+        if len(in_f_idx) == 0:
+            return cur_uv
         cf = faces[in_f_idx]
-        sv = np.unique(cf)
-        g2l = np.full(n_v, -1, dtype=np.int32)
-        g2l[sv] = np.arange(len(sv), dtype=np.int32)
-        sf = g2l[cf].astype(np.int64)
-        free_idx = np.flatnonzero(~out_touch[sv]).astype(np.int64)
+        sv, sf_flat = np.unique(cf, return_inverse=True)
+        sf = sf_flat.reshape(cf.shape).astype(np.int64)
+        # A vertex is pinned when some incident face lies outside the subpatch.
+        in_count = np.bincount(sf_flat.ravel(), minlength=len(sv))
+        out_touch_sv = vf_count[sv] > in_count
+        free_idx = np.flatnonzero(~out_touch_sv).astype(np.int64)
         if len(free_idx) == len(sv) and len(free_idx) > 1:
             # Whole mesh selected on small synthetic meshes: pin 1 vertex for translation.
             free_idx = free_idx[1:]
         if len(free_idx) == 0:
             return cur_uv
 
-        sm00, sm01, sm11, sareas = (
-            m00[in_f_idx],
-            m01[in_f_idx],
-            m11[in_f_idx],
-            tri_areas[in_f_idx],
-        )
+        sm00, sm01, sm11 = u_m00[in_f_idx], u_m01[in_f_idx], u_m11[in_f_idx]
+        sareas = u_areas[in_f_idx]
+        true_sareas = tri_areas[in_f_idx]
         # Rescale coordinates and inverse frames by l_sub so L-BFGS-B is strictly scale-invariant.
         l_sub = float(np.sqrt(max(float(np.mean(sareas)), 1e-300)))
         uv_sub = cur_uv[sv] / l_sub
         sm00_nd = sm00 * l_sub
         sm01_nd = sm01 * l_sub
         sm11_nd = sm11 * l_sub
-        sareas_nd = sareas / (l_sub * l_sub)
+        sareas_nd = np.maximum(sareas / (l_sub * l_sub), 0.1)
+        true_sareas_nd = np.maximum(true_sareas / (l_sub * l_sub), 1e-300)
 
+        def _eval_min_det(u_s: np.ndarray) -> float:
+            sv0, sv1, sv2 = u_s[sf[:, 0]], u_s[sf[:, 1]], u_s[sf[:, 2]]
+            return float(
+                np.min(
+                    0.5
+                    * (
+                        (sv1[:, 0] - sv0[:, 0]) * (sv2[:, 1] - sv0[:, 1])
+                        - (sv2[:, 0] - sv0[:, 0]) * (sv1[:, 1] - sv0[:, 1])
+                    )
+                    / true_sareas_nd
+                )
+            )
+
+        d_min_init = _eval_min_det(uv_sub)
         x = uv_sub[free_idx].ravel().copy()
-        for round_k in range(8):
+        best_x = x.copy()
+        best_d = d_min_init
+
+        for round_k in range(10):
             uv_sub[free_idx, 0] = x[0::2]
             uv_sub[free_idx, 1] = x[1::2]
-            sv0, sv1, sv2 = uv_sub[sf[:, 0]], uv_sub[sf[:, 1]], uv_sub[sf[:, 2]]
-            s_det = (
-                0.5
-                * (
-                    (sv1[:, 0] - sv0[:, 0]) * (sv2[:, 1] - sv0[:, 1])
-                    - (sv2[:, 0] - sv0[:, 0]) * (sv1[:, 1] - sv0[:, 1])
-                )
-            ) / np.maximum(sareas_nd, 1e-300)
-            d_min = float(np.min(s_det))
-            if d_min > 1e-4 and round_k >= 1:
+            d_min = _eval_min_det(uv_sub)
+            if d_min > best_d:
+                best_d = d_min
+                best_x = x.copy()
+            if d_min > stop_det and round_k >= 1:
                 break
             if d_min <= 0.0:
-                eps = max(1e-4, float(np.sqrt(1e-6 + 0.04 * (min(0.0, d_min) ** 2))))
+                eps = max(1e-11, float(np.sqrt(1e-16 + 0.04 * (d_min * d_min))))
             else:
-                eps = max(1e-5, 0.2 * d_min)
+                eps = max(1e-8, 0.2 * d_min)
             if round_k >= 3:
-                # Force strict entry into Theorem 3 regime eps in (0, 1) with monotone decay.
-                eps = min(eps, 0.45 * (0.35 ** (round_k - 3)))
+                # Enter Theorem 3 regime eps in (0, 1) with monotone decay down to ~3e-5.
+                eps = min(eps, 0.45 * (0.20 ** (round_k - 3)))
             res = opt.minimize(
                 garanzha_subpatch_fg,
                 x,
                 args=(free_idx, uv_sub, sf, sm00_nd, sm01_nd, sm11_nd, sareas_nd, eps),
                 method="L-BFGS-B",
                 jac=True,
-                options={"maxiter": 60, "ftol": 1e-12, "gtol": 1e-8},
+                options={"maxiter": maxiter, "ftol": 1e-12, "gtol": 1e-8},
             )
             x = res.x
+
         uv_sub[free_idx, 0] = x[0::2]
         uv_sub[free_idx, 1] = x[1::2]
+        d_final = _eval_min_det(uv_sub)
+        if best_d > d_final:
+            uv_sub[free_idx, 0] = best_x[0::2]
+            uv_sub[free_idx, 1] = best_x[1::2]
+            d_final = best_d
+
+        if d_min_init > 0.0 and d_final <= d_min_init:
+            return cur_uv
+        cur_uv = cur_uv.copy()
         cur_uv[sv] = uv_sub * l_sub
+        return cur_uv
+
+    def _solve_components(
+        cur_uv: np.ndarray,
+        seed_faces: np.ndarray,
+        ring_r: int,
+        stop_det: float,
+        maxiter: int,
+    ) -> np.ndarray:
+        mask_v = np.zeros(n_v, dtype=bool)
+        mask_v[faces[seed_faces].ravel()] = True
+        for _ in range(ring_r):
+            mask_v = mask_v | (v_adj.dot(mask_v.astype(np.int32)) > 0)
+        sel_v = np.flatnonzero(mask_v)
+        if len(sel_v) == 0:
+            return cur_uv
+        sub_adj = v_adj[sel_v][:, sel_v]
+        _, labels = csgraph.connected_components(sub_adj, directed=False)
+        # Faces with all three vertices selected belong to exactly one component,
+        # because their edges connect those vertices in ``sub_adj``.
+        in_sel = mask_v[faces[:, 0]] & mask_v[faces[:, 1]] & mask_v[faces[:, 2]]
+        sel_f = np.flatnonzero(in_sel)
+        if len(sel_f) == 0:
+            return cur_uv
+        v_label = np.full(n_v, -1, dtype=np.int64)
+        v_label[sel_v] = labels
+        f_label = v_label[faces[sel_f, 0]]
+        order = np.argsort(f_label, kind="stable")
+        sel_f = sel_f[order]
+        f_label = f_label[order]
+        bounds = np.flatnonzero(np.diff(f_label)) + 1
+        for comp_f in np.split(sel_f, bounds):
+            cur_uv = _solve_subpatch(cur_uv, comp_f, stop_det=stop_det, maxiter=maxiter)
         return cur_uv
 
     for p_idx in range(max_passes):
@@ -1049,19 +1272,45 @@ def untangle_garanzha_all(
             (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
             - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
         )
-        bad_f = np.flatnonzero(areas / np.maximum(tri_areas, 1e-300) <= 1e-6)
+        bad_f = np.flatnonzero(areas / np.maximum(tri_areas, 1e-300) <= 1e-4)
         if len(bad_f) == 0:
             break
-        ring_r = 5 + 4 * p_idx
-        mask_v = np.zeros(n_v, dtype=bool)
-        mask_v[faces[bad_f].ravel()] = True
-        for _ in range(ring_r):
-            mask_v = mask_v | (v_adj.dot(mask_v.astype(np.int32)) > 0)
-        in_f = mask_v[faces[:, 0]] & mask_v[faces[:, 1]] & mask_v[faces[:, 2]]
-        uv = _solve_subpatch(uv, in_f)
+        ring_r = 5 + 5 * p_idx
+        uv = _solve_components(
+            uv,
+            bad_f,
+            ring_r=ring_r,
+            stop_det=main_stop_det,
+            maxiter=90,
+        )
+
+    if (
+        effective_margin > 0.0
+        and _min_normalized_det(uv, faces, tri_areas) > min_det_tol
+    ):
+        for m_pass in range(2):
+            v0, v1, v2 = uv[faces[:, 0]], uv[faces[:, 1]], uv[faces[:, 2]]
+            areas = 0.5 * (
+                (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+                - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1])
+            )
+            sliver_f = np.flatnonzero(
+                areas / np.maximum(tri_areas, 1e-300) < effective_margin
+            )
+            if len(sliver_f) == 0:
+                break
+            uv = _solve_components(
+                uv,
+                sliver_f,
+                ring_r=5 + 4 * m_pass,
+                stop_det=max(0.06, 1.8 * effective_margin),
+                maxiter=60,
+            )
 
     if not local_only and _min_normalized_det(uv, faces, tri_areas) <= min_det_tol:
-        uv_full = _solve_subpatch(uv.copy(), np.ones(len(faces), dtype=bool))
+        uv_full = _solve_subpatch(
+            uv.copy(), np.arange(len(faces)), stop_det=0.01, maxiter=100
+        )
         if _min_normalized_det(uv_full, faces, tri_areas) > min_det_tol:
             return uv_full
         if (
@@ -1397,6 +1646,8 @@ def _run_sobolev_lbfgs(
     history: Optional[list[dict]] = None,
     stage_name: str = "stage3",
     t0_wall: Optional[float] = None,
+    enable_local_step_smoothing: bool = False,
+    stats_out: Optional[dict] = None,
 ) -> tuple[np.ndarray, float]:
     """Run flip-free Sobolev-preconditioned L-BFGS with steepest reset & Armijo."""
     if should_cancel is not None and should_cancel():
@@ -1404,8 +1655,55 @@ def _run_sobolev_lbfgs(
     z0 = np.zeros((0, 2), dtype=np.float64)
     area_scale = max(float(orig_area), 1e-300)
     eps_area = 1e-16 * area_scale
+    alphas_taken: list[float] = []
+    flip_capped_iters = 0
+    local_smoothed_iters = 0
+    converged_tol = False
+    # Why the loop ended: "max_iters", "gtol", "ftol", "line_search" or "no_descent".
+    exit_reason = "max_iters"
+    # Flip-free step bound of the search that failed, when exit_reason is "line_search".
+    failed_a_flip = np.inf
+
+    def _populate_stats(*, nonfinite_abort: bool = False) -> None:
+        if stats_out is None:
+            return
+        step_sum = float(sum(alphas_taken))
+        median_step = float(np.median(alphas_taken)) if alphas_taken else 0.0
+        small_steps = len(alphas_taken) == 0 or (step_sum < 1.0 and median_step < 1e-2)
+        # A stall means the flip-free bound kept the steps small. A line search that
+        # fails with a loose bound, or a non-descent exit, means the energy is already
+        # at a numerical minimum, which is convergence rather than a stall.
+        cap_binding = (exit_reason == "line_search" and failed_a_flip < 1e-2) or (
+            len(alphas_taken) > 0 and 2 * flip_capped_iters >= len(alphas_taken)
+        )
+        stalled = bool(
+            nonfinite_abort
+            or (
+                n_iters >= 10
+                and not converged_tol
+                and exit_reason in ("max_iters", "line_search")
+                and small_steps
+                and cap_binding
+            )
+        )
+        stats_out.clear()
+        stats_out.update(
+            {
+                "iters_run": len(alphas_taken),
+                "step_sum": step_sum,
+                "median_step": median_step,
+                "flip_capped_iters": int(flip_capped_iters),
+                "local_smoothed_iters": int(local_smoothed_iters),
+                "converged_tol": bool(converged_tol),
+                "exit_reason": "nonfinite" if nonfinite_abort else exit_reason,
+                "nonfinite_abort": bool(nonfinite_abort),
+                "stalled": stalled,
+            }
+        )
+
     f_val, grad, terms = fg_fn(uv, True)
     if not np.isfinite(f_val):
+        _populate_stats(nonfinite_abort=True)
         return uv, float(f_val)
 
     s_list: list[np.ndarray] = []
@@ -1413,6 +1711,9 @@ def _run_sobolev_lbfgs(
     rho_list: list[float] = []
     gamma_bb = 1.0
     small_f_streak = 0
+    cap_streak = 0
+    indptr_nb: Optional[np.ndarray] = None
+    indices_nb: Optional[np.ndarray] = None
 
     if history is not None:
         grad_rms0 = float(np.sqrt(np.sum(grad * grad) / area_scale))
@@ -1433,6 +1734,7 @@ def _run_sobolev_lbfgs(
                 "alpha_flip": 0.0,
                 "gamma_bb": float(gamma_bb),
                 "reset_used": False,
+                "local_smoothed": False,
                 "min_det_j": _min_normalized_det(uv, faces, tri_areas),
             }
         )
@@ -1443,6 +1745,8 @@ def _run_sobolev_lbfgs(
             raise RigaCancelledError()
         grad_rms = float(np.sqrt(np.sum(grad * grad) / area_scale))
         if gtol > 0.0 and grad_rms < gtol:
+            converged_tol = True
+            exit_reason = "gtol"
             break
 
         q = grad.copy()
@@ -1461,6 +1765,7 @@ def _run_sobolev_lbfgs(
             z += (a_i - b_i) * s_i
 
         p = -z
+        p -= p.mean(axis=0, keepdims=True)
         gtp = float(np.sum(grad * p))
         reset_used = False
         if gtp >= 0.0:
@@ -1470,24 +1775,89 @@ def _run_sobolev_lbfgs(
             rho_list.clear()
             gamma_bb = 1.0
             p = -igl.min_quad_with_fixed_solve(mq_s, -grad, z0, z0)
+            p -= p.mean(axis=0, keepdims=True)
             gtp = float(np.sum(grad * p))
             if gtp >= 0.0:
+                exit_reason = "no_descent"
                 break
 
         def _armijo_search(search_dir: np.ndarray, dir_deriv: float):
-            af = max_flipfree_step(uv, search_dir, faces)
-            al = min(1.0, 0.92 * af)
+            nonlocal indptr_nb, indices_nb
+            af_raw = max_flipfree_step(uv, search_dir, faces)
+            al_raw = min(1.0, 0.92 * af_raw)
+
+            if (
+                enable_local_step_smoothing
+                and len(faces) > 1
+                and al_raw < 0.05
+                and (cap_streak >= 1 or af_raw < 1e-4)
+            ):
+                if indptr_nb is None:
+                    q_csr = q_prec.tocsr()
+                    q_nodiag = (q_csr - sp.diags(q_csr.diagonal())).tocsr()
+                    q_nodiag.eliminate_zeros()
+                    indptr_nb = q_nodiag.indptr.astype(np.int32)
+                    indices_nb = q_nodiag.indices.astype(np.int32)
+                s_centered = search_dir - search_dir.mean(axis=0, keepdims=True)
+                af_f = per_face_flipfree_steps(uv, s_centered, faces)
+                kth_bulk = max(1, min(len(faces) - 1, len(faces) // 1000))
+                af_bulk = float(np.partition(af_f, kth_bulk)[kth_bulk])
+                al_bulk = min(1.0, 0.90 * af_bulk)
+                if al_bulk > 4.0 * max(al_raw, 1e-30):
+                    seed_f = np.flatnonzero(af_f < (1.25 * al_bulk)).astype(np.int32)
+                    if 0 < len(seed_f) < max(50, len(faces) // 20):
+                        cur_dir = (al_bulk * s_centered).copy()
+                        sparse_local_velocity_smooth(
+                            uv,
+                            cur_dir,
+                            faces,
+                            seed_f,
+                            indptr_nb,
+                            indices_nb,
+                            expand_rings=5,
+                            max_sweeps=10,
+                            n_jacobi=3,
+                            omega=0.75,
+                        )
+                        af_loc = max_flipfree_step(uv, cur_dir, faces)
+                        gtp_loc = float(np.sum(grad * cur_dir))
+                        al_loc = min(1.0, 0.90 * af_loc)
+                        if gtp_loc < 0.0 and (al_loc * gtp_loc) < (al_raw * dir_deriv):
+                            al = al_loc
+                            for _ in range(8):
+                                if al <= 0.0:
+                                    break
+                                cand = uv + al * cur_dir
+                                cf, _, cterms = fg_fn(cand, False)
+                                if (
+                                    np.isfinite(cf)
+                                    and cf <= f_val + 1e-4 * al * gtp_loc
+                                ):
+                                    return (
+                                        True,
+                                        cand,
+                                        cf,
+                                        cterms,
+                                        al * al_bulk,
+                                        af_raw,
+                                        True,
+                                    )
+                                al *= 0.5
+
+            al = al_raw
             for _ in range(20):
                 if al <= 0.0:
                     break
                 cand = uv + al * search_dir
                 cf, _, cterms = fg_fn(cand, False)
                 if np.isfinite(cf) and cf <= f_val + 1e-4 * al * dir_deriv:
-                    return True, cand, cf, cterms, al, af
+                    return True, cand, cf, cterms, al, af_raw, False
                 al *= 0.5
-            return False, uv, f_val, terms, al, af
+            return False, uv, f_val, terms, al, af_raw, False
 
-        accepted, uv_try, f_try, terms_try, alpha, a_flip = _armijo_search(p, gtp)
+        accepted, uv_try, f_try, terms_try, alpha, a_flip, used_local = _armijo_search(
+            p, gtp
+        )
         if not accepted and (len(s_list) > 0 or gamma_bb != 1.0):
             reset_used = True
             s_list.clear()
@@ -1495,14 +1865,27 @@ def _run_sobolev_lbfgs(
             rho_list.clear()
             gamma_bb = 1.0
             p = -igl.min_quad_with_fixed_solve(mq_s, -grad, z0, z0)
+            p -= p.mean(axis=0, keepdims=True)
             gtp = float(np.sum(grad * p))
             if gtp < 0.0:
-                accepted, uv_try, f_try, terms_try, alpha, a_flip = _armijo_search(
-                    p, gtp
+                accepted, uv_try, f_try, terms_try, alpha, a_flip, used_local = (
+                    _armijo_search(p, gtp)
                 )
 
         if not accepted:
+            exit_reason = "line_search"
+            failed_a_flip = float(a_flip)
             break
+
+        alphas_taken.append(float(alpha))
+        if a_flip < 0.1 and alpha >= 0.85 * a_flip:
+            flip_capped_iters += 1
+        if used_local:
+            local_smoothed_iters += 1
+        if not used_local and a_flip < 0.06 and alpha >= 0.90 * a_flip:
+            cap_streak += 1
+        else:
+            cap_streak = 0
 
         _, grad_new, terms_try = fg_fn(uv_try, True)
         s_vec = uv_try - uv
@@ -1546,6 +1929,7 @@ def _run_sobolev_lbfgs(
                     "alpha_flip": float(a_flip),
                     "gamma_bb": float(gamma_bb),
                     "reset_used": reset_used,
+                    "local_smoothed": bool(used_local),
                     "min_det_j": _min_normalized_det(uv, faces, tri_areas),
                 }
             )
@@ -1580,8 +1964,11 @@ def _run_sobolev_lbfgs(
                 )
 
         if small_f_streak >= 2:
+            converged_tol = True
+            exit_reason = "ftol"
             break
 
+    _populate_stats(nonfinite_abort=False)
     return uv, float(f_val)
 
 
@@ -1621,7 +2008,15 @@ def warmup_riga_numba() -> None:
     )
     flattener = RigaFlattener(cfg)
     flattener.load_arrays(v3d, faces)
-    flattener.run()
+    uv_w = flattener.run()
+    # Warm up Stage 3 local-step smoothing kernels on the 4-vertex disk mesh
+    step_w = np.ones_like(uv_w) * 0.05
+    _ = per_face_flipfree_steps(uv_w, step_w, faces)
+    ip_w = np.array([0, 3, 6, 9, 12], dtype=np.int32)
+    ix_w = np.array([1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2], dtype=np.int32)
+    sparse_local_velocity_smooth(
+        uv_w, step_w, faces, np.array([0], dtype=np.int32), ip_w, ix_w
+    )
 
 
 # =============================================================================
@@ -1653,6 +2048,8 @@ class RigaFlattener:
         self.last_flipped_init: Optional[int] = None
         self.last_flipped_final: Optional[int] = None
         self.used_warm_start: bool = False
+        self.last_stage3_stats: dict = {}
+        self.last_stage3_stalled: bool = False
 
     def load_arrays(
         self,
@@ -1815,6 +2212,8 @@ class RigaFlattener:
         self.last_flipped_init = None
         self.last_flipped_final = None
         self.used_warm_start = False
+        self.last_stage3_stats = {}
+        self.last_stage3_stalled = False
         history = self.history if cfg.record_history else None
 
         if should_cancel is not None and should_cancel():
@@ -2038,8 +2437,16 @@ class RigaFlattener:
                     m11,
                     tri_areas,
                     max_passes=cfg.untangle_max_passes,
+                    min_det_margin=float(cfg.untangle_min_det_margin),
                 )
                 if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
+                    msg = (
+                        "RIGA Stage 2 untangling could not eliminate all degeneracies; "
+                        "falling back to positive-cotangent Tutte initialization."
+                    )
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    if cfg.verbose:
+                        print(f"  WARNING: {msg}")
                     uv = _tutte_init_positive_cot(
                         v3d,
                         faces,
@@ -2048,6 +2455,18 @@ class RigaFlattener:
                         orig_area,
                         ref_verts=ref_verts if cfg.align_orientation else None,
                     )
+                    if _min_normalized_det(uv, faces, tri_areas) <= 1e-9:
+                        uv = untangle_garanzha_all(
+                            uv,
+                            faces,
+                            m00,
+                            m01,
+                            m11,
+                            tri_areas,
+                            max_passes=3,
+                            local_only=True,
+                            min_det_margin=0.0,
+                        )
                 flips_post_untangle = count_flipped_triangles_np(uv, faces)
                 if history is not None:
                     history.append(
@@ -2131,9 +2550,29 @@ class RigaFlattener:
                     tri_areas,
                     max_passes=cfg.untangle_max_passes,
                     uv_fallback=uv_tutte,
+                    min_det_margin=float(cfg.untangle_min_det_margin),
                 )
                 if _min_normalized_det(uv, faces, tri_areas) <= 1e-12:
+                    msg = (
+                        "RIGA direct-path untangling could not eliminate all degeneracies; "
+                        "falling back to positive-cotangent Tutte initialization."
+                    )
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    if cfg.verbose:
+                        print(f"  WARNING: {msg}")
                     uv = uv_tutte.copy()
+                    if _min_normalized_det(uv, faces, tri_areas) <= 1e-9:
+                        uv = untangle_garanzha_all(
+                            uv,
+                            faces,
+                            m00,
+                            m01,
+                            m11,
+                            tri_areas,
+                            max_passes=3,
+                            local_only=True,
+                            min_det_margin=0.0,
+                        )
                 flips_post_untangle = count_flipped_triangles_np(uv, faces)
                 if snapshot_callback is not None:
                     cb_unt = _wrap_callback(snapshot_callback, "untangle")
@@ -2167,6 +2606,7 @@ class RigaFlattener:
         )
         if ok_s is False:
             raise RuntimeError("Stage 3 Sobolev preconditioner factorization failed.")
+        s3_stats: dict = {}
         uv, e_s3 = _run_sobolev_lbfgs(
             uv,
             mq_s,
@@ -2203,7 +2643,23 @@ class RigaFlattener:
             history=history,
             stage_name="stage3",
             t0_wall=t_start,
+            enable_local_step_smoothing=bool(cfg.stage3_local_step_smoothing),
+            stats_out=s3_stats,
         )
+        self.last_stage3_stats = s3_stats
+        self.last_stage3_stalled = bool(s3_stats.get("stalled", False))
+        if self.last_stage3_stalled:
+            warn_msg = (
+                "RIGA Stage 3 optimization stalled/skipped "
+                f"(nonfinite_abort={s3_stats.get('nonfinite_abort', False)}, "
+                f"step_sum={s3_stats.get('step_sum', 0.0):.3e}, "
+                f"median_step={s3_stats.get('median_step', 0.0):.3e}, "
+                f"flip_capped_iters={s3_stats.get('flip_capped_iters', 0)}/"
+                f"{s3_stats.get('iters_run', 0)})."
+            )
+            warnings.warn(warn_msg, RuntimeWarning, stacklevel=2)
+            if cfg.verbose:
+                print(f"  WARNING: {warn_msg}")
         if cfg.verbose:
             print(f"  Stage 3 (Untethered Sobolev Equiareal L-BFGS): E={e_s3:.4f}")
 

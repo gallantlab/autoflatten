@@ -124,12 +124,18 @@ class RigaBackend(FlattenBackend):
             if flattener.fiducial_vertices is not None
             else flattener.vertices
         )
+        s3_stats = flattener.last_stage3_stats
         return {
             "solver_metrics": {
                 "solver_distance_error": flattener.last_mean_pct_error,
                 "log_distance_error": flattener.last_mean_pct_error,
                 "flipped_init": flattener.last_flipped_init,
                 "distance_optimal_scale": flattener.last_optimal_scale,
+                "stage3_stalled": flattener.last_stage3_stalled,
+                "stage3_step_sum": s3_stats.get("step_sum"),
+                "stage3_median_step": s3_stats.get("median_step"),
+                "stage3_flip_capped_iters": s3_stats.get("flip_capped_iters"),
+                "stage3_local_smoothed_iters": s3_stats.get("local_smoothed_iters"),
             },
             "snapshot_mesh": (
                 verts_3d,
