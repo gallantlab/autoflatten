@@ -1,12 +1,12 @@
-"""Tests for autoflatten.config module."""
+"""Tests for autoflatten.project.config module."""
 
 from pathlib import Path
 
-from autoflatten import config
+from autoflatten.project import config
 
 
 class TestConfig:
-    """Tests for configuration module."""
+    """Tests for projection configuration module."""
 
     def test_here_is_path(self):
         """HERE should be a Path object."""

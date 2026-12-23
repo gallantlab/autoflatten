@@ -1,5 +1,5 @@
 """
-Tests for the utils module.
+Tests for JSON helpers in autoflatten.io.
 """
 
 import json
@@ -8,7 +8,7 @@ import tempfile
 
 import numpy as np
 
-from autoflatten.utils import load_json, save_json
+from autoflatten.io import load_json, save_json
 
 
 def test_load_json():

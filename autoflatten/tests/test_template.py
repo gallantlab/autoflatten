@@ -6,16 +6,14 @@ from unittest.mock import patch
 
 import networkx as nx
 import numpy as np
-import pytest
 
 # Import the module functions to test
-from autoflatten.template import (
+from autoflatten.project.template import (
     classify_cuts_anatomically,
     classify_vertices_by_degree,
     create_surface_graphs,
     find_connected_components,
     find_removed_vertices,
-    get_surface_data,
     identify_medial_wall_border,
     identify_surface_components,
     merge_small_components,
@@ -319,14 +317,14 @@ def test_classify_cuts_anatomically():
     assert result["medial3"] == 4
 
 
-@patch("autoflatten.template.get_surface_data")
-@patch("autoflatten.template.find_removed_vertices")
-@patch("autoflatten.template.create_surface_graphs")
-@patch("autoflatten.template.classify_vertices_by_degree")
-@patch("autoflatten.template.find_connected_components")
-@patch("autoflatten.template.identify_medial_wall_border")
-@patch("autoflatten.template.merge_small_components")
-@patch("autoflatten.template.classify_cuts_anatomically")
+@patch("autoflatten.project.template.get_surface_data")
+@patch("autoflatten.project.template.find_removed_vertices")
+@patch("autoflatten.project.template.create_surface_graphs")
+@patch("autoflatten.project.template.classify_vertices_by_degree")
+@patch("autoflatten.project.template.find_connected_components")
+@patch("autoflatten.project.template.identify_medial_wall_border")
+@patch("autoflatten.project.template.merge_small_components")
+@patch("autoflatten.project.template.classify_cuts_anatomically")
 def test_identify_surface_components_mocked(
     mock_classify_cuts,
     mock_merge_components,

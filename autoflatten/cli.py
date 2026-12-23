@@ -1,664 +1,361 @@
-#!/usr/bin/env python
-"""
-Automatic Surface Flattening Pipeline
+#!/usr/bin/env python3
+"""Command-line interface for autoflatten: Automatic Cortical Surface Flattening."""
 
-This script implements a pipeline for automatic flattening of cortical surfaces
-using medial wall and cut vertices from fsaverage mapped to a target subject.
-
-CLI Structure:
-    autoflatten /path/to/subject     - Full pipeline: project + flatten (default)
-    autoflatten project /path/to/subject  - Projection only: creates patch file
-    autoflatten flatten PATCH_FILE   - Flattening only: flattens existing patch
-    autoflatten plot-projection PATCH     - Visualize projection (3D surface with cuts)
-    autoflatten plot-flatmap FLAT_PATCH   - Visualize flattened surface
-"""
+from __future__ import annotations
 
 import argparse
 import os
-import random
 import re
-import shutil
-import subprocess
 import sys
-import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any
 
-import numpy as np
-
-from autoflatten.config import fsaverage_cut_template
-from autoflatten.core import (
-    ensure_continuous_cuts,
-    fill_holes_in_patch,
-    map_cuts_to_subject,
-    refine_cuts_with_geodesic,
+from autoflatten.backend import (
+    get_backend,
+    get_default_backend,
+    normalize_backend_name,
+    registered_backends,
 )
-from autoflatten.freesurfer import create_patch_file, load_surface
-from autoflatten.logging import restore_logging, setup_logging
-from autoflatten.utils import load_json
+from autoflatten.io import find_base_surface
+from autoflatten.project import ProjectionConfig, project_hemisphere
 from autoflatten.viz import plot_patch, plot_projection
 
 
-def _build_backend_kwargs(args, n_jobs=None, subject=None):
-    """Build kwargs dict for the selected flattening backend.
-
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Parsed CLI arguments.
-    n_jobs : int, optional
-        Number of parallel jobs (pyflatten). Defaults to args.n_cores.
-    subject : str, optional
-        Subject name (freesurfer backend only).
-
-    Returns
-    -------
-    dict
-        Keyword arguments for the backend.
-    """
-    if n_jobs is None:
-        n_jobs = args.n_cores
-
-    backend_kwargs = {}
-    if args.backend == "pyflatten":
-        backend_kwargs.update(
-            {
-                "k_ring": args.k_ring,
-                "n_neighbors_per_ring": args.n_neighbors,
-                "skip_phases": args.skip_phase,
-                "skip_spring_smoothing": args.skip_spring_smoothing,
-                "skip_neg_area": args.skip_neg_area,
-                "config_path": args.pyflatten_config,
-                "n_jobs": n_jobs,
-                "cache_distances": args.debug_save_distances,
-                "print_every": args.print_every,
-                "snapshot_path": args.save_snapshots,
-                "snapshot_every": args.snapshot_every,
-            }
-        )
-    elif args.backend == "freesurfer":
-        backend_kwargs.update(
-            {
-                "seed": args.seed
-                if args.seed is not None
-                else random.randint(0, 99999),
-                "threads": args.nthreads,
-                "distances": tuple(args.distances) if args.distances else (15, 80),
-                "n": args.n_iterations,
-                "dilate": args.dilate,
-                "passes": args.passes,
-                "tol": args.tol,
-                "debug": args.debug,
-            }
-        )
-        if subject is not None:
-            backend_kwargs["subject"] = subject
-    return backend_kwargs
+def _resolve_backend(backend_name: str | None = None):
+    """Instantiate the requested backend or fall back to the active default."""
+    if backend_name is not None:
+        return get_backend(backend_name)
+    return get_default_backend()
 
 
-def check_freesurfer_environment():
-    """
-    Check if FreeSurfer environment is properly set up.
-
-    Returns
-    -------
-    bool
-        True if FreeSurfer environment is properly set up, False otherwise
-    dict
-        Environment variables including FREESURFER_HOME and SUBJECTS_DIR
-    """
-    # Check if FREESURFER_HOME and SUBJECTS_DIR are set
-    freesurfer_home = os.environ.get("FREESURFER_HOME")
-    subjects_dir = os.environ.get("SUBJECTS_DIR")
-
-    env_vars = {"FREESURFER_HOME": freesurfer_home, "SUBJECTS_DIR": subjects_dir}
-
-    if not freesurfer_home:
-        print("Error: FREESURFER_HOME environment variable is not set.")
-        return False, env_vars
-
-    if not subjects_dir:
-        print("Error: SUBJECTS_DIR environment variable is not set.")
-        return False, env_vars
-
-    # Check if mri_label2label is available (needed for projection)
-    if shutil.which("mri_label2label") is None:
-        print("Error: mri_label2label not found in PATH.")
-        return False, env_vars
-
-    # Try to get FreeSurfer version to verify installation
-    try:
-        result = subprocess.run(
-            ["mri_info", "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if result.returncode == 0:
-            fs_version = result.stdout.strip()
-            print(f"FreeSurfer version: {fs_version}")
-
-            # Extract version number using regex
-            version_match = re.search(r"(\d+\.\d+(?:\.\d+)?)", fs_version)
-            if version_match:
-                from packaging.version import Version
-
-                version_number = version_match.group(1)
-                try:
-                    if Version(version_number) < Version("7.0"):
-                        raise ValueError(
-                            f"FreeSurfer version {version_number} is below 7.0. "
-                            "This tool requires FreeSurfer 7.0 or higher."
-                        )
-                except ValueError as e:
-                    print(f"Error: {str(e)}")
-                    return False, env_vars
+def _resolve_snapshot_path(
+    requested: str | None,
+    flat_path: str,
+    hemi: str | None = None,
+    multi_hemi: bool = False,
+) -> str | None:
+    """Resolve ``--save-snapshots`` into a concrete ``.npz`` output path."""
+    if requested is None:
+        return None
+    if requested == "AUTO":
+        if flat_path.endswith(".flat.patch.3d"):
+            stem = flat_path[: -len(".flat.patch.3d")]
+        elif flat_path.endswith(".patch.3d"):
+            stem = flat_path[: -len(".patch.3d")]
         else:
-            print(
-                "Warning: Could not determine FreeSurfer version, "
-                "but commands are available."
-            )
-    except FileNotFoundError:
-        print(
-            "Error: mri_info not found in PATH. "
-            "FreeSurfer may not be properly installed."
-        )
-        return False, env_vars
-
-    return True, env_vars
-
-
-def run_projection(
-    subject_dir,
-    hemi,
-    output_dir,
-    template_file=None,
-    overwrite=False,
-    refine_geodesic=True,
-    verbose=True,
-):
-    """
-    Run the projection phase to create a patch file.
-
-    Parameters
-    ----------
-    subject_dir : str
-        Path to the FreeSurfer subject directory
-    hemi : str
-        Hemisphere ('lh' or 'rh')
-    output_dir : str
-        Directory to save output files
-    template_file : str, optional
-        Path to the template file containing cut definitions
-    overwrite : bool
-        Whether to overwrite existing files
-    refine_geodesic : bool
-        Whether to refine cuts using geodesic shortest paths
-    verbose : bool
-        Whether to print progress messages
-
-    Returns
-    -------
-    str
-        Path to the created patch file
-    """
-    subject = Path(subject_dir).name
-    patch_file = os.path.join(output_dir, f"{hemi}.autoflatten.patch.3d")
-    log_base = os.path.join(output_dir, f"{hemi}.autoflatten.projection")
-
-    if os.path.exists(patch_file) and not overwrite:
-        if verbose:
-            print(
-                f"Patch file {patch_file} already exists, skipping (use --overwrite to force)"
-            )
-        return patch_file
-
-    # Setup logging - all print() output goes to both console and log file
-    # Log file will be created at log_base + ".log"
-    original_stdout, log_file = setup_logging(log_base, verbose=verbose)
-    start_time = time.time()
-
-    try:
-        # Header
-        print("Autoflatten Projection Log")
-        print("=" * 60)
-        print(f"Started: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print()
-        print(f"Subject: {subject}")
-        print(f"Hemisphere: {hemi}")
-        print(f"Subject directory: {subject_dir}")
-        print(f"Output directory: {output_dir}")
-
-        # Get cuts template
-        print("\nTemplate Loading")
-        print("-" * 16)
-        if template_file is None:
-            template_file = fsaverage_cut_template
-        print(f"Template file: {template_file}")
-        template_data = load_json(template_file)
-
-        vertex_dict = {}
-        prefix = f"{hemi}_"
-        for key, value in template_data.items():
-            if key.startswith(prefix):
-                new_key = key[len(prefix) :]
-                vertex_dict[new_key] = np.array(value)
-                print(f"  {new_key}: {len(value)} vertices")
-
-        # Map cuts to target subject
-        print("\nCut Mapping (mri_label2label)")
-        print("-" * 29)
-        step_start = time.time()
-        vertex_dict_mapped = map_cuts_to_subject(vertex_dict, subject, hemi)
-        step_elapsed = time.time() - step_start
-        print(f"Mapping completed in {step_elapsed:.2f}s")
-        for key, vertices in vertex_dict_mapped.items():
-            orig_count = len(vertex_dict.get(key, []))
-            mapped_count = len(vertices)
-            print(f"  {key}: {orig_count} -> {mapped_count} vertices")
-
-        # Ensure cuts are continuous
-        print("\nContinuity Fixing")
-        print("-" * 17)
-        step_start = time.time()
-        vertex_dict_fixed = ensure_continuous_cuts(
-            vertex_dict_mapped.copy(), subject, hemi
-        )
-        step_elapsed = time.time() - step_start
-        print(f"Continuity fixing completed in {step_elapsed:.2f}s")
-        for key, vertices in vertex_dict_fixed.items():
-            pre_count = len(vertex_dict_mapped.get(key, []))
-            post_count = len(vertices)
-            if post_count != pre_count:
-                print(
-                    f"  {key}: {pre_count} -> {post_count} vertices "
-                    f"(added {post_count - pre_count})"
-                )
-            else:
-                print(f"  {key}: {post_count} vertices (no changes)")
-
-        # Optionally refine with geodesic paths
-        if refine_geodesic:
-            print("\nGeodesic Refinement")
-            print("-" * 19)
-            step_start = time.time()
-            vertex_dict_refined = refine_cuts_with_geodesic(
-                vertex_dict_fixed,
-                subject,
-                hemi,
-                medial_wall_vertices=vertex_dict_fixed.get("mwall"),
-            )
-            step_elapsed = time.time() - step_start
-            print(f"Geodesic refinement completed in {step_elapsed:.2f}s")
-            for key, vertices in vertex_dict_refined.items():
-                pre_count = len(vertex_dict_fixed.get(key, []))
-                post_count = len(vertices)
-                if post_count != pre_count:
-                    print(f"  {key}: {pre_count} -> {post_count} vertices")
-                else:
-                    print(f"  {key}: {post_count} vertices (unchanged)")
-            vertex_dict_fixed = vertex_dict_refined
-        else:
-            print("\nGeodesic Refinement")
-            print("-" * 19)
-            print("Skipped (--no-refine-geodesic)")
-
-        # Get subject surface data
-        print("\nPatch Creation")
-        print("-" * 14)
-        pts, polys = load_surface(subject, "inflated", hemi)
-        print(f"Surface loaded: {len(pts)} vertices, {len(polys)} faces")
-
-        # Fill holes in patch (detect and exclude hole boundary vertices)
-        print("\nHole Filling")
-        print("-" * 12)
-        step_start = time.time()
-        excluded_vertices = set()
-        for vertices in vertex_dict_fixed.values():
-            excluded_vertices.update(int(v) for v in vertices)
-
-        hole_vertices = fill_holes_in_patch(polys, excluded_vertices)
-        step_elapsed = time.time() - step_start
-        if hole_vertices:
-            print(f"Filled {len(hole_vertices)} hole boundary vertices")
-            vertex_dict_fixed["_hole_fill"] = np.array(list(hole_vertices))
-        else:
-            print("No holes detected")
-        print(f"Hole filling completed in {step_elapsed:.2f}s")
-
-        # Create patch file
-        print("\nPatch File Creation")
-        print("-" * 19)
-        step_start = time.time()
-        patch_file, patch_vertices = create_patch_file(
-            patch_file, pts, polys, vertex_dict_fixed
-        )
-        step_elapsed = time.time() - step_start
-
-        # Log patch statistics
-        total_excluded = sum(len(v) for v in vertex_dict_fixed.values())
-        n_patch_vertices = len(patch_vertices)
-        print(f"Patch creation completed in {step_elapsed:.2f}s")
-        print(f"  Total surface vertices: {len(pts)}")
-        print(f"  Excluded vertices (cuts + medial wall): {total_excluded}")
-        print(f"  Patch vertices: {n_patch_vertices}")
-        print(f"  Output file: {patch_file}")
-
-        # Generate projection plot
-        print("\nGenerating Projection Plot")
-        print("-" * 26)
-        plot_output = os.path.join(output_dir, f"{hemi}.autoflatten.patch.png")
-        try:
-            plot_projection(
-                patch_path=patch_file,
-                subject_dir=subject_dir,
-                output_path=plot_output,
-                overwrite=overwrite,
-            )
-        except (ValueError, FileNotFoundError, OSError) as e:
-            print(f"Warning: Failed to generate projection plot: {e}")
-            traceback.print_exc()
-            print("Continuing without projection plot...")
-        except Exception:
-            print("Unexpected error while generating projection plot:")
-            traceback.print_exc()
-            raise
-
-        print("\nRESULT")
-        print("-" * 6)
-        print(f"Patch file created: {patch_file}")
-        if os.path.exists(plot_output):
-            print(f"Projection plot: {plot_output}")
-        print(f"Log file: {log_base}.log")
-
-        # Footer
-        elapsed = time.time() - start_time
-        print()
-        print("=" * 60)
-        print(f"Total time: {elapsed:.2f} seconds")
-        print(f"Finished: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-
-    finally:
-        restore_logging(original_stdout, log_file)
-
-    return patch_file
-
-
-def run_flatten_backend(
-    patch_path,
-    surface_path,
-    output_path,
-    backend_name=None,
-    verbose=True,
-    **backend_kwargs,
-):
-    """
-    Run flattening using the specified backend.
-
-    Parameters
-    ----------
-    patch_path : str
-        Path to the input patch file
-    surface_path : str
-        Path to the base surface file
-    output_path : str
-        Path for the output flat patch file
-    backend_name : str, optional
-        Backend name ('pyflatten' or 'freesurfer'). If None, uses default.
-    verbose : bool
-        Whether to print progress messages
-    **backend_kwargs
-        Additional arguments passed to the backend
-
-    Returns
-    -------
-    str
-        Path to the output flat patch file
-    """
-    from autoflatten.backends import get_backend, get_default_backend
-
-    if backend_name:
-        backend = get_backend(backend_name)
-    else:
-        backend = get_default_backend()
-
-    if verbose:
-        print(f"Using {backend.name} backend for flattening")
-
-    return backend.flatten(
-        patch_path=patch_path,
-        surface_path=surface_path,
-        output_path=output_path,
-        verbose=verbose,
-        **backend_kwargs,
-    )
+            stem = flat_path
+        return f"{stem}.snapshots.npz"
+    if multi_hemi and hemi is not None:
+        p = Path(requested)
+        return str(p.with_name(f"{hemi}.{p.name}"))
+    return os.path.abspath(requested)
 
 
 def process_hemisphere(
-    subject_dir,
-    hemi,
-    output_dir,
-    template_file=None,
-    run_flatten=True,
-    overwrite=False,
-    refine_geodesic=True,
-    backend=None,
-    verbose=True,
-    run_plot=True,
-    base_surface=None,
-    **backend_kwargs,
-):
+    subject_dir: str,
+    hemi: str,
+    output_dir: str,
+    *,
+    template_file: str | None = None,
+    refine_geodesic: bool = False,
+    run_flatten: bool = True,
+    backend_name: str | None = None,
+    preset: str = "default",
+    backend_config: str | None = None,
+    backend_overrides: list[str] | None = None,
+    n_jobs: int | None = None,
+    overwrite: bool = False,
+    save_metrics: bool = True,
+    snapshot_path: str | None = None,
+    snapshot_every: int | None = None,
+    multi_hemi: bool = False,
+) -> dict[str, Any]:
+    """Run projection (and optionally flattening) for a single hemisphere.
+
+    Kept as a top-level function so :class:`ProcessPoolExecutor` can pickle it.
     """
-    Process a single hemisphere through the full pipeline.
+    subject_dir_abs = os.path.abspath(subject_dir)
+    subject = Path(subject_dir_abs).name
+    out_dir_abs = os.path.abspath(output_dir)
+    os.makedirs(out_dir_abs, exist_ok=True)
 
-    Parameters
-    ----------
-    subject_dir : str
-        Path to the FreeSurfer subject directory
-    hemi : str
-        Hemisphere ('lh' or 'rh')
-    output_dir : str
-        Directory to save output files
-    template_file : str, optional
-        Path to template file
-    run_flatten : bool
-        Whether to run flattening after projection
-    overwrite : bool
-        Whether to overwrite existing files
-    refine_geodesic : bool
-        Whether to refine cuts with geodesic paths
-    backend : str, optional
-        Backend name for flattening
-    verbose : bool
-        Print progress messages
-    run_plot : bool
-        Whether to generate PNG plot after flattening
-    base_surface : str, optional
-        Path to base surface file for flattening. If None, auto-detects
-        {hemi}.fiducial or {hemi}.smoothwm in the subject's surf/ directory.
-    **backend_kwargs
-        Additional arguments for the backend
+    flatten_result_overwrite = overwrite if overwrite is None else bool(overwrite)
+    proj_overwrite = bool(overwrite) if overwrite is not None else False
 
-    Returns
-    -------
-    dict
-        Results including patch_file, flat_file, and plot_file paths
-    """
-    subject = Path(subject_dir).name
-    if verbose:
-        print(f"\nProcessing {hemi} hemisphere for subject {subject}")
-    start_time = time.time()
-
-    result = {
-        "subject": subject,
-        "hemi": hemi,
-    }
-
-    # Run projection
-    patch_file = run_projection(
-        subject_dir=subject_dir,
-        hemi=hemi,
-        output_dir=output_dir,
+    proj_cfg = ProjectionConfig(
         template_file=template_file,
-        overwrite=overwrite,
         refine_geodesic=refine_geodesic,
-        verbose=verbose,
+        overwrite=proj_overwrite,
+        verbose=True,
     )
-    result["patch_file"] = patch_file
+    proj_result = project_hemisphere(
+        subject_dir_abs,
+        hemi,
+        output_dir=out_dir_abs,
+        config=proj_cfg,
+    )
+    patch_file = proj_result.patch_path
 
-    # Run flattening if requested
-    if run_flatten:
-        # Determine surface path
-        if base_surface:
-            surface_path = base_surface
-            if not os.path.exists(surface_path):
-                raise FileNotFoundError(
-                    f"Base surface not found: {surface_path}\n"
-                    "Please provide a valid path with --base-surface."
-                )
+    if not run_flatten:
+        return {
+            "hemi": hemi,
+            "patch_path": patch_file,
+            "flat_path": None,
+            "base_surface_path": find_base_surface(patch_file),
+            "backend": "projection",
+            "backend_params": None,
+            "elapsed_time": proj_result.elapsed_seconds,
+        }
+
+    surf_dir = os.path.join(subject_dir_abs, "surf")
+    base_surface = find_base_surface(patch_file)
+    if base_surface is None:
+        fiducial_path = os.path.join(surf_dir, f"{hemi}.fiducial")
+        smoothwm_path = os.path.join(surf_dir, f"{hemi}.smoothwm")
+        if os.path.exists(fiducial_path):
+            base_surface = fiducial_path
+        elif os.path.exists(smoothwm_path):
+            base_surface = smoothwm_path
         else:
-            surf_dir = os.path.join(subject_dir, "surf")
-            surface_path = os.path.join(surf_dir, f"{hemi}.fiducial")
-            if not os.path.exists(surface_path):
-                surface_path = os.path.join(surf_dir, f"{hemi}.smoothwm")
-            if not os.path.exists(surface_path):
-                raise FileNotFoundError(
-                    f"Base surface not found. Looked for:\n"
-                    f"  - {os.path.join(surf_dir, f'{hemi}.fiducial')}\n"
-                    f"  - {os.path.join(surf_dir, f'{hemi}.smoothwm')}\n"
-                    "Please provide a valid path with --base-surface."
-                )
-
-        # Determine output path
-        flat_file = os.path.join(output_dir, f"{hemi}.autoflatten.flat.patch.3d")
-
-        if os.path.exists(flat_file) and not overwrite:
-            if verbose:
-                print(
-                    f"Flat file {flat_file} exists, skipping (use --overwrite to force)"
-                )
-        else:
-            flat_file = run_flatten_backend(
-                patch_path=patch_file,
-                surface_path=surface_path,
-                output_path=flat_file,
-                backend_name=backend,
-                verbose=verbose,
-                **backend_kwargs,
+            raise FileNotFoundError(
+                f"Base surface not found for {hemi} in {surf_dir} "
+                f"(checked {fiducial_path} and {smoothwm_path})"
             )
 
-        result["flat_file"] = flat_file
+    flat_file = os.path.join(out_dir_abs, f"{hemi}.autoflatten.flat.patch.3d")
+    resolved_snap = _resolve_snapshot_path(
+        snapshot_path,
+        flat_file,
+        hemi=hemi,
+        multi_hemi=multi_hemi,
+    )
 
-        # Generate PNG plot if requested
-        if run_plot:
-            plot_file = os.path.join(output_dir, f"{hemi}.autoflatten.flat.patch.png")
-            if os.path.exists(plot_file) and not overwrite:
-                if verbose:
-                    print(
-                        f"Plot file {plot_file} exists, skipping "
-                        "(use --overwrite to force)"
-                    )
-            else:
-                surf_dir = os.path.join(subject_dir, "surf")
-                try:
-                    plot_file = plot_patch(
-                        flat_file,
-                        subject,
-                        surf_dir,
-                        output_dir=output_dir,
-                        surface=f"{hemi}.inflated",
-                        overwrite=overwrite,
-                    )
-                    if verbose:
-                        print(f"Generated plot: {plot_file}")
-                except Exception as e:
-                    print(f"Warning: Failed to generate plot: {e}")
-                    plot_file = None
-            result["plot_file"] = plot_file
-
-    elapsed_time = time.time() - start_time
-    if verbose:
-        print(f"Completed {hemi} hemisphere in {elapsed_time:.2f} seconds")
-
-    return result
-
-
-# =============================================================================
-# CLI Commands
-# =============================================================================
+    backend_obj = _resolve_backend(backend_name)
+    flat_result = backend_obj.flatten(
+        patch_file,
+        base_surface,
+        flat_file,
+        config=backend_config,
+        preset=preset,
+        overrides=backend_overrides,
+        n_jobs=n_jobs,
+        verbose=None,
+        overwrite=flatten_result_overwrite,
+        save_metrics=save_metrics,
+        snapshot_path=resolved_snap,
+        snapshot_every=snapshot_every,
+        subject=subject,
+    )
+    return {
+        "hemi": hemi,
+        "patch_path": patch_file,
+        "flat_path": flat_result.output_path,
+        "base_surface_path": base_surface,
+        "backend": None if flat_result.skipped else flat_result.backend,
+        "backend_params": None if flat_result.skipped else flat_result.config.to_dict(),
+        "elapsed_time": None if flat_result.skipped else flat_result.elapsed_seconds,
+        "skipped": bool(flat_result.skipped),
+    }
 
 
-def cmd_default(args):
-    """Default command: full pipeline (project + flatten)."""
-    return cmd_run_full_pipeline(args)
+def _override_sets_key(
+    backend_config: str | None,
+    backend_overrides: list[str] | None,
+    key: str,
+) -> bool:
+    """Return True if ``backend_config`` JSON or ``--set`` overrides set ``key``."""
+    if backend_overrides:
+        prefix = f"{key}="
+        for item in backend_overrides:
+            if isinstance(item, str) and item.strip().startswith(prefix):
+                return True
+    if backend_config and os.path.isfile(backend_config):
+        try:
+            from autoflatten.io import load_json
+
+            data = load_json(backend_config)
+            if isinstance(data, dict) and key in data and data[key] is not None:
+                return True
+        except Exception:
+            pass
+    return False
 
 
-def cmd_run_full_pipeline(args):
-    """Run the full pipeline: projection + flattening."""
-    print("Starting Autoflatten Pipeline...")
+def _resolve_base_surface_for_hemi(
+    base_surface: str | None, hemi: str, multi_hemi: bool
+) -> str | None:
+    """Resolve per-hemisphere ``--base-surface`` path in ``cmd_report``."""
+    if not base_surface:
+        return None
+    abs_surf = os.path.abspath(base_surface)
+    if not multi_hemi:
+        return abs_surf
+    bname = os.path.basename(abs_surf)
+    if bname.startswith("lh.") or bname.startswith("rh."):
+        cand = os.path.join(os.path.dirname(abs_surf), f"{hemi}.{bname[3:]}")
+        if not os.path.isfile(cand):
+            raise FileNotFoundError(f"Base surface file for {hemi} not found: {cand}")
+        return cand
+    raise ValueError(
+        "--base-surface must have an 'lh.' or 'rh.' filename prefix when "
+        "generating a multi-hemisphere report (or pass --hemispheres lh / rh)."
+    )
 
-    # Check FreeSurfer environment (needed for projection)
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
 
-    # Resolve subject directory
+def _generate_pipeline_report(
+    *,
+    subject: str,
+    subject_dir: str,
+    output_dir: str,
+    results: dict[str, dict[str, Any]],
+) -> None:
+    """Generate an HTML QC report for completed hemispheres (best-effort)."""
+    from autoflatten.report import create_report
+
+    hemi_specs = []
+    for hemi in ("lh", "rh"):
+        if hemi not in results:
+            continue
+        r = results[hemi]
+        hemi_specs.append(
+            {
+                "hemi": hemi,
+                "patch_path": r.get("patch_path"),
+                "flat_patch_path": r.get("flat_path"),
+                "base_surface_path": r.get("base_surface_path"),
+                "subject_dir": subject_dir,
+                "backend": r.get("backend"),
+                "backend_params": r.get("backend_params"),
+                "elapsed_time": r.get("elapsed_time"),
+            }
+        )
+    if not hemi_specs:
+        return
+
+    if len(hemi_specs) > 1:
+        report_name = "autoflatten_report.html"
+    elif hemi_specs[0].get("flat_patch_path"):
+        report_name = f"{hemi_specs[0]['hemi']}.autoflatten.report.html"
+    else:
+        report_name = f"{hemi_specs[0]['hemi']}.autoflatten.projection.report.html"
+    report_path = os.path.join(output_dir, report_name)
+    report_file = create_report(
+        output_path=report_path,
+        subject=subject,
+        subject_dir=subject_dir,
+        hemispheres=hemi_specs,
+        overwrite=True,
+        verbose=True,
+    )
+    print(f"Generated HTML QC report: {report_file}")
+
+
+def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
+    """Shared execution driver for ``run`` and ``project`` commands."""
     subject_dir = os.path.abspath(args.subject_dir)
     if not os.path.isdir(subject_dir):
         print(f"Error: Subject directory not found: {subject_dir}")
         return 1
 
     subject = Path(subject_dir).name
-    print(f"Subject: {subject}")
-    print(f"Subject directory: {subject_dir}")
-
-    # Set output directory
-    if args.output_dir:
-        output_dir = args.output_dir
-    else:
-        output_dir = os.path.join(subject_dir, "surf")
-        print(f"Warning: No --output-dir specified. Using: {output_dir}")
-
+    output_dir = (
+        os.path.abspath(args.output_dir)
+        if args.output_dir
+        else os.path.join(subject_dir, "surf")
+    )
     os.makedirs(output_dir, exist_ok=True)
+
+    hemispheres = ["lh", "rh"] if args.hemispheres == "both" else [args.hemispheres]
+
+    backend_name = None
+    preset = "default"
+    backend_config = None
+    backend_overrides = None
+    n_jobs = None
+    save_metrics: bool | None = True
+    overwrite_arg: bool | None = True if getattr(args, "overwrite", None) else None
+    snapshot_path = None
+    snapshot_every = None
+
+    if run_flatten:
+        try:
+            backend_obj = _resolve_backend(getattr(args, "backend", None))
+            backend_name = backend_obj.name
+        except (ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}")
+            return 1
+
+        preset = getattr(args, "preset", "default") or "default"
+        backend_config = getattr(args, "backend_config", None)
+        backend_overrides = getattr(args, "backend_overrides", None) or None
+        n_jobs = getattr(args, "n_cores", None)
+        if getattr(args, "no_metrics", None):
+            save_metrics = False
+        elif _override_sets_key(backend_config, backend_overrides, "save_metrics"):
+            save_metrics = None
+        else:
+            save_metrics = True
+        if overwrite_arg is None and not _override_sets_key(
+            backend_config, backend_overrides, "overwrite"
+        ):
+            overwrite_arg = False
+        snapshot_path = getattr(args, "snapshot_path", None)
+        snapshot_every = getattr(args, "snapshot_every", None)
+
+        try:
+            # Validate config early before launching parallel workers
+            backend_obj.build_config(
+                backend_config,
+                preset=preset,
+                overrides=backend_overrides,
+            )
+        except (ValueError, TypeError, FileNotFoundError) as exc:
+            print(f"Error in backend configuration: {exc}")
+            return 1
+
+        print(f"Using flattening backend: {backend_name} (preset={preset})")
+
+    print(f"Processing subject: {subject}")
     print(f"Output directory: {output_dir}")
+    print(f"Hemispheres: {', '.join(hemispheres)}")
 
-    # Determine hemispheres
-    if args.hemispheres == "both":
-        hemispheres = ["lh", "rh"]
-    else:
-        hemispheres = [args.hemispheres]
+    parallel = bool(getattr(args, "parallel", False))
+    if (
+        run_flatten
+        and parallel
+        and len(hemispheres) > 1
+        and not _override_sets_key(backend_config, backend_overrides, "n_jobs")
+    ):
+        if n_jobs is not None and n_jobs > 0:
+            n_jobs = max(1, n_jobs // len(hemispheres))
+        else:
+            total_cpus = os.cpu_count() or 2
+            n_jobs = max(1, total_cpus // len(hemispheres))
+        print(f"Parallel mode: {n_jobs} core(s) per hemisphere")
 
-    print(f"Processing hemispheres: {', '.join(hemispheres)}")
+    multi_hemi = len(hemispheres) > 1
+    results: dict[str, dict[str, Any]] = {}
+    errors: dict[str, Exception] = {}
 
-    # Determine cores per hemisphere
-    n_cores = args.n_cores
-    if args.parallel and len(hemispheres) > 1 and n_cores > 0:
-        # Split cores between hemispheres when running in parallel
-        n_cores_per_hemi = max(1, n_cores // 2)
-        print(
-            f"Parallel mode: {n_cores} cores split to {n_cores_per_hemi} per hemisphere"
-        )
-    else:
-        n_cores_per_hemi = n_cores
+    kwargs_common = {
+        "template_file": args.template_file,
+        "refine_geodesic": getattr(args, "refine_geodesic", False),
+        "run_flatten": run_flatten,
+        "backend_name": backend_name,
+        "preset": preset,
+        "backend_config": backend_config,
+        "backend_overrides": backend_overrides,
+        "n_jobs": n_jobs,
+        "overwrite": overwrite_arg,
+        "save_metrics": save_metrics,
+        "snapshot_path": snapshot_path,
+        "snapshot_every": snapshot_every,
+        "multi_hemi": multi_hemi,
+    }
 
-    backend_kwargs = _build_backend_kwargs(args, n_jobs=n_cores_per_hemi)
-
-    # Per-hemisphere snapshot paths to avoid overwrites when processing both
-    def _hemi_kwargs(hemi, extra=None):
-        kw = dict(backend_kwargs)
-        if len(hemispheres) > 1 and kw.get("snapshot_path") is not None:
-            base, ext = os.path.splitext(kw["snapshot_path"])
-            kw["snapshot_path"] = f"{base}_{hemi}{ext}"
-        if extra:
-            kw.update(extra)
-        return kw
-
-    results = {}
-
-    # Process hemispheres
-    if args.parallel and len(hemispheres) > 1:
+    if parallel and len(hemispheres) > 1:
         print("Processing hemispheres in parallel")
         with ProcessPoolExecutor(max_workers=len(hemispheres)) as executor:
             future_to_hemi = {
@@ -667,24 +364,17 @@ def cmd_run_full_pipeline(args):
                     subject_dir,
                     hemi,
                     output_dir,
-                    args.template_file,
-                    True,  # run_flatten
-                    args.overwrite,
-                    not args.no_refine_geodesic,
-                    args.backend,
-                    True,  # verbose
-                    True,  # run_plot
-                    None,  # base_surface (auto-detect)
-                    **_hemi_kwargs(hemi, {"tqdm_position": idx}),
+                    **kwargs_common,
                 ): hemi
-                for idx, hemi in enumerate(hemispheres)
+                for hemi in hemispheres
             }
             for future in future_to_hemi:
                 hemi = future_to_hemi[future]
                 try:
                     results[hemi] = future.result()
-                except Exception as e:
-                    print(f"Error processing {hemi} hemisphere: {e}")
+                except Exception as exc:
+                    errors[hemi] = exc
+                    print(f"Error processing {hemi}: {exc}")
                     traceback.print_exc()
     else:
         for hemi in hemispheres:
@@ -693,154 +383,297 @@ def cmd_run_full_pipeline(args):
                     subject_dir,
                     hemi,
                     output_dir,
-                    args.template_file,
-                    True,  # run_flatten
-                    args.overwrite,
-                    not args.no_refine_geodesic,
-                    args.backend,
-                    True,  # verbose
-                    True,  # run_plot
-                    None,  # base_surface (auto-detect)
-                    **_hemi_kwargs(hemi),
+                    **kwargs_common,
                 )
-            except Exception:
-                print(f"Error processing {hemi} hemisphere:")
+            except Exception as exc:
+                errors[hemi] = exc
+                print(f"Error processing {hemi}: {exc}")
                 traceback.print_exc()
-                return 1
 
-    # Print summary
-    print("\nSummary:")
-    for hemi in hemispheres:
-        if hemi in results:
-            print(f"{hemi.upper()} Hemisphere:")
-            print(f"  Patch file: {results[hemi].get('patch_file', 'Not created')}")
-            print(f"  Flat file: {results[hemi].get('flat_file', 'Not created')}")
-            print(f"  Plot file: {results[hemi].get('plot_file', 'Not created')}")
-
-    return 0
-
-
-def cmd_project(args):
-    """Run projection only (create patch file)."""
-    print("Starting Autoflatten Projection...")
-
-    # Check FreeSurfer environment
-    fs_check, env_vars = check_freesurfer_environment()
-    if not fs_check:
-        print("FreeSurfer environment is not properly set up. Exiting.")
-        return 1
-
-    subject_dir = os.path.abspath(args.subject_dir)
-    if not os.path.isdir(subject_dir):
-        print(f"Error: Subject directory not found: {subject_dir}")
-        return 1
-
-    subject = Path(subject_dir).name
-    print(f"Subject: {subject}")
-
-    # Set output directory
-    if args.output_dir:
-        output_dir = args.output_dir
-    else:
-        output_dir = os.path.join(subject_dir, "surf")
-
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"Output directory: {output_dir}")
-
-    # Determine hemispheres
-    if args.hemispheres == "both":
-        hemispheres = ["lh", "rh"]
-    else:
-        hemispheres = [args.hemispheres]
-
-    results = {}
-    for hemi in hemispheres:
+    if not getattr(args, "no_report", False) and results:
         try:
-            patch_file = run_projection(
+            _generate_pipeline_report(
+                subject=subject,
                 subject_dir=subject_dir,
-                hemi=hemi,
                 output_dir=output_dir,
-                template_file=args.template_file,
-                overwrite=args.overwrite,
-                refine_geodesic=not args.no_refine_geodesic,
-                verbose=True,
+                results=results,
             )
-            results[hemi] = patch_file
-            print(f"{hemi.upper()}: Created {patch_file}")
-        except Exception:
-            print(f"Error processing {hemi} hemisphere:")
-            traceback.print_exc()
-            return 1
+        except Exception as exc:
+            print(f"Warning: failed to generate HTML report: {exc}")
 
+    if errors:
+        print(f"Completed with errors in: {', '.join(errors.keys())}")
+        return 1
+
+    print("Successfully processed all hemispheres!")
     return 0
 
 
-def cmd_flatten(args):
-    """Run flattening only on an existing patch file."""
-    print("Starting Autoflatten Flattening...")
+def cmd_run_full_pipeline(args: argparse.Namespace) -> int:
+    """Run full pipeline: projection + flattening."""
+    print("Starting Autoflatten Pipeline (Projection + Flattening)...")
+    return _run_hemispheres(args, run_flatten=True)
 
-    patch_path = os.path.abspath(args.patch_file)
-    if not os.path.exists(patch_path):
-        print(f"Error: Patch file not found: {patch_path}")
+
+def cmd_project(args: argparse.Namespace) -> int:
+    """Run projection only (3D closed surface -> ``.patch.3d``)."""
+    print("Starting Autoflatten Projection Phase...")
+    return _run_hemispheres(args, run_flatten=False)
+
+
+def cmd_flatten(args: argparse.Namespace) -> int:
+    """Flatten an existing ``.patch.3d`` file using the selected backend."""
+    print("Starting Autoflatten Flattening Phase...")
+
+    patch_file = os.path.abspath(args.patch_file)
+    if not os.path.exists(patch_file):
+        print(f"Error: Patch file not found: {patch_file}")
         return 1
-
-    # Auto-detect base surface if not specified
-    if args.base_surface:
-        surface_path = args.base_surface
-        if not os.path.exists(surface_path):
-            print(f"Error: Base surface not found: {surface_path}")
-            return 1
-    else:
-        from autoflatten.backends import find_base_surface
-
-        surface_path = find_base_surface(patch_path)
-        if surface_path is None:
-            # Determine hemisphere for informative error message
-            patch_name = os.path.basename(patch_path)
-            hemi = "lh" if patch_name.startswith("lh.") else "rh"
-            patch_dir = os.path.dirname(patch_path)
-            print(
-                f"Error: Could not auto-detect base surface. Looked for:\n"
-                f"  - {os.path.join(patch_dir, f'{hemi}.fiducial')}\n"
-                f"  - {os.path.join(patch_dir, f'{hemi}.smoothwm')}\n"
-                "Please specify --base-surface."
-            )
-            return 1
-        print(f"Auto-detected base surface: {surface_path}")
-
-    # Determine output path
-    if args.output:
-        output_path = args.output
-    else:
-        # Default: replace .patch.3d with .flat.patch.3d
-        base = patch_path.replace(".patch.3d", "")
-        output_path = f"{base}.flat.patch.3d"
-
-    print(f"Input patch: {patch_path}")
-    print(f"Base surface: {surface_path}")
-    print(f"Output: {output_path}")
-
-    backend_kwargs = _build_backend_kwargs(args, subject=getattr(args, "subject", None))
 
     try:
-        result = run_flatten_backend(
-            patch_path=patch_path,
-            surface_path=surface_path,
-            output_path=output_path,
-            backend_name=args.backend,
-            verbose=True,
-            **backend_kwargs,
+        backend_obj = _resolve_backend(getattr(args, "backend", None))
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}")
+        return 1
+
+    if args.base_surface:
+        base_surface = os.path.abspath(args.base_surface)
+        if not os.path.exists(base_surface):
+            print(f"Error: Base surface file not found: {base_surface}")
+            return 1
+    else:
+        base_surface = find_base_surface(patch_file)
+        if base_surface is None:
+            print(
+                f"Error: Could not auto-detect base surface for {patch_file}. "
+                "Please provide --base-surface."
+            )
+            return 1
+
+    if args.output:
+        output_file = os.path.abspath(args.output)
+    elif patch_file.endswith(".patch.3d"):
+        output_file = patch_file[: -len(".patch.3d")] + ".flat.patch.3d"
+    else:
+        output_file = f"{patch_file}.flat.patch.3d"
+
+    preset = getattr(args, "preset", "default") or "default"
+    backend_cfg = getattr(args, "backend_config", None)
+    backend_ovs = getattr(args, "backend_overrides", None) or None
+    snap_path = _resolve_snapshot_path(
+        getattr(args, "snapshot_path", None), output_file
+    )
+
+    if getattr(args, "overwrite", None):
+        overwrite_arg: bool | None = True
+    elif _override_sets_key(backend_cfg, backend_ovs, "overwrite"):
+        overwrite_arg = None
+    else:
+        overwrite_arg = True
+
+    if getattr(args, "no_metrics", None):
+        save_metrics_arg: bool | None = False
+    elif _override_sets_key(backend_cfg, backend_ovs, "save_metrics"):
+        save_metrics_arg = None
+    else:
+        save_metrics_arg = True
+
+    flatten_kwargs = {
+        "config": backend_cfg,
+        "preset": preset,
+        "overrides": backend_ovs,
+        "n_jobs": getattr(args, "n_cores", None),
+        "verbose": None,
+        "overwrite": overwrite_arg,
+        "save_metrics": save_metrics_arg,
+        "snapshot_path": snap_path,
+        "snapshot_every": getattr(args, "snapshot_every", None),
+    }
+
+    try:
+        backend_obj.build_config(**flatten_kwargs)
+    except (ValueError, TypeError, FileNotFoundError) as exc:
+        print(f"Error in backend configuration: {exc}")
+        return 1
+
+    print(f"Using backend: {backend_obj.name} (preset={preset})")
+    print(f"Patch file: {patch_file}")
+    print(f"Base surface: {base_surface}")
+    print(f"Output file: {output_file}")
+
+    try:
+        result = backend_obj.flatten(
+            patch_file,
+            base_surface,
+            output_file,
+            **flatten_kwargs,
+            subject=getattr(args, "subject", None),
         )
-        print(f"Successfully created: {result}")
+        if result.skipped:
+            print(f"Skipped flattening (output exists): {result.output_path}")
+        else:
+            print(f"Successfully flattened surface: {result.output_path}")
+        if not getattr(args, "no_report", False):
+            try:
+                from autoflatten.report import create_report
+
+                out_dir = os.path.dirname(result.output_path)
+                out_name = os.path.basename(result.output_path)
+                if out_name.endswith(".3d"):
+                    report_name = re.sub(r"\.3d$", "", out_name) + ".report.html"
+                else:
+                    report_name = out_name + ".report.html"
+                report_out = os.path.join(out_dir, report_name)
+                report_file = create_report(
+                    output_path=report_out,
+                    patch_path=patch_file,
+                    flat_patch_path=result.output_path,
+                    base_surface_path=base_surface,
+                    backend=None if result.skipped else result.backend,
+                    backend_params=None if result.skipped else result.config.to_dict(),
+                    elapsed_time=None if result.skipped else result.elapsed_seconds,
+                    overwrite=True,
+                    verbose=True,
+                )
+                print(f"Generated HTML QC report: {report_file}")
+            except Exception as exc:
+                print(f"Warning: failed to generate HTML report: {exc}")
         return 0
-    except Exception as e:
-        print(f"Error during flattening: {e}")
+    except Exception as exc:
+        print(f"Failed to flatten surface: {exc}")
         traceback.print_exc()
         return 1
 
 
-def cmd_plot_flatmap(args):
-    """Plot a flat patch file."""
+def cmd_report(args: argparse.Namespace) -> int:
+    """Generate an interactive HTML QC report from existing outputs."""
+    from autoflatten.report import create_report
+
+    print("Generating AutoFlatten HTML QC Report...")
+
+    target = os.path.abspath(args.target)
+    if not os.path.exists(target):
+        print(f"Error: Target path not found: {target}")
+        return 1
+
+    target_faces = getattr(args, "target_faces", 8000)
+    overwrite = getattr(args, "overwrite", True)
+
+    try:
+        if os.path.isdir(target):
+            target_path = Path(target)
+            if (target_path / "surf").is_dir():
+                subject_dir = str(target_path)
+                subject = target_path.name
+                default_patch_dir = str(target_path / "surf")
+            else:
+                subject_dir = str(target_path.parent)
+                subject = target_path.parent.name
+                default_patch_dir = str(target_path)
+
+            patch_dir = (
+                os.path.abspath(args.output_dir)
+                if getattr(args, "output_dir", None)
+                else default_patch_dir
+            )
+            hemis = (
+                ["lh", "rh"]
+                if getattr(args, "hemispheres", "both") == "both"
+                else [args.hemispheres]
+            )
+
+            hemi_specs = []
+            raw_base_surface = getattr(args, "base_surface", None)
+            multi_report_hemis = len(hemis) > 1
+            for h in hemis:
+                p_path = os.path.join(patch_dir, f"{h}.autoflatten.patch.3d")
+                f_path = os.path.join(patch_dir, f"{h}.autoflatten.flat.patch.3d")
+                has_p = os.path.isfile(p_path)
+                has_f = os.path.isfile(f_path)
+                if not has_p and not has_f:
+                    continue
+                resolved_surf = _resolve_base_surface_for_hemi(
+                    raw_base_surface, h, multi_report_hemis
+                )
+                hemi_specs.append(
+                    {
+                        "hemi": h,
+                        "patch_path": p_path if has_p else None,
+                        "flat_patch_path": f_path if has_f else None,
+                        "base_surface_path": resolved_surf,
+                        "subject_dir": getattr(args, "subject_dir", None)
+                        or subject_dir,
+                        "backend": getattr(args, "backend", None),
+                    }
+                )
+
+            if not hemi_specs:
+                print(
+                    f"Error: No autoflatten patch files found in {patch_dir} "
+                    f"for hemisphere(s): {', '.join(hemis)}"
+                )
+                return 1
+
+            if args.output:
+                output_path = os.path.abspath(args.output)
+            else:
+                default_name = (
+                    "autoflatten_report.html"
+                    if len(hemi_specs) > 1
+                    else f"{hemi_specs[0]['hemi']}.autoflatten.report.html"
+                )
+                output_path = os.path.join(patch_dir, default_name)
+
+            report_file = create_report(
+                output_path=output_path,
+                subject=subject,
+                subject_dir=getattr(args, "subject_dir", None) or subject_dir,
+                hemispheres=hemi_specs,
+                target_faces=target_faces,
+                overwrite=overwrite,
+                verbose=True,
+            )
+        else:
+            basename = os.path.basename(target)
+            is_flat = ".flat." in basename
+            patch_path = None if is_flat else target
+            flat_patch_path = target if is_flat else None
+            if is_flat:
+                orig_cand = target.replace(".flat.patch.3d", ".patch.3d")
+                if orig_cand != target and os.path.isfile(orig_cand):
+                    patch_path = orig_cand
+
+            if args.output:
+                output_path = os.path.abspath(args.output)
+            else:
+                output_path = (
+                    re.sub(r"\.3d$", "", target) + ".report.html"
+                    if target.endswith(".3d")
+                    else target + ".report.html"
+                )
+
+            report_file = create_report(
+                output_path=output_path,
+                subject_dir=getattr(args, "subject_dir", None),
+                patch_path=patch_path,
+                flat_patch_path=flat_patch_path,
+                base_surface_path=getattr(args, "base_surface", None),
+                backend=getattr(args, "backend", None),
+                target_faces=target_faces,
+                overwrite=overwrite,
+                verbose=True,
+            )
+
+        print(f"Successfully generated HTML report: {report_file}")
+        return 0
+    except Exception as exc:
+        print(f"Failed to generate HTML report: {exc}")
+        traceback.print_exc()
+        return 1
+
+
+def cmd_plot_flatmap(args: argparse.Namespace) -> int:
+    """Plot a flat patch file as a static PNG."""
     print("Starting Autoflatten Flatmap Plotting...")
 
     flat_patch_file = args.flat_patch
@@ -848,7 +681,6 @@ def cmd_plot_flatmap(args):
         print(f"Error: Flat patch file not found: {flat_patch_file}")
         return 1
 
-    # Determine hemisphere from filename
     basename = os.path.basename(flat_patch_file)
     if basename.startswith("lh."):
         hemi = "lh"
@@ -858,16 +690,13 @@ def cmd_plot_flatmap(args):
         print(f"Error: Could not determine hemisphere from filename: {basename}")
         return 1
 
-    # Determine subject directory with auto-detection
     if args.subject_dir:
         subject_dir = args.subject_dir
     else:
-        # Auto-detect: if patch is in surf/ directory, use parent as subject_dir
         patch_dir = Path(flat_patch_file).resolve().parent
-        if patch_dir.name == "surf":
-            subject_dir = str(patch_dir)
-        elif os.path.isfile(os.path.join(patch_dir, f"{hemi}.inflated")):
-            # patch_dir itself contains the surface files
+        if patch_dir.name == "surf" or os.path.isfile(
+            os.path.join(patch_dir, f"{hemi}.inflated")
+        ):
             subject_dir = str(patch_dir)
         else:
             print(
@@ -876,24 +705,22 @@ def cmd_plot_flatmap(args):
             )
             return 1
 
-    # Derive subject name from directory path
     subject_dir_path = Path(subject_dir).resolve()
-    if subject_dir_path.name == "surf":
-        subject = subject_dir_path.parent.name
-    else:
-        subject = subject_dir_path.name
+    subject = (
+        subject_dir_path.parent.name
+        if subject_dir_path.name == "surf"
+        else subject_dir_path.name
+    )
 
-    # Verify surface exists
     surface_file = os.path.join(subject_dir, f"{hemi}.inflated")
     if not os.path.exists(surface_file):
         print(f"Error: Inflated surface not found: {surface_file}")
         return 1
 
-    # Determine output directory
     if args.output:
-        output_dir = os.path.dirname(os.path.abspath(args.output))
-        if not output_dir:
-            output_dir = os.path.dirname(os.path.abspath(flat_patch_file))
+        output_dir = os.path.dirname(os.path.abspath(args.output)) or os.path.dirname(
+            os.path.abspath(flat_patch_file)
+        )
     else:
         output_dir = os.path.dirname(os.path.abspath(flat_patch_file))
 
@@ -901,6 +728,7 @@ def cmd_plot_flatmap(args):
     print(f"Subject: {subject}")
 
     overwrite = getattr(args, "overwrite", False)
+    log_hist = not getattr(args, "linear_hist", False)
 
     try:
         result = plot_patch(
@@ -910,6 +738,7 @@ def cmd_plot_flatmap(args):
             output_dir=output_dir,
             surface=f"{hemi}.inflated",
             overwrite=overwrite,
+            log_hist=log_hist,
         )
         if args.output:
             final_output = os.path.abspath(args.output)
@@ -919,14 +748,14 @@ def cmd_plot_flatmap(args):
                 return 0
         print(f"Successfully saved plot: {result}")
         return 0
-    except Exception as e:
-        print(f"Failed to generate plot: {e}")
+    except Exception as exc:
+        print(f"Failed to generate plot: {exc}")
         traceback.print_exc()
         return 1
 
 
-def cmd_plot_projection(args):
-    """Plot a projection patch file showing the surface with cuts highlighted."""
+def cmd_plot_projection(args: argparse.Namespace) -> int:
+    """Plot a projection patch file showing the 3D surface with cuts highlighted."""
     print("Starting Autoflatten Projection Plotting...")
 
     patch_file = args.patch
@@ -934,43 +763,34 @@ def cmd_plot_projection(args):
         print(f"Error: Patch file not found: {patch_file}")
         return 1
 
-    # Determine subject directory
     subject_dir = args.subject_dir if args.subject_dir else None
-
-    # Determine output path
-    if args.output:
-        output_path = os.path.abspath(args.output)
-    else:
-        # Default: same directory as patch, with .png extension
-        output_path = patch_file.replace(".3d", ".png")
+    output_path = (
+        os.path.abspath(args.output)
+        if args.output
+        else patch_file.replace(".3d", ".png")
+    )
 
     print(f"Patch file: {patch_file}")
     if subject_dir:
         print(f"Subject directory: {subject_dir}")
     print(f"Output: {output_path}")
 
-    overwrite = getattr(args, "overwrite", False)
-
     try:
         result = plot_projection(
             patch_path=patch_file,
             subject_dir=subject_dir,
             output_path=output_path,
-            overwrite=overwrite,
+            overwrite=getattr(args, "overwrite", False),
         )
         print(f"Successfully saved projection plot: {result}")
         return 0
-    except FileNotFoundError as e:
-        print(f"Failed to generate projection plot (file not found): {e}")
-        traceback.print_exc()
-        return 1
-    except (ValueError, OSError) as e:
-        print(f"Failed to generate projection plot: {e}")
+    except Exception as exc:
+        print(f"Failed to generate projection plot: {exc}")
         traceback.print_exc()
         return 1
 
 
-def cmd_render_snapshots(args):
+def cmd_render_snapshots(args: argparse.Namespace) -> int:
     """Render animation frames from saved optimization snapshots."""
     from autoflatten.animation import render_snapshot_frames
 
@@ -997,168 +817,138 @@ def cmd_render_snapshots(args):
             color_mode=args.color_mode,
         )
         return 0
-    except Exception as e:
-        print(f"Error rendering frames: {e}")
+    except Exception as exc:
+        print(f"Error rendering frames: {exc}")
         traceback.print_exc()
         return 1
 
 
-# =============================================================================
-# Argument Parsers
-# =============================================================================
+def cmd_edit(args: argparse.Namespace) -> int:
+    """Launch the real-time interactive cut-and-flatten web editor."""
+    subject_dir = os.path.abspath(args.subject_dir)
+    if not os.path.isdir(subject_dir):
+        print(f"Error: Subject directory not found: {subject_dir}")
+        return 1
+
+    try:
+        from autoflatten.gui.server import run_gui_server
+    except ImportError as exc:
+        print(f"Error: {exc}")
+        return 1
+
+    try:
+        return run_gui_server(
+            subject_dir=subject_dir,
+            hemi=args.hemi,
+            subjects_dir=args.subjects_dir,
+            host=args.host,
+            port=args.port if args.port is not None else 8765,
+            target_faces=args.target_faces,
+            export_dir=args.output_dir,
+            open_browser=not args.no_browser,
+            template_path=args.template_file,
+            parcellation=getattr(args, "parcellation", None),
+            patches=getattr(args, "patches", None),
+            export_suffix=getattr(args, "export_suffix", "") or "",
+            auto_port=args.port is None,
+            backend=args.backend,
+        )
+    except Exception as exc:
+        print(f"Error starting interactive editor server: {exc}")
+        traceback.print_exc()
+        return 1
 
 
-def add_projection_args(parser):
+def add_projection_args(parser: argparse.ArgumentParser) -> None:
     """Add projection-related arguments to a parser."""
     parser.add_argument(
         "--template-file",
         help="Path to custom JSON template file defining cuts",
     )
     parser.add_argument(
-        "--no-refine-geodesic",
+        "--refine-geodesic",
         action="store_true",
-        help="Disable geodesic refinement of projected cuts",
+        help=(
+            "Enable geodesic refinement of projected cuts "
+            "(off by default for lower distortion)"
+        ),
     )
 
 
-def add_backend_args(parser):
-    """Add backend selection arguments to a parser."""
-    parser.add_argument(
+def add_flatten_args(parser: argparse.ArgumentParser) -> None:
+    """Add unified, backend-agnostic flattening arguments to a parser."""
+    choices = registered_backends()
+    group = parser.add_argument_group("flattening options")
+    group.add_argument(
         "--backend",
-        choices=["pyflatten", "freesurfer"],
-        default="pyflatten",
-        help="Flattening backend (default: pyflatten)",
-    )
-
-
-def add_pyflatten_args(parser):
-    """Add pyflatten-specific arguments to a parser."""
-    group = parser.add_argument_group("pyflatten options")
-    group.add_argument(
-        "--k-ring",
-        type=int,
-        default=7,
-        help="K-ring neighborhood size (default: 7)",
+        type=normalize_backend_name,
+        choices=choices,
+        default=None,
+        help=(
+            f"Flattening backend ({', '.join(choices)}). "
+            "Defaults to pyflatten or first available backend."
+        ),
     )
     group.add_argument(
-        "--n-neighbors",
-        type=int,
-        default=12,
-        help="Neighbors per ring for angular sampling (default: 12)",
+        "--preset",
+        default="default",
+        help=(
+            "Named parameter preset for the chosen backend "
+            "(e.g., default, fast, interactive, legacy_freesurfer)"
+        ),
     )
     group.add_argument(
-        "--print-every",
-        type=int,
-        default=1,
-        help="Print progress every N iterations (default: 1 = every iteration)",
+        "--backend-config",
+        help="Path to JSON configuration file for the chosen backend",
     )
     group.add_argument(
-        "--skip-phase",
-        type=str,
-        nargs="*",
-        choices=[
-            "epoch_1",
-            "epoch_2",
-            "epoch_3",
-        ],
-        help="Phases to skip (epoch_1, epoch_2, epoch_3)",
-    )
-    group.add_argument(
-        "--skip-spring-smoothing",
-        action="store_true",
-        help="Skip final spring smoothing",
-    )
-    group.add_argument(
-        "--skip-neg-area",
-        action="store_true",
-        help="Skip negative area removal phase",
-    )
-    group.add_argument(
-        "--pyflatten-config",
-        help="Path to JSON configuration file for pyflatten",
+        "--set",
+        dest="backend_overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help=(
+            "Override a backend configuration parameter (repeatable; "
+            "supports dotted keys such as kring.k_ring=5 or stage3_iters=20)"
+        ),
     )
     group.add_argument(
         "--n-cores",
         type=int,
-        default=-1,
-        help="Number of CPU cores to use (-1 = all cores). "
-        "When combined with --parallel, cores are split between hemispheres.",
-    )
-    group.add_argument(
-        "--debug-save-distances",
-        action="store_true",
-        help="Save k-ring distances to cache file for debugging",
+        default=None,
+        help=(
+            "Number of CPU cores/threads to use (maps to BackendConfig.n_jobs; "
+            "split across hemispheres when --parallel is set)"
+        ),
     )
     group.add_argument(
         "--save-snapshots",
+        dest="snapshot_path",
+        nargs="?",
+        const="AUTO",
+        default=None,
         metavar="PATH",
-        help="Save intermediate UV snapshots to .npz file for animation",
+        help=(
+            "Save intermediate optimization UV snapshots as .npz. "
+            "If PATH is omitted, saves alongside the flat patch."
+        ),
     )
     group.add_argument(
         "--snapshot-every",
         type=int,
-        default=10,
-        help="Save snapshot every N iterations (default: 10). "
-        "Only used with --save-snapshots.",
-    )
-
-
-def add_freesurfer_args(parser):
-    """Add FreeSurfer mris_flatten arguments to a parser."""
-    group = parser.add_argument_group("freesurfer options")
-    group.add_argument(
-        "--seed",
-        type=int,
         default=None,
-        help="Random seed for mris_flatten",
+        help="Capture snapshot every N iterations/epochs",
     )
     group.add_argument(
-        "--nthreads",
-        type=int,
-        default=1,
-        help="Number of threads for mris_flatten",
-    )
-    group.add_argument(
-        "--distances",
-        type=int,
-        nargs=2,
-        default=[15, 80],
-        metavar=("DIST1", "DIST2"),
-        help="Distance parameters for mris_flatten",
-    )
-    group.add_argument(
-        "--n-iterations",
-        type=int,
-        default=200,
-        help="Maximum iterations for mris_flatten",
-    )
-    group.add_argument(
-        "--dilate",
-        type=int,
-        default=1,
-        help="Number of dilations for mris_flatten",
-    )
-    group.add_argument(
-        "--passes",
-        type=int,
-        default=1,
-        help="Number of passes for mris_flatten",
-    )
-    group.add_argument(
-        "--tol",
-        type=float,
-        default=0.005,
-        help="Tolerance for mris_flatten",
-    )
-    group.add_argument(
-        "--debug",
+        "--no-metrics",
         action="store_true",
-        help="Keep temporary files for debugging",
+        default=None,
+        help="Skip writing <stem>.metrics.tsv and <stem>.metrics.json sidecar files",
     )
 
 
-def add_common_args(parser):
-    """Add common arguments to a parser."""
+def add_common_args(parser: argparse.ArgumentParser) -> None:
+    """Add common directory/hemisphere/report arguments to a parser."""
     parser.add_argument(
         "--output-dir",
         help="Directory to save output files",
@@ -1166,6 +956,7 @@ def add_common_args(parser):
     parser.add_argument(
         "--overwrite",
         action="store_true",
+        default=None,
         help="Overwrite existing files",
     )
     parser.add_argument(
@@ -1179,37 +970,44 @@ def add_common_args(parser):
         action="store_true",
         help="Process hemispheres in parallel",
     )
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip generating the HTML QC report",
+    )
 
 
-def main():
-    """Main entry point."""
+def main() -> int:
+    """Main CLI entry point."""
     parser = argparse.ArgumentParser(
         description="autoflatten: Automatic Cortical Surface Flattening",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Full pipeline (projection + flattening) using pyflatten backend:
+  # Full pipeline (projection + flattening) using default backend:
   autoflatten /path/to/subjects/sub-01
 
-  # Projection only (create patch file):
+  # Use coarse-to-fine PyFlatten or RIGA with a named preset and overrides:
+  autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f --preset fast
+  autoflatten /path/to/subjects/sub-01 --backend riga --set coarse_target_faces=4500
+
+  # Interactively inspect/edit cuts in the browser:
+  autoflatten edit /path/to/subjects/sub-01
+
+  # Projection only (Unit 1):
   autoflatten project /path/to/subjects/sub-01
 
-  # Flatten an existing patch file:
-  autoflatten flatten lh.autoflatten.patch.3d
+  # Flattening only (Unit 2):
+  autoflatten flatten lh.autoflatten.patch.3d --backend pyflatten --preset fast
 
-  # Use FreeSurfer backend instead of pyflatten:
-  autoflatten /path/to/subjects/sub-01 --backend freesurfer
-
-  # Plot a flattened surface:
-  autoflatten plot-flatmap lh.autoflatten.flat.patch.3d --subject-dir /path/to/subject/surf
+  # Generate an interactive HTML QC report:
+  autoflatten report /path/to/subjects/sub-01
 """,
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
-    # Hidden 'run' subcommand for default full pipeline behavior
-    # This is inserted automatically when user runs: autoflatten /path/to/subject
-    # Users can also explicitly call: autoflatten run /path/to/subject
+    # 'run' subcommand (also implicit default when first arg is a path)
     parser_run = subparsers.add_parser(
         "run", help="Run full pipeline (projection + flattening)"
     )
@@ -1219,14 +1017,13 @@ Examples:
     )
     add_common_args(parser_run)
     add_projection_args(parser_run)
-    add_backend_args(parser_run)
-    add_pyflatten_args(parser_run)
-    add_freesurfer_args(parser_run)
+    add_flatten_args(parser_run)
+    parser_run.set_defaults(func=cmd_run_full_pipeline)
 
-    # 'project' subcommand
+    # 'project' subcommand (Unit 1)
     parser_project = subparsers.add_parser(
         "project",
-        help="Run projection only (create patch file)",
+        help="Run projection only (create .patch.3d file)",
     )
     parser_project.add_argument(
         "subject_dir",
@@ -1236,10 +1033,10 @@ Examples:
     add_projection_args(parser_project)
     parser_project.set_defaults(func=cmd_project)
 
-    # 'flatten' subcommand
+    # 'flatten' subcommand (Unit 2)
     parser_flatten = subparsers.add_parser(
         "flatten",
-        help="Flatten an existing patch file",
+        help="Flatten an existing .patch.3d file",
     )
     parser_flatten.add_argument(
         "patch_file",
@@ -1248,9 +1045,8 @@ Examples:
     parser_flatten.add_argument(
         "--base-surface",
         help=(
-            "Path to base surface file. "
-            "By default, auto-detects {hemi}.fiducial or {hemi}.smoothwm "
-            "in the same directory as the patch file."
+            "Path to base surface file "
+            "(auto-detects {hemi}.fiducial or {hemi}.smoothwm if omitted)"
         ),
     )
     parser_flatten.add_argument(
@@ -1260,12 +1056,74 @@ Examples:
     )
     parser_flatten.add_argument(
         "--subject",
-        help="FreeSurfer subject ID (needed for freesurfer backend)",
+        help="Subject ID recorded in metrics/logs (also used by freesurfer backend)",
     )
-    add_backend_args(parser_flatten)
-    add_pyflatten_args(parser_flatten)
-    add_freesurfer_args(parser_flatten)
+    parser_flatten.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=None,
+        help="Overwrite existing flat patch file (default: True)",
+    )
+    parser_flatten.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip generating the HTML QC report",
+    )
+    add_flatten_args(parser_flatten)
     parser_flatten.set_defaults(func=cmd_flatten)
+
+    # 'report' subcommand
+    parser_report = subparsers.add_parser(
+        "report",
+        help="Generate an interactive HTML QC report from existing outputs",
+    )
+    parser_report.add_argument(
+        "target",
+        help="Path to FreeSurfer subject directory, surf directory, or patch/flat-patch file",
+    )
+    parser_report.add_argument(
+        "--subject-dir",
+        help="Path to FreeSurfer subject directory (auto-detected when possible)",
+    )
+    parser_report.add_argument(
+        "--base-surface",
+        help="Path to base 3D surface file (e.g., lh.fiducial)",
+    )
+    parser_report.add_argument(
+        "--output-dir",
+        help="Directory containing patch files (when target is a subject directory)",
+    )
+    parser_report.add_argument(
+        "--hemispheres",
+        choices=["lh", "rh", "both"],
+        default="both",
+        help="Hemispheres to include when target is a directory (default: both)",
+    )
+    parser_report.add_argument(
+        "--backend",
+        type=normalize_backend_name,
+        choices=[*registered_backends(), "projection"],
+        default=None,
+        help="Override backend label (auto-detected from metrics/log files by default)",
+    )
+    parser_report.add_argument(
+        "-o",
+        "--output",
+        help="Output path for the HTML report",
+    )
+    parser_report.add_argument(
+        "--target-faces",
+        type=int,
+        default=8000,
+        help="Target decimated face count for interactive 3D/2D previews (default: 8000)",
+    )
+    parser_report.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=True,
+        help="Overwrite existing report file (default: True)",
+    )
+    parser_report.set_defaults(func=cmd_report)
 
     # 'plot-flatmap' subcommand
     parser_plot_flatmap = subparsers.add_parser(
@@ -1289,6 +1147,11 @@ Examples:
         "--overwrite",
         action="store_true",
         help="Overwrite existing output file",
+    )
+    parser_plot_flatmap.add_argument(
+        "--linear-hist",
+        action="store_true",
+        help="Use linear Y-axis clipped histogram instead of default log-Y unclipped",
     )
     parser_plot_flatmap.set_defaults(func=cmd_plot_flatmap)
 
@@ -1379,14 +1242,106 @@ Examples:
     )
     parser_render.set_defaults(func=cmd_render_snapshots)
 
-    # Handle default case: autoflatten /path/to/subject [options]
-    # Insert 'run' subcommand when first arg looks like a path
+    # 'edit' subcommand (with 'gui' alias)
+    parser_edit = subparsers.add_parser(
+        "edit",
+        aliases=["gui"],
+        help="Interactively inspect and edit cuts or patches in the browser",
+    )
+    parser_edit.add_argument(
+        "subject_dir",
+        help="Path to the FreeSurfer subject directory",
+    )
+    parser_edit.add_argument(
+        "--hemi",
+        choices=["both", "lh", "rh"],
+        default="both",
+        help="Hemisphere(s) to load and flatten (default: both)",
+    )
+    parser_edit.add_argument(
+        "--subjects-dir",
+        help="FreeSurfer SUBJECTS_DIR containing fsaverage (optional)",
+    )
+    parser_edit.add_argument(
+        "--template-file",
+        help="Path to custom JSON template file defining cuts",
+    )
+    parser_edit.add_argument(
+        "--patch",
+        dest="patches",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Existing FreeSurfer .patch.3d (or _cuts.json) file to preload instead of "
+            "template cuts. Repeat for both hemispheres (e.g. --patch lh.x.patch.3d "
+            "--patch rh.x.patch.3d) or prefix with lh:/rh:."
+        ),
+    )
+    parser_edit.add_argument(
+        "--parcellation",
+        help=(
+            "FreeSurfer parcellation name (e.g. aparc, aparc.a2009s, aparc.DKTatlas) "
+            "or path to a .annot file to preload"
+        ),
+    )
+    parser_edit.add_argument(
+        "--backend",
+        type=normalize_backend_name,
+        choices=registered_backends(),
+        default="riga",
+        help="Flattening backend for interactive preview and full-res export (default: riga)",
+    )
+    parser_edit.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host address (default: 127.0.0.1)",
+    )
+    parser_edit.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP/WebSocket server port (default: 8765; auto-increments if busy)",
+    )
+    parser_edit.add_argument(
+        "--target-faces",
+        type=int,
+        default=16000,
+        help="Target face count for interactive coarse surface (default: 16000)",
+    )
+    parser_edit.add_argument(
+        "-o",
+        "--output-dir",
+        help=(
+            "Default output directory for exported patches and cuts JSON "
+            "(default: <subject_dir>/surf)"
+        ),
+    )
+    parser_edit.add_argument(
+        "--export-suffix",
+        default="",
+        help=(
+            "Optional default filename suffix for exported patches and full-res "
+            "flatmaps (e.g. v2 -> lh.autoflatten.v2.flat.patch.3d)"
+        ),
+    )
+    parser_edit.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open a web browser window automatically",
+    )
+    parser_edit.set_defaults(func=cmd_edit)
+
+    # Implicit 'run' when first arg looks like a subject path
     known_commands = {
         "project",
         "flatten",
+        "report",
         "plot-flatmap",
         "plot-projection",
         "render-snapshots",
+        "edit",
+        "gui",
         "run",
     }
     if (
@@ -1397,23 +1352,10 @@ Examples:
         sys.argv.insert(1, "run")
 
     args = parser.parse_args()
-
-    # Handle command dispatch
-    if args.command == "project":
-        return cmd_project(args)
-    elif args.command == "flatten":
-        return cmd_flatten(args)
-    elif args.command == "plot-flatmap":
-        return cmd_plot_flatmap(args)
-    elif args.command == "plot-projection":
-        return cmd_plot_projection(args)
-    elif args.command == "render-snapshots":
-        return cmd_render_snapshots(args)
-    elif args.command == "run":
-        return cmd_run_full_pipeline(args)
-    else:
-        parser.print_help()
-        return 1
+    if hasattr(args, "func"):
+        return args.func(args)
+    parser.print_help()
+    return 1
 
 
 if __name__ == "__main__":

@@ -4,20 +4,24 @@ Tests for the freesurfer module.
 
 import os
 import struct
-import subprocess
 import tempfile
-from pathlib import Path
 
 import numpy as np
 import pytest
 
-import autoflatten.freesurfer as fs
-from autoflatten.freesurfer import (
+import autoflatten.backend.freesurfer.solver as fs
+from autoflatten.backend.freesurfer import (
+    is_freesurfer_available,
+    run_mris_flatten,
+)
+from autoflatten.io import (
+    DESIKAN_KILLIANY_LUT,
     create_label_file,
     create_patch_file,
-    is_freesurfer_available,
+    create_patch_from_keep,
+    read_freesurfer_annot,
     read_freesurfer_label,
-    run_mris_flatten,
+    read_freesurfer_lut,
 )
 
 # Mark tests to skip if FreeSurfer is not available
@@ -149,6 +153,71 @@ def test_create_patch_file(mock_surface_data):
                 np.testing.assert_allclose([x, y, z], coord, rtol=1e-5)
 
 
+def test_create_patch_from_keep_matches_exclusion(mock_surface_data):
+    """create_patch_from_keep yields the same patch as excluding the complement.
+
+    The keep-set helper is just a positive-API wrapper: keeping a set of vertices must
+    produce a byte-identical patch to excluding every other vertex via create_patch_file.
+    """
+    vertices = mock_surface_data["vertices"]
+    faces = mock_surface_data["faces"]
+
+    keep = np.array([1, 2, 3])  # flatten everything except vertex 0
+    excluded = np.setdiff1d(np.arange(len(vertices)), keep)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        keep_file = os.path.join(temp_dir, "keep.patch")
+        excl_file = os.path.join(temp_dir, "excl.patch")
+
+        _, keep_vertices = create_patch_from_keep(keep_file, vertices, faces, keep)
+        _, excl_vertices = create_patch_file(
+            excl_file, vertices, faces, {"excluded": excluded}
+        )
+
+        # Same included vertices, and byte-identical files.
+        assert [v[0] for v in keep_vertices] == [v[0] for v in excl_vertices]
+        with open(keep_file, "rb") as a, open(excl_file, "rb") as b:
+            assert a.read() == b.read()
+
+
+def test_create_patch_from_keep_rejects_empty_keep_set(mock_surface_data):
+    """An empty keep-set would produce a zero-vertex patch, so it must raise."""
+    vertices = mock_surface_data["vertices"]
+    faces = mock_surface_data["faces"]
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        keep_file = os.path.join(temp_dir, "keep.patch")
+        with pytest.raises(ValueError):
+            create_patch_from_keep(
+                keep_file, vertices, faces, np.array([], dtype=np.int64)
+            )
+
+
+def test_create_patch_from_keep_rejects_boolean_mask(mock_surface_data):
+    """A boolean mask would silently be read as indices {0, 1}, so it must raise."""
+    vertices = mock_surface_data["vertices"]
+    faces = mock_surface_data["faces"]
+    mask = np.ones(len(vertices), dtype=bool)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        keep_file = os.path.join(temp_dir, "keep.patch")
+        with pytest.raises(ValueError, match="boolean mask"):
+            create_patch_from_keep(keep_file, vertices, faces, mask)
+
+
+def test_create_patch_from_keep_rejects_out_of_range_index(mock_surface_data):
+    """An out-of-range keep index must raise rather than silently corrupt the patch."""
+    vertices = mock_surface_data["vertices"]
+    faces = mock_surface_data["faces"]
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        keep_file = os.path.join(temp_dir, "keep.patch")
+        with pytest.raises(ValueError):
+            create_patch_from_keep(
+                keep_file, vertices, faces, np.array([len(vertices)])
+            )
+
+
 def test_create_patch_file_uint32_faces(mock_surface_data_uint32):
     """
     Test creating a patch file with uint32 face indices.
@@ -213,9 +282,9 @@ def test_create_patch_file_uint32_faces(mock_surface_data_uint32):
                 if stored_idx < 0:
                     # Verify the stored index decodes correctly back to original
                     decoded_idx = -(stored_idx + 1)
-                    assert decoded_idx >= 0, (
-                        f"Decoded index should be non-negative, got {decoded_idx}"
-                    )
+                    assert (
+                        decoded_idx >= 0
+                    ), f"Decoded index should be non-negative, got {decoded_idx}"
 
 
 def test_write_patch_uint32_indices():
@@ -225,7 +294,7 @@ def test_write_patch_uint32_indices():
     This test verifies that write_patch correctly handles original_indices
     arrays with uint32 dtype without unsigned integer overflow.
     """
-    from autoflatten.freesurfer import write_patch, read_patch
+    from autoflatten.io import write_patch, read_patch
 
     # Create test data with uint32 indices (the problematic dtype)
     n_vertices = 50
@@ -243,9 +312,9 @@ def test_write_patch_uint32_indices():
         # Verify file size is correct
         expected_size = 8 + n_vertices * 16
         actual_size = os.path.getsize(patch_file)
-        assert actual_size == expected_size, (
-            f"File size mismatch: expected {expected_size}, got {actual_size}"
-        )
+        assert (
+            actual_size == expected_size
+        ), f"File size mismatch: expected {expected_size}, got {actual_size}"
 
         # Read back and verify
         read_vertices, read_indices, read_is_border = read_patch(patch_file)
@@ -267,7 +336,7 @@ def test_patch_follows_freesurfer_convention():
     This test ensures we don't regress to the inverted convention.
     """
     import struct
-    from autoflatten.freesurfer import write_patch
+    from autoflatten.io import write_patch
 
     n_vertices = 10
     vertices = np.random.rand(n_vertices, 3).astype(np.float32)
@@ -294,19 +363,19 @@ def test_patch_follows_freesurfer_convention():
                 if is_border[i]:
                     # Border vertices should have NEGATIVE index -(vno+1)
                     expected_raw = -(expected_vno + 1)
-                    assert raw_idx < 0, (
-                        f"Border vertex {i} should have negative index, got {raw_idx}"
-                    )
+                    assert (
+                        raw_idx < 0
+                    ), f"Border vertex {i} should have negative index, got {raw_idx}"
                 else:
                     # Interior vertices should have POSITIVE index (vno+1)
                     expected_raw = expected_vno + 1
-                    assert raw_idx > 0, (
-                        f"Interior vertex {i} should have positive index, got {raw_idx}"
-                    )
+                    assert (
+                        raw_idx > 0
+                    ), f"Interior vertex {i} should have positive index, got {raw_idx}"
 
-                assert raw_idx == expected_raw, (
-                    f"Vertex {i}: expected raw index {expected_raw}, got {raw_idx}"
-                )
+                assert (
+                    raw_idx == expected_raw
+                ), f"Vertex {i}: expected raw index {expected_raw}, got {raw_idx}"
 
 
 def test_read_freesurfer_label():
@@ -361,7 +430,7 @@ def test_create_label_file(monkeypatch):
         return coords, polys
 
     # Apply the monkeypatch
-    monkeypatch.setattr("autoflatten.freesurfer.load_surface", mock_load_surface)
+    monkeypatch.setattr("autoflatten.io.load_surface", mock_load_surface)
 
     # Test vertex IDs
     vertex_ids = [0, 2, 3]
@@ -656,9 +725,9 @@ class TestRunMrisFlatten:
         for filename in initial_files:
             original_mtime = initial_mtimes[filename]
             current_mtime = os.path.getmtime(surf_dir / filename)
-            assert original_mtime == current_mtime, (
-                f"File {filename} was modified (mtime changed)"
-            )
+            assert (
+                original_mtime == current_mtime
+            ), f"File {filename} was modified (mtime changed)"
 
         # Verify output files exist in output_dir (not surf_dir)
         assert os.path.exists(result)
@@ -715,9 +784,7 @@ class TestRunMrisFlatten:
         monkeypatch.setattr(fs, "_run_command", fake_run_command)
 
         # Run with debug=True
-        result = run_mris_flatten(
-            subject, hemi, str(patch_file), str(output_dir), debug=True
-        )
+        run_mris_flatten(subject, hemi, str(patch_file), str(output_dir), debug=True)
 
         # Verify temporary directory was preserved
         assert len(temp_dirs) == 1
@@ -726,9 +793,9 @@ class TestRunMrisFlatten:
         # The temp directory should still exist
         # Extract temp root from the temp_surf_dir path
         temp_root = os.path.dirname(os.path.dirname(temp_dir))
-        assert os.path.exists(temp_root), (
-            "Temporary directory should be preserved in debug mode"
-        )
+        assert os.path.exists(
+            temp_root
+        ), "Temporary directory should be preserved in debug mode"
         assert "autoflatten_" in temp_root
 
         # Clean up manually (since debug mode doesn't clean up)
@@ -736,3 +803,264 @@ class TestRunMrisFlatten:
 
         if os.path.exists(temp_root):
             shutil.rmtree(temp_root)
+
+
+def test_read_freesurfer_lut_builtin_and_custom_file(tmp_path, monkeypatch):
+    """Test FreeSurferColorLUT.txt parsing and built-in Desikan-Killiany LUT."""
+    monkeypatch.delenv("FREESURFER_HOME", raising=False)
+    lut = read_freesurfer_lut()
+    assert lut["bankssts"] == (25, 100, 40)
+    assert lut["ctx-lh-cuneus"] == (220, 20, 100)
+    assert lut["ctx-rh-pericalcarine"] == (120, 100, 60)
+    assert lut["insula"] == (255, 192, 32)
+    assert len(DESIKAN_KILLIANY_LUT) == 36
+
+    with pytest.raises(FileNotFoundError):
+        read_freesurfer_lut(tmp_path / "missing_lut.txt")
+
+    fs_home = tmp_path / "fshome"
+    fs_home.mkdir()
+    lut_file = fs_home / "FreeSurferColorLUT.txt"
+    lut_file.write_text(
+        "# FreeSurfer LUT\n"
+        "11101 ctx_lh_G_and_S_frontomargin 23 220 60 0\n"
+        "99999 custom_roi 12 34 56 0\n"
+    )
+    monkeypatch.setenv("FREESURFER_HOME", str(fs_home))
+    lut_env = read_freesurfer_lut()
+    assert lut_env["ctx_lh_G_and_S_frontomargin"] == (23, 220, 60)
+    assert lut_env["custom_roi"] == (12, 34, 56)
+
+
+def test_read_freesurfer_annot_formats_and_lut_colors(tmp_path):
+    """Test reading v2, sparse DKT-style v2, v1, and ctab-less .annot files."""
+    import nibabel as nib
+
+    # 1. Standard v2 .annot written via nibabel, including non-LUT custom parcel
+    #    and an aparc parcel with non-standard ctab RGB that should snap to FreeSurfer LUT
+    ctab = np.array(
+        [
+            [25, 5, 25, 0, 0],  # unknown -> -1
+            [
+                99,
+                88,
+                77,
+                0,
+                0,
+            ],  # pericalcarine (perturbed ctab -> snaps to LUT 120,100,60)
+            [220, 20, 100, 0, 0],  # cuneus -> LUT 220,20,100
+            [11, 22, 33, 0, 0],  # custom_visual_roi -> keeps ctab 11,22,33
+        ],
+        dtype=np.int32,
+    )
+    names = ["unknown", "pericalcarine", "cuneus", "custom_visual_roi"]
+    raw_labels = np.array([-1, 0, 1, 2, 3, 1], dtype=np.int32)
+    annot_v2 = tmp_path / "lh.aparc.annot"
+    nib.freesurfer.write_annot(str(annot_v2), raw_labels, ctab, names)
+
+    labels, parcels = read_freesurfer_annot(annot_v2)
+    assert len(parcels) == 3
+    assert [p["name"] for p in parcels] == [
+        "pericalcarine",
+        "cuneus",
+        "custom_visual_roi",
+    ]
+    assert parcels[0]["rgb"] == [120, 100, 60]
+    assert parcels[0]["hex"] == "#78643c"
+    assert parcels[1]["rgb"] == [220, 20, 100]
+    assert parcels[1]["hex"] == "#dc1464"
+    assert parcels[2]["rgb"] == [11, 22, 33]
+    assert parcels[2]["hex"] == "#0b1621"
+    np.testing.assert_array_equal(
+        labels, np.array([-1, -1, 0, 1, 2, 0], dtype=np.int32)
+    )
+
+    # 2. Sparse v2 .annot (like aparc.DKTatlas.annot where entries_to_read < max_struc)
+    sparse_path = tmp_path / "lh.aparc.DKTatlas.annot"
+    cuneus_code = 220 | (20 << 8) | (100 << 16)
+    insula_code = 255 | (192 << 8) | (32 << 16)
+    with open(sparse_path, "wb") as fp:
+        fp.write(struct.pack(">i", 4))
+        fp.write(
+            struct.pack(
+                ">8i",
+                0,
+                0,
+                1,
+                cuneus_code,
+                2,
+                insula_code,
+                3,
+                cuneus_code,
+            )
+        )
+        fp.write(struct.pack(">i", 1))  # has_ctab
+        fp.write(struct.pack(">i", -2))  # v2 format
+        fp.write(struct.pack(">i", 36))  # max_struc = 36 (sparse!)
+        orig = b"colortable_desikan_killiany.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        fp.write(struct.pack(">i", 2))  # only 2 entries present: idx 5 & idx 35
+        for idx, nm, (r, g, b) in [
+            (5, b"cuneus\x00", (220, 20, 100)),
+            (35, b"insula\x00", (255, 192, 32)),
+        ]:
+            fp.write(struct.pack(">2i", idx, len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, 0))
+
+    s_labels, s_parcels = read_freesurfer_annot(sparse_path)
+    assert [p["name"] for p in s_parcels] == ["cuneus", "insula"]
+    assert [p["annot_index"] for p in s_parcels] == [5, 35]
+    assert s_parcels[1]["rgb"] == [255, 192, 32]
+    np.testing.assert_array_equal(s_labels, np.array([-1, 0, 1, 0], dtype=np.int32))
+
+    # 3. No-ctab .annot fallback (recovers RGB + name from FreeSurfer LUT)
+    no_ctab_path = tmp_path / "lh.noctab.annot"
+    lingual_code = 225 | (140 << 8) | (140 << 16)
+    with open(no_ctab_path, "wb") as fp:
+        fp.write(struct.pack(">i", 3))
+        fp.write(struct.pack(">6i", 0, 0, 1, lingual_code, 2, cuneus_code))
+        fp.write(struct.pack(">i", 0))  # has_ctab = 0
+
+    nc_labels, nc_parcels = read_freesurfer_annot(no_ctab_path, hemi="lh")
+    names_by_id = {p["id"]: p["name"] for p in nc_parcels}
+    assert names_by_id[int(nc_labels[1])] == "lingual"
+    assert names_by_id[int(nc_labels[2])] == "cuneus"
+    assert int(nc_labels[0]) == -1
+
+
+def test_parse_patch_bytes_and_hardened_parsers_edge_cases(tmp_path):
+    """Cover hardened bounds and error branches in parse_patch_bytes, read_patch, extract_patch_faces, and read_freesurfer_annot."""
+    from autoflatten.io import (
+        extract_patch_faces,
+        parse_patch_bytes,
+        read_freesurfer_annot,
+        read_patch,
+    )
+
+    # parse_patch_bytes errors
+    for bad in (
+        b"",
+        b"\x00\x00\x00\x01",  # < 8 bytes
+        struct.pack(">2i", -2, 1),  # bad version
+        struct.pack(">2i", -1, -5),  # negative nverts
+        struct.pack(">2i", -1, 10_000_000),  # exceeds max verts
+        struct.pack(">2i", -1, 2) + b"\x00" * 10,  # truncated body
+        struct.pack(">2i", -1, 1)
+        + struct.pack(">i3f", 0, 1.0, 2.0, 3.0),  # zero vertex id
+        struct.pack(">2i", -1, 1)
+        + struct.pack(">i3f", 1, float("nan"), 0.0, 0.0),  # non-finite coord
+    ):
+        with pytest.raises(ValueError):
+            parse_patch_bytes(bad)
+
+    # read_patch rejects non-regular path (directory) and bad file
+    with pytest.raises((ValueError, OSError)):
+        read_patch(str(tmp_path))
+
+    # extract_patch_faces edge cases: empty faces, empty patch, out-of-range indices ignored safely
+    faces = np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32)
+    assert extract_patch_faces(faces, np.array([], dtype=np.int32)).shape == (0, 3)
+    assert extract_patch_faces(
+        np.zeros((0, 3), dtype=np.int32), np.array([0, 1, 2])
+    ).shape == (0, 3)
+    sub_f = extract_patch_faces(faces, np.array([0, 1, 2, 999_999_999], dtype=np.int64))
+    assert sub_f.shape == (1, 3)
+
+    # read_freesurfer_annot error cases: directory, truncated, invalid vertex count, v1 legacy ctab
+    with pytest.raises((ValueError, OSError)):
+        read_freesurfer_annot(tmp_path)
+
+    short_annot = tmp_path / "short.annot"
+    short_annot.write_bytes(b"\x00\x01")
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(short_annot)
+
+    neg_annot = tmp_path / "neg.annot"
+    neg_annot.write_bytes(struct.pack(">i", -5))
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(neg_annot)
+
+    trunc_vtx_annot = tmp_path / "trunc_vtx.annot"
+    trunc_vtx_annot.write_bytes(struct.pack(">i", 10) + b"\x00" * 8)
+    with pytest.raises(ValueError):
+        read_freesurfer_annot(trunc_vtx_annot)
+
+    # Legacy v1 ctab (tag >= 0)
+    v1_annot = tmp_path / "lh.v1.annot"
+    cuneus_code = 220 | (20 << 8) | (100 << 16)
+    with open(v1_annot, "wb") as fp:
+        fp.write(struct.pack(">i", 2))
+        fp.write(struct.pack(">4i", 0, 0, 1, cuneus_code))
+        fp.write(struct.pack(">i", 1))  # has_ctab
+        fp.write(struct.pack(">i", 2))  # v1: n_entries = 2 (positive!)
+        orig = b"legacy.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        for nm, (r, g, b) in [
+            (b"unknown\x00", (25, 5, 25)),
+            (b"cuneus\x00", (220, 20, 100)),
+        ]:
+            fp.write(struct.pack(">i", len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, 0))
+    v1_labels, v1_parcels = read_freesurfer_annot(v1_annot)
+    assert any(p["name"] == "cuneus" for p in v1_parcels)
+    assert int(v1_labels[1]) >= 0
+
+
+def test_read_freesurfer_annot_embedded_ctab_unmapped_and_t255(tmp_path):
+    """Embedded ctab keeps unmapped/negative/0 codes as -1 and preserves t=255 parcels."""
+    from autoflatten.io import read_freesurfer_annot
+
+    annot_path = tmp_path / "lh.edge_ctab.annot"
+    unknown_code = 25 | (5 << 8) | (25 << 16)
+    bankssts_code = 25 | (100 << 8) | (40 << 16)
+    t255_code = 220 | (20 << 8) | (100 << 16)
+    unlisted_code = 9 | (9 << 8) | (9 << 16)
+
+    with open(annot_path, "wb") as fp:
+        fp.write(struct.pack(">i", 6))
+        fp.write(
+            struct.pack(
+                ">12i",
+                0,
+                unknown_code,
+                1,
+                bankssts_code,
+                2,
+                t255_code,
+                3,
+                -1,
+                4,
+                unlisted_code,
+                5,
+                0,
+            )
+        )
+        fp.write(struct.pack(">i", 1))  # has_ctab
+        fp.write(struct.pack(">i", -2))  # v2 format
+        fp.write(struct.pack(">i", 3))  # max_struc
+        orig = b"edge_ctab.txt\x00"
+        fp.write(struct.pack(">i", len(orig)) + orig)
+        fp.write(struct.pack(">i", 3))  # 3 entries
+        for idx, nm, (r, g, b, t) in [
+            (0, b"unknown\x00", (25, 5, 25, 0)),
+            (1, b"bankssts\x00", (25, 100, 40, 0)),
+            (2, b"cuneus\x00", (220, 20, 100, 255)),
+        ]:
+            fp.write(struct.pack(">2i", idx, len(nm)) + nm)
+            fp.write(struct.pack(">4i", r, g, b, t))
+
+    labels, parcels = read_freesurfer_annot(annot_path)
+    assert [p["name"] for p in parcels] == ["bankssts", "cuneus"]
+    np.testing.assert_array_equal(
+        labels, np.array([-1, 0, 1, -1, -1, -1], dtype=np.int32)
+    )
+
+    # No-ctab file with negative vertex codes leaves them unlabeled (-1)
+    no_ctab_neg = tmp_path / "lh.noctab_neg.annot"
+    with open(no_ctab_neg, "wb") as fp:
+        fp.write(struct.pack(">i", 3))
+        fp.write(struct.pack(">6i", 0, -1, 1, 0, 2, bankssts_code))
+        fp.write(struct.pack(">i", 0))  # has_ctab = 0
+    nc_labels, nc_parcels = read_freesurfer_annot(no_ctab_neg, hemi="lh")
+    assert len(nc_parcels) == 1
+    np.testing.assert_array_equal(nc_labels, np.array([-1, -1, 0], dtype=np.int32))

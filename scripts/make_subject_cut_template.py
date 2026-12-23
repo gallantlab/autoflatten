@@ -11,11 +11,14 @@ subject : str
 import argparse
 import os
 
-from autoflatten.config import fsaverage_cut_template
-from autoflatten.core import ensure_continuous_cuts, map_cuts_to_subject
-from autoflatten.freesurfer import setup_freesurfer
-from autoflatten.template import identify_surface_components
-from autoflatten.utils import save_json
+from autoflatten.backend.freesurfer import setup_freesurfer
+from autoflatten.io import save_json
+from autoflatten.project import (
+    ensure_continuous_cuts,
+    fsaverage_cut_template,
+    identify_surface_components,
+    map_cuts_to_subject,
+)
 
 if not setup_freesurfer():
     raise RuntimeError(
