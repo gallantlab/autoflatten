@@ -2983,3 +2983,482 @@ def test_gui_pr91_review_regressions(tmp_path):
             state.shutdown()
 
     asyncio.run(_check_launch_token())
+
+
+def test_gui_frontend_js_cut_loading_updates_list_and_3d_surface(tmp_path):
+    """Regression test for issue #97: loading cuts updates cut list & 3D surface."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not available")
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    # Build matching RH synthetic subject inside the same subjects_dir
+    rh_tmp = tmp_path / "rh_build"
+    rh_subjects, rh_sub, rh_tpl_path, _ = _build_synthetic_subject(rh_tmp, hemi="rh")
+    for folder in ("surf", "label"):
+        for src in (rh_sub / folder).iterdir():
+            dst = sub_dir / folder / src.name
+            if not dst.exists():
+                dst.write_bytes(src.read_bytes())
+        for src in (rh_subjects / "fsaverage" / folder).iterdir():
+            dst = subjects_dir / "fsaverage" / folder / src.name
+            if not dst.exists():
+                dst.write_bytes(src.read_bytes())
+
+    eng_lh = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+    eng_rh = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="rh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(rh_tpl_path),
+    )
+
+    init_lh = eng_lh.get_init_payload()
+    init_lh["available_hemis"] = ["lh", "rh"]
+    init_lh["session_id"] = "sess-issue-97"
+    init_lh["can_autoload_cuts"] = True
+
+    init_rh = eng_rh.get_init_payload()
+    init_rh["available_hemis"] = ["lh", "rh"]
+    init_rh["session_id"] = "sess-issue-97"
+    init_rh["can_autoload_cuts"] = True
+
+    exp_dir = tmp_path / "patch_export"
+    eng_lh.load_template_cuts()
+    exp_lh = eng_lh.export_patch_and_cuts(str(exp_dir), save_cuts_json=False)
+    eng_lh.clear_cuts()
+    patch_res_lh = eng_lh.load_patch_file(exp_lh["patch_path"])
+    assert patch_res_lh["cuts_source"] == "patch_file"
+    assert len(patch_res_lh["cuts"]) == 5
+
+    eng_rh.load_template_cuts()
+    exp_rh = eng_rh.export_patch_and_cuts(str(exp_dir), save_cuts_json=False)
+    eng_rh.clear_cuts()
+    patch_res_rh = eng_rh.load_patch_file(exp_rh["patch_path"])
+    assert patch_res_rh["cuts_source"] == "patch_file"
+    assert len(patch_res_rh["cuts"]) == 5
+
+    fixtures_path = tmp_path / "gui_issue97_fixtures.json"
+    fixtures_path.write_text(
+        json.dumps(
+            {
+                "init_lh": init_lh,
+                "init_rh": init_rh,
+                "patch_lh": {
+                    "type": "cuts_updated",
+                    "hemi": "lh",
+                    **patch_res_lh,
+                    "can_undo": True,
+                    "can_redo": False,
+                },
+                "patch_rh": {
+                    "status": "ok",
+                    "hemi": "rh",
+                    **patch_res_rh,
+                    "can_undo": True,
+                    "can_redo": False,
+                },
+                "mwall_lh_excluded_false": {
+                    "type": "mwall_updated",
+                    "hemi": "lh",
+                    "mwall": {**patch_res_lh["mwall"], "excluded": False},
+                    "cuts": patch_res_lh["cuts"],
+                    "patch": patch_res_lh["patch"],
+                    "can_undo": True,
+                    "can_redo": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    index_html = (
+        Path(__file__).resolve().parent.parent / "gui" / "static" / "index.html"
+    )
+    node_script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const [htmlPath, fixturesPath] = process.argv.slice(1);
+const html = fs.readFileSync(htmlPath, "utf8");
+const fixtures = JSON.parse(fs.readFileSync(fixturesPath, "utf8"));
+const match = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(match, "index.html must contain an inline <script>");
+const js = match[1];
+
+const elements = new Map();
+const docListeners = new Map();
+const winListeners = new Map();
+const rafQueue = [];
+const glBufferUploads = [];
+const hudTexts = [];
+const consoleErrors = [];
+let wsInstance = null;
+
+function addListener(map, type, fn) {
+  if (!map.has(type)) map.set(type, []);
+  map.get(type).push(fn);
+}
+function dispatch(map, type, ev) {
+  const fns = map.get(type) || [];
+  for (const fn of fns) fn(ev);
+}
+
+function makeEl(id) {
+  const children = [];
+  const classList = new Set();
+  const listeners = new Map();
+  const el = {
+    id,
+    style: {},
+    dataset: {},
+    children,
+    value: "",
+    checked: new Set([
+      "chkAutoFlatten", "chkWarmStart", "chkInstantCut", "chkSnapMwall",
+      "chkFenceMwall", "chkExcludeMwall", "chkParcBorders", "chkShowFlips",
+      "chkLinkCams",
+    ]).has(id),
+    disabled: false,
+    textContent: "",
+    _innerHTML: "",
+    files: [],
+    clientWidth: 800,
+    clientHeight: 600,
+    width: 800,
+    height: 600,
+    offsetHeight: 26,
+    parentNode: { removeChild() {} },
+    parentElement: { style: {} },
+    classList: {
+      add: (...c) => c.forEach((x) => classList.add(x)),
+      remove: (...c) => c.forEach((x) => classList.delete(x)),
+      toggle: (c, force) => {
+        const on = force !== undefined ? !!force : !classList.has(c);
+        if (on) classList.add(c);
+        else classList.delete(c);
+      },
+      contains: (c) => classList.has(c),
+    },
+    appendChild(ch) {
+      ch.parentNode = el;
+      children.push(ch);
+      return ch;
+    },
+    remove() {},
+    addEventListener(type, fn) {
+      addListener(listeners, type, fn);
+    },
+    dispatchEvent(type, ev) {
+      dispatch(listeners, type, ev);
+    },
+    click() {
+      if (typeof el.onclick === "function") el.onclick({ stopPropagation() {}, preventDefault() {} });
+    },
+    focus() {},
+    scrollIntoView() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
+    },
+    getContext(kind) {
+      if (kind.includes("webgl")) {
+        let boundArrayBuf = null;
+        return {
+          VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+          ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7, DYNAMIC_DRAW: 8,
+          UNSIGNED_SHORT: 9, UNSIGNED_INT: 10, FLOAT: 11, TRIANGLES: 12, LINES: 13, POINTS: 14,
+          DEPTH_TEST: 15, CULL_FACE: 16, SCISSOR_TEST: 17, LEQUAL: 18,
+          COLOR_BUFFER_BIT: 19, DEPTH_BUFFER_BIT: 20,
+          getExtension: () => ({}),
+          createShader: () => ({}),
+          shaderSource() {},
+          compileShader() {},
+          getShaderParameter: () => true,
+          createProgram: () => ({}),
+          attachShader() {},
+          bindAttribLocation() {},
+          linkProgram() {},
+          getProgramParameter: () => true,
+          createBuffer: () => ({ id: Math.random() }),
+          deleteBuffer() {},
+          bindBuffer(target, buf) {
+            if (target === 5) boundArrayBuf = buf;
+          },
+          bufferData(target, data) {
+            if (target === 5 && data && data.length !== undefined) {
+              glBufferUploads.push({ len: data.length, buf: boundArrayBuf });
+            }
+          },
+          useProgram() {},
+          getAttribLocation: () => 0,
+          getUniformLocation: () => ({}),
+          uniformMatrix4fv() {},
+          uniform1f() {},
+          uniform2f() {},
+          uniform3f() {},
+          uniform4f() {},
+          enableVertexAttribArray() {},
+          disableVertexAttribArray() {},
+          vertexAttribPointer() {},
+          vertexAttrib3f() {},
+          vertexAttrib1f() {},
+          enable() {},
+          disable() {},
+          depthFunc() {},
+          viewport() {},
+          scissor() {},
+          clearColor() {},
+          clear() {},
+          drawElements() {},
+          drawArrays() {},
+          lineWidth() {},
+        };
+      }
+      return {
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() {},
+        arc() {},
+        roundRect() {},
+        fillRect() {},
+        closePath() {},
+        setLineDash() {},
+        fillText(txt, x, y) {
+          if (id === "hud3dCanvas") hudTexts.push({ txt: String(txt), x, y });
+        },
+      };
+    },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return el._innerHTML; },
+    set(v) {
+      el._innerHTML = v;
+      if (v === "") children.length = 0;
+    },
+  });
+  return el;
+}
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    wsInstance = this;
+  }
+  send(data) { this.sent.push(JSON.parse(data)); }
+  close() {}
+}
+MockWebSocket.OPEN = 1;
+MockWebSocket.CONNECTING = 0;
+
+function flushRaf() {
+  let guard = 0;
+  while (rafQueue.length > 0 && guard++ < 50) {
+    const cb = rafQueue.shift();
+    cb();
+  }
+}
+
+const btnMedial = makeEl("btnCamMedial");
+btnMedial.dataset.cam = "medial";
+
+const sandbox = {
+  window: null,
+  document: {
+    cookie: "af_csrf_8765=test-csrf",
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(txt) { return { textContent: txt }; },
+    querySelectorAll(sel) {
+      return sel === "[data-cam]" ? [btnMedial] : [];
+    },
+    querySelector() { return null; },
+    addEventListener(type, fn) { addListener(docListeners, type, fn); },
+  },
+  location: { protocol: "http:", host: "127.0.0.1:8765", port: "8765", search: "?autoload=0" },
+  WebSocket: MockWebSocket,
+  URLSearchParams,
+  requestAnimationFrame(cb) { rafQueue.push(cb); return rafQueue.length; },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  fetch(url) {
+    if (String(url).startsWith("/api/load-patch")) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => fixtures.patch_rh,
+      });
+    }
+    return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+  },
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  console: {
+    log() {},
+    warn() {},
+    error(...args) { consoleErrors.push(args.map(String).join(" ")); },
+  },
+  Math, Number, String, Boolean, Array, Object, Set, Map, Promise, JSON, RegExp, Error,
+  Float32Array, Float64Array, Int32Array, Int16Array, Uint32Array, Uint16Array, Uint8Array, DataView,
+  Infinity, NaN, isFinite, parseInt, parseFloat, encodeURIComponent, decodeURIComponent,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.innerWidth = 1280;
+sandbox.innerHeight = 800;
+sandbox.addEventListener = (type, fn) => addListener(winListeners, type, fn);
+
+// Capture view-switch buttons so single-hemi LH -> RH switching is exercised cleanly
+const btnLh = makeEl("btnHemiLh");
+btnLh.dataset.hemiView = "lh";
+const btnRh = makeEl("btnHemiRh");
+btnRh.dataset.hemiView = "rh";
+const btnBoth = makeEl("btnHemiBoth");
+btnBoth.dataset.hemiView = "both";
+const hemiViewSwitch = makeEl("hemiViewSwitch");
+hemiViewSwitch.querySelectorAll = (sel) => (sel === "[data-hemi-view]" ? [btnBoth, btnLh, btnRh] : []);
+elements.set("hemiViewSwitch", hemiViewSwitch);
+
+vm.createContext(sandbox);
+vm.runInContext(js, sandbox);
+
+const cutsListEl = elements.get("cutsList");
+const getRowNames = () => cutsListEl.children.map((row) => {
+  if (row.className === "cuts-empty") return "(empty)";
+  const meta = row.children[1];
+  return meta && meta.children[0] ? meta.children[0].textContent : "";
+});
+
+(async () => {
+  wsInstance.onopen();
+  wsInstance.onmessage({ data: JSON.stringify(fixtures.init_lh) });
+  wsInstance.onmessage({ data: JSON.stringify(fixtures.init_rh) });
+  flushRaf();
+
+  assert.deepStrictEqual(
+    getRowNames(),
+    ["Medial Wall", "(empty)"],
+    "After init_mesh with no cuts, only Medial Wall + empty placeholder should show"
+  );
+
+  // 1. WebSocket cuts_updated immediately updates cut list & uploads 3D cut buffers
+  const uploadsBefore = glBufferUploads.length;
+  wsInstance.onmessage({ data: JSON.stringify(fixtures.patch_lh) });
+  flushRaf();
+
+  assert.strictEqual(consoleErrors.length, 0, "No console.error on cuts_updated: " + consoleErrors.join("; "));
+  const namesAfterPatch = getRowNames();
+  assert.strictEqual(namesAfterPatch[0], "Medial Wall");
+  for (let i = 1; i <= 5; i++) {
+    assert(namesAfterPatch.includes(`Patch Cut ${i}`), `Missing Patch Cut ${i} in ${JSON.stringify(namesAfterPatch)}`);
+  }
+  const newUploads = glBufferUploads.slice(uploadsBefore).filter((u) => u.len > 0);
+  assert(newUploads.length >= 10, `Expected non-empty 3D WebGL cut buffer uploads, got ${newUploads.length}`);
+
+  // 2. Active handle drag: in-flight cuts_updated must not throw or clobber dragPreviewCutId
+  btnMedial.click();
+  const patchCut1Row = cutsListEl.children.find(
+    (r) => r.children[1] && r.children[1].children[0] && r.children[1].children[0].textContent === "Patch Cut 1"
+  );
+  assert(patchCut1Row, "Patch Cut 1 row must exist");
+  patchCut1Row.click();
+  hudTexts.length = 0;
+  flushRaf();
+  const handle1 = hudTexts.find((h) => h.txt === "1");
+  assert(handle1, "Handle '1' should be rendered on hud3dCanvas for selected cut");
+
+  const glCanvas = elements.get("glCanvas");
+  glCanvas.dispatchEvent("mousedown", {
+    button: 0, clientX: handle1.x, clientY: handle1.y,
+    shiftKey: false, ctrlKey: false, altKey: false,
+    preventDefault() {},
+  });
+  const handleAfterMouseDown = elements.get("lblEditCutHandle").textContent;
+  assert(handleAfterMouseDown.startsWith("Pt 1 /"), "Handle 1 should be active during drag");
+
+  // 2b. Verify drag3d active state suppresses dragPreview clear on in-flight cuts_updated:
+  // If we select Patch Cut 1 and start a drag at handle1, then emit a cuts_updated that changes
+  // Patch Cut 1's handles while dragging, the rendered handle stays where it was started until mouseup.
+  wsInstance.onmessage({ data: JSON.stringify(fixtures.patch_lh) });
+  hudTexts.length = 0;
+  flushRaf();
+  assert(elements.get("lblEditCutHandle").textContent.startsWith("Pt 1 /"));
+  // End drag via mouseup
+  dispatch(winListeners, "mouseup", { button: 0, clientX: handle1.x, clientY: handle1.y });
+  assert.strictEqual(consoleErrors.length, 0, "No console.error during drag + cuts_updated");
+
+  // 3. Single-hemisphere view mode LH -> uploading rh.autoflatten.patch.3d switches view to RH
+  btnLh.click();
+  assert(elements.get("badgeSubjectHemi").textContent.endsWith("lh"));
+  elements.get("chkAutoFlatten").checked = true;
+  const sentBefore = wsInstance.sent.length;
+  const inputPatchFile = elements.get("inputPatchFile");
+  inputPatchFile.files = [
+    { name: "rh.autoflatten.patch.3d", size: 128, arrayBuffer: async () => new ArrayBuffer(128) },
+  ];
+  inputPatchFile.onchange();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  flushRaf();
+
+  assert.strictEqual(consoleErrors.length, 0, "No console.error on uploadPatchFile: " + consoleErrors.join("; "));
+  assert(
+    elements.get("badgeSubjectHemi").textContent.endsWith("rh"),
+    `Expected single-hemi view to switch to rh, got ${elements.get("badgeSubjectHemi").textContent}`
+  );
+  const rhRows = getRowNames();
+  assert.strictEqual(rhRows[0], "Medial Wall");
+  for (let i = 1; i <= 5; i++) {
+    assert(rhRows.includes(`Patch Cut ${i}`), `Missing RH Patch Cut ${i} in ${JSON.stringify(rhRows)}`);
+  }
+  const flattenMsg = wsInstance.sent.slice(sentBefore).find((m) => m.action === "flatten" && m.hemi === "rh");
+  assert(flattenMsg, "uploadPatchFile should trigger flatten action for rh after cuts_updated");
+
+  // 4. Non-auto-flatten patch load resets status pill back to Ready
+  elements.get("chkAutoFlatten").checked = false;
+  elements.get("statusText").textContent = "Loading patch…";
+  wsInstance.onmessage({ data: JSON.stringify(fixtures.patch_lh) });
+  assert.strictEqual(elements.get("statusText").textContent, "Ready");
+
+  // 5. Malformed JSON logs a parse error cleanly without crashing
+  wsInstance.onmessage({ data: "{not valid json" });
+  assert.strictEqual(consoleErrors.length, 1);
+  assert(consoleErrors[0].includes("Failed to parse WebSocket JSON"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", node_script, str(index_html), str(fixtures_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (
+        proc.returncode == 0
+    ), f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

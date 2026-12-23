@@ -2468,6 +2468,9 @@
         hasUnsavedEdits: false,
       };
 
+      let drag3d = null;
+      let drag2d = null;
+
       function activeH() {
         return hemis[ui.activeHemi] || hemis.lh;
       }
@@ -8446,6 +8449,9 @@
               const added = findCutById(H, msg.added_cut_id);
               const handles = added ? getCut3DHandleIndices(H, added) : [];
               H.selectedWaypointIdx = handles.length > 0 ? handles.length - 1 : 0;
+            } else if (H.selectedCutId && !findCutById(H, H.selectedCutId)) {
+              H.selectedCutId = null;
+              H.selectedWaypointIdx = -1;
             }
             if (typeof msg.route_ms === "number") {
               el.teleRoute.textContent = `${msg.route_ms.toFixed(1)} ms`;
@@ -8466,6 +8472,9 @@
                 "success",
                 5000
               );
+              if (!ui.optimizing && !el.chkAutoFlatten.checked) {
+                setStatus("ready", "Ready", 100);
+              }
             }
             if (H.hemi === ui.activeHemi) {
               updatePatchUI();
@@ -8474,6 +8483,10 @@
               updateHistoryUI();
               renderCutsList();
               updateSelectedCutEditorUI();
+            }
+            if (!ui.optimizing) {
+              rebuild2DMeshForHemi(H);
+              updateQcCard();
             }
             uploadCutsToGL(H);
             request3DRender();
@@ -8824,10 +8837,17 @@
         };
 
         ws.onmessage = (ev) => {
+          let parsed;
           try {
-            handleServerMessage(JSON.parse(ev.data));
+            parsed = JSON.parse(ev.data);
           } catch (err) {
             console.error("Failed to parse WebSocket JSON:", err);
+            return;
+          }
+          try {
+            handleServerMessage(parsed);
+          } catch (err) {
+            console.error("Failed to handle WebSocket message:", err);
           }
         };
 
@@ -9546,7 +9566,6 @@
 
         // --- 3D Canvas Orbit / Pan / Zoom / Handle Drag / Native Fine Ray Picking ---
         const glCanvas = el.glCanvas;
-        let drag3d = null;
         let hover3dRaf = false;
         let pendingHover3dCoords = null;
 
@@ -9943,7 +9962,6 @@
 
         // --- 2D Canvas Pan / Zoom / Hover Sync / Active Hemi Click ---
         const flatCanvas = el.flatCanvas;
-        let drag2d = null;
         let hover2dRaf = false;
         let pendingHover2dCoords = null;
 
@@ -10336,7 +10354,9 @@
             loadBtn.textContent = "Load";
             loadBtn.onclick = () => {
               const targetH = patchModalState.targetHemi;
-              if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
+              if (ui.viewMode !== "both" && ui.viewMode !== targetH && hemis[targetH] && hemis[targetH].loaded) {
+                setHemiViewMode(targetH);
+              } else if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
                 setActiveHemi(targetH, false);
               }
               closeLoadPatchModal();
@@ -10412,7 +10432,9 @@
             throw new Error(data.error || `HTTP ${resp.status}`);
           }
           closeLoadPatchModal();
-          if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
+          if (ui.viewMode !== "both" && ui.viewMode !== targetH && hemis[targetH] && hemis[targetH].loaded) {
+            setHemiViewMode(targetH);
+          } else if (targetH !== ui.activeHemi && hemis[targetH] && hemis[targetH].loaded) {
             setActiveHemi(targetH, false);
           }
           handleServerMessage({
