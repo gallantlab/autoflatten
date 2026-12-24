@@ -2983,3 +2983,299 @@ def test_gui_pr91_review_regressions(tmp_path):
             state.shutdown()
 
     asyncio.run(_check_launch_token())
+
+
+def test_template_mode_parcel_selection_and_annot_upload(tmp_path):
+    """Test parcel-click sub-patches, .annot upload, and Template Mode round-trip."""
+    import asyncio
+
+    import nibabel as nib
+    import tornado.httpclient as tornado_hc
+    import tornado.httpserver as tornado_hs
+    import tornado.netutil as tornado_nu
+    import tornado.websocket as tornado_ws
+
+    from autoflatten.gui.engine import RealtimeFlattenEngine
+    from autoflatten.gui.server import make_app
+
+    subjects_dir, sub_dir, tpl_path, _ = _build_synthetic_subject(tmp_path, hemi="lh")
+    # Populate fsaverage with full lh/rh geometry & sub_dir with rh so we can test
+    # authoring on fsaverage across both hemis plus subject -> fsaverage export
+    fsavg_dir = subjects_dir / "fsaverage"
+    for fname in ("inflated", "fiducial", "smoothwm", "pial", "sphere.reg", "curv"):
+        src_f = sub_dir / "surf" / f"lh.{fname}"
+        if src_f.is_file():
+            for dst_d in (sub_dir, fsavg_dir):
+                for h_out in ("lh", "rh"):
+                    dst_f = dst_d / "surf" / f"{h_out}.{fname}"
+                    if not dst_f.exists():
+                        dst_f.write_bytes(src_f.read_bytes())
+
+    # Create a synthetic .annot file with 4 clean quadrant parcels
+    pts_lh, _ = nib.freesurfer.read_geometry(str(sub_dir / "surf" / "lh.inflated"))
+    n_v = len(pts_lh)
+    labels = np.zeros(n_v, dtype=np.int32)
+    labels[(pts_lh[:, 0] >= 0) & (pts_lh[:, 1] >= 0)] = 0
+    labels[(pts_lh[:, 0] < 0) & (pts_lh[:, 1] >= 0)] = 1
+    labels[(pts_lh[:, 0] < 0) & (pts_lh[:, 1] < 0)] = 2
+    labels[(pts_lh[:, 0] >= 0) & (pts_lh[:, 1] < 0)] = 3
+    ctab = np.array(
+        [
+            [220, 40, 40, 0, 0],
+            [40, 180, 40, 0, 0],
+            [40, 80, 220, 0, 0],
+            [200, 160, 30, 0, 0],
+        ],
+        dtype=np.int32,
+    )
+    names = [b"temporalpole", b"superiortemporal", b"frontalpole", b"occipital"]
+    annot_lh = tmp_path / "lh.custom_atl.annot"
+    annot_rh = tmp_path / "rh.custom_atl.annot"
+    nib.freesurfer.write_annot(str(annot_lh), labels, ctab, names)
+    nib.freesurfer.write_annot(str(annot_rh), labels, ctab, names)
+
+    tpl_dir = tmp_path / "tpl_library"
+    parc_dir = tmp_path / "parc_library"
+    fsavg_dir = subjects_dir / "fsaverage"
+
+    eng_lh = RealtimeFlattenEngine(
+        str(fsavg_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+        templates_dir=str(tpl_dir),
+        parcellations_dir=str(parc_dir),
+    )
+    eng_rh = RealtimeFlattenEngine(
+        str(fsavg_dir),
+        hemi="rh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+        templates_dir=str(tpl_dir),
+        parcellations_dir=str(parc_dir),
+    )
+
+    # 1. Session-only .annot upload must NOT create parc_library on disk
+    up_res = eng_lh.load_parcellation_bytes(
+        annot_lh.read_bytes(), filename="lh.custom_atl.annot", save_to_library=False
+    )
+    assert up_res["saved_path"] is None
+    assert not parc_dir.exists()
+    assert up_res["parcellation"]["id"] == "custom_atl"
+    assert any(p["id"] == "custom_atl" for p in eng_lh.list_parcellations())
+
+    # 2. Saving .annot to library persists it and makes it discoverable
+    up_rh = eng_rh.load_parcellation_bytes(
+        annot_rh.read_bytes(), filename="rh.custom_atl.annot", save_to_library=True
+    )
+    assert up_rh["saved_path"] is not None
+    assert (parc_dir / "rh.custom_atl.annot").is_file()
+
+    # 3. Parcel-click sub-patch selection + undo/redo
+    p_payload = eng_lh.set_subpatch_parcels(
+        parcellation_id="custom_atl",
+        parcel_names=["temporalpole", "superiortemporal"],
+    )
+    assert p_payload["mode"] == "parcels"
+    assert p_payload["is_subpatch"] is True
+    assert p_payload["parcellation_id"] == "custom_atl"
+    assert len(p_payload["parcel_ids"]) == 2
+    assert p_payload["n_fine"] > 0
+
+    undo_res = eng_lh.undo()
+    assert undo_res["changed"] is True
+    assert undo_res["patch"]["is_subpatch"] is False
+    redo_res = eng_lh.redo()
+    assert redo_res["changed"] is True
+    assert redo_res["patch"]["mode"] == "parcels"
+
+    # 4. Template export from fsaverage (exact) and from non-fsaverage subject (sphere.reg mapped)
+    h_dict, h_sum = eng_lh.build_template_hemi_dict()
+    assert "lh_excluded" in h_dict
+    assert h_sum["kind"] == "subpatch"
+    assert h_sum["mapped_to_fsaverage"] is False
+
+    eng_subj = RealtimeFlattenEngine(
+        str(sub_dir),
+        hemi="lh",
+        subjects_dir=str(subjects_dir),
+        target_coarse_faces=4000,
+        template_path=str(tpl_path),
+    )
+    eng_subj.set_subpatch_preset("atl")
+    s_dict, s_sum = eng_subj.build_template_hemi_dict()
+    assert "lh_excluded" in s_dict
+    assert len(s_dict["lh_excluded"]) > 0
+
+    # 5. End-to-end Tornado Template Mode WS + HTTP endpoints
+    async def _run_server_flow():
+        app, state = make_app(
+            engines={"lh": eng_lh, "rh": eng_rh},
+            export_dir=str(tmp_path / "exp"),
+            bind_host="127.0.0.1",
+            gui_mode="template",
+            templates_dir=str(tpl_dir),
+            parcellations_dir=str(parc_dir),
+            initial_template_name="atl",
+        )
+        sockets = tornado_nu.bind_sockets(0, "127.0.0.1")
+        http_server = tornado_hs.HTTPServer(app)
+        http_server.add_sockets(sockets)
+        port = sockets[0].getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        client = tornado_hc.AsyncHTTPClient()
+        try:
+            # Health reports gui_mode="template"
+            hr = await client.fetch(f"{base}/api/health")
+            hdata = json.loads(hr.body)
+            assert hdata["gui_mode"] == "template"
+
+            # Upload lh.custom_atl.annot over HTTP POST /api/load-parcellation
+            up_resp = await client.fetch(
+                tornado_hc.HTTPRequest(
+                    f"{base}/api/load-parcellation?hemi=lh&filename=lh.custom_atl.annot&save_to_library=1",
+                    method="POST",
+                    headers={
+                        "X-AutoFlatten-Token": state.csrf_token,
+                        "Content-Type": "application/octet-stream",
+                    },
+                    body=annot_lh.read_bytes(),
+                )
+            )
+            assert up_resp.code == 200
+            assert (parc_dir / "lh.custom_atl.annot").is_file()
+
+            # Connect WebSocket and verify init_mesh carries template mode metadata
+            ws_req = tornado_hc.HTTPRequest(
+                f"ws://127.0.0.1:{port}/ws",
+                headers={"Origin": base},
+            )
+            ws = await tornado_ws.websocket_connect(ws_req)
+            try:
+                init_msgs = []
+                for _ in range(2):
+                    raw = await asyncio.wait_for(ws.read_message(), timeout=10.0)
+                    init_msgs.append(json.loads(raw))
+                assert all(m["gui_mode"] == "template" for m in init_msgs)
+                assert all(m["initial_template_name"] == "atl" for m in init_msgs)
+
+                # Sync parcel selection across both hemispheres via WS set_patch
+                await ws.write_message(
+                    json.dumps(
+                        {
+                            "action": "set_patch",
+                            "hemi": "lh",
+                            "patch_type": "parcels",
+                            "parcellation_id": "custom_atl",
+                            "parcel_names": ["temporalpole", "superiortemporal"],
+                            "sync_other_hemi": True,
+                            "auto_flatten": False,
+                        }
+                    )
+                )
+                patch_msgs = {}
+                for _ in range(2):
+                    raw = await asyncio.wait_for(ws.read_message(), timeout=10.0)
+                    pm = json.loads(raw)
+                    assert pm["type"] == "patch_updated"
+                    patch_msgs[pm["hemi"]] = pm["patch"]
+                assert patch_msgs["lh"]["mode"] == "parcels"
+                assert patch_msgs["rh"]["mode"] == "parcels"
+
+                # Save combined LH+RH template to library
+                await ws.write_message(
+                    json.dumps(
+                        {
+                            "action": "save_template",
+                            "name": "atl",
+                            "hemis": ["lh", "rh"],
+                            "save_to_library": True,
+                            "overwrite": False,
+                        }
+                    )
+                )
+                saved_msg = json.loads(
+                    await asyncio.wait_for(ws.read_message(), timeout=10.0)
+                )
+                assert saved_msg["type"] == "template_saved"
+                assert saved_msg["name"] == "atl"
+                assert saved_msg["patch_name"] == "atl"
+                assert Path(saved_msg["path"]).is_file()
+                assert "--template-file atl" in saved_msg["cli_command"]
+
+                saved_json = json.loads(Path(saved_msg["path"]).read_text())
+                assert saved_json["patch_name"] == "atl"
+                assert "lh_excluded" in saved_json and "rh_excluded" in saved_json
+
+                # Saving again without overwrite emits template_save_conflict
+                await ws.write_message(
+                    json.dumps(
+                        {
+                            "action": "save_template",
+                            "name": "atl",
+                            "hemis": ["lh", "rh"],
+                            "save_to_library": True,
+                            "overwrite": False,
+                        }
+                    )
+                )
+                conf_msg = json.loads(
+                    await asyncio.wait_for(ws.read_message(), timeout=10.0)
+                )
+                assert conf_msg["type"] == "template_save_conflict"
+
+                # GET /api/templates lists the newly saved template
+                tr = await client.fetch(f"{base}/api/templates")
+                tdata = json.loads(tr.body)
+                assert any(
+                    t["name"] == "atl" and t["kind"] == "subpatch"
+                    for t in tdata["templates"]
+                )
+
+                # Clear and reload via load_saved_template WS action
+                eng_lh.clear_subpatch()
+                eng_rh.clear_subpatch()
+                await ws.write_message(
+                    json.dumps(
+                        {
+                            "action": "load_saved_template",
+                            "template_name": "atl",
+                            "hemi": "both",
+                            "auto_flatten": False,
+                        }
+                    )
+                )
+                reloaded = {}
+                for _ in range(2):
+                    rm = json.loads(
+                        await asyncio.wait_for(ws.read_message(), timeout=10.0)
+                    )
+                    assert rm["type"] == "cuts_updated"
+                    reloaded[rm["hemi"]] = rm["patch"]
+                assert reloaded["lh"]["is_subpatch"] is True
+                assert reloaded["rh"]["is_subpatch"] is True
+
+                # Upload template JSON over HTTP POST /api/load-template
+                up_tpl = await client.fetch(
+                    tornado_hc.HTTPRequest(
+                        f"{base}/api/load-template?filename=atl.json",
+                        method="POST",
+                        headers={
+                            "X-AutoFlatten-Token": state.csrf_token,
+                            "Content-Type": "application/json",
+                        },
+                        body=Path(saved_msg["path"]).read_bytes(),
+                    )
+                )
+                assert up_tpl.code == 200
+                up_tpl_data = json.loads(up_tpl.body)
+                assert len(up_tpl_data["hemis"]) == 2
+            finally:
+                ws.close()
+        finally:
+            http_server.stop()
+            state.shutdown()
+
+    asyncio.run(_run_server_flow())

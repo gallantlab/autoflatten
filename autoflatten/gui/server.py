@@ -37,6 +37,14 @@ from autoflatten.gui.engine import (
     sanitize_export_suffix,
     suggest_next_suffix,
 )
+from autoflatten.project import (
+    get_parcellations_dir,
+    get_templates_dir,
+    list_templates,
+    sanitize_patch_name,
+    sanitize_template_name,
+    save_template_json,
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -103,6 +111,12 @@ class ServerState:
         auth_token: str | None = None,
         default_export_suffix: str = "",
         browser_launch_token: str | None = None,
+        gui_mode: str = "edit",
+        templates_dir: str | None = None,
+        parcellations_dir: str | None = None,
+        initial_template_name: str = "",
+        template_output_path: str | None = None,
+        has_explicit_template: bool = False,
     ):
         if engines is not None and len(engines) > 0:
             self.engines: dict[str, RealtimeFlattenEngine] = dict(engines)
@@ -114,6 +128,16 @@ class ServerState:
         self.hemis: list[str] = list(self.engines.keys())
         self.default_hemi: str = self.hemis[0]
         self.export_dir = export_dir
+        self.gui_mode: str = "template" if gui_mode == "template" else "edit"
+        self.templates_dir: str | None = templates_dir
+        self.parcellations_dir: str | None = parcellations_dir
+        self.initial_template_name: str = (
+            sanitize_template_name(initial_template_name)
+            if str(initial_template_name or "").strip()
+            else ""
+        )
+        self.template_output_path: str | None = template_output_path
+        self.has_explicit_template: bool = bool(has_explicit_template)
         self.bind_host = bind_host
         self.allowed_hosts: frozenset[str] = _allowed_hosts_for_bind(bind_host)
         self.auth_token: str | None = auth_token
@@ -380,6 +404,7 @@ class HealthHandler(_SecurityMixin, tornado.web.RequestHandler):
         primary = per_hemi[eng.hemi]
         payload = {
             "status": "ok",
+            "gui_mode": self.state.gui_mode,
             "solver": eng._backend.name,
             "subject": eng.subject,
             "hemi": "both" if len(self.state.hemis) > 1 else eng.hemi,
@@ -606,6 +631,277 @@ class LoadPatchUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
         )
 
 
+class TemplatesListHandler(_SecurityMixin, tornado.web.RequestHandler):
+    """Return available library and built-in templates on ``GET /api/templates``."""
+
+    def initialize(self, state: ServerState) -> None:
+        self.state = state
+
+    def get(self) -> None:
+        tpl_dir = str(get_templates_dir(self.state.templates_dir))
+        templates = list_templates(self.state.templates_dir)
+        self.set_header("Content-Type", "application/json")
+        self.set_header("Cache-Control", "no-store")
+        self.finish(json.dumps({"templates_dir": tpl_dir, "templates": templates}))
+
+
+class LoadParcellationUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
+    """Upload and load a FreeSurfer ``.annot`` file via ``POST /api/load-parcellation``."""
+
+    def initialize(self, state: ServerState) -> None:
+        self.state = state
+
+    async def post(self) -> None:
+        origin = self.request.headers.get("Origin", "")
+        if origin and not self._is_origin_allowed(origin):
+            self.set_status(403)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Forbidden Origin."}))
+            return
+
+        csrf_hdr = self.request.headers.get("X-AutoFlatten-Token", "")
+        if not csrf_hdr or not secrets.compare_digest(csrf_hdr, self.state.csrf_token):
+            self.set_status(403)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Missing or invalid CSRF token."}))
+            return
+
+        raw_name = self.request.headers.get(
+            "X-Parcellation-Filename"
+        ) or self.get_query_argument("filename", default="uploaded.annot")
+        safe_name = Path(str(raw_name)).name[:128] or "uploaded.annot"
+        raw_hemi = self.get_query_argument("hemi", default="").strip().lower()
+        if not raw_hemi:
+            lname = safe_name.lower()
+            if lname.startswith("lh."):
+                raw_hemi = "lh"
+            elif lname.startswith("rh."):
+                raw_hemi = "rh"
+            else:
+                raw_hemi = self.state.default_hemi
+        try:
+            eng = self.state.get_engine(raw_hemi)
+        except ValueError as exc:
+            self.set_status(404)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": str(exc)}))
+            return
+
+        raw_body = self.request.body or b""
+        if len(raw_body) == 0:
+            self.set_status(400)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Uploaded parcellation file is empty."}))
+            return
+        if len(raw_body) > _MAX_PATCH_UPLOAD_BYTES:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps(
+                    {
+                        "error": (
+                            f"Uploaded parcellation exceeds maximum size "
+                            f"({_MAX_PATCH_UPLOAD_BYTES // (1024 * 1024)} MB)."
+                        )
+                    }
+                )
+            )
+            return
+
+        save_to_lib = self.get_query_argument(
+            "save_to_library", default="0"
+        ).lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+        if not self.state.try_acquire_job_slot():
+            self.set_status(503)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps(
+                    {
+                        "error": "Server busy: too many pending jobs. Please wait a moment."
+                    }
+                )
+            )
+            return
+
+        def _do_load() -> dict[str, Any]:
+            try:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        return eng.load_parcellation_bytes(
+                            raw_body,
+                            filename=safe_name,
+                            save_to_library=save_to_lib,
+                        )
+                    finally:
+                        self.state.is_busy = False
+            finally:
+                self.state.release_job_slot()
+
+        try:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(self.state.executor, _do_load)
+        except Exception as exc:
+            traceback.print_exc()
+            self.set_status(400 if isinstance(exc, ValueError) else 500)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": _safe_error_message(exc)}))
+            return
+
+        # Broadcast updated parcellation to active WebSocket clients
+        ws_msg = json.dumps(
+            {
+                "type": "parcellation_updated",
+                "hemi": eng.hemi,
+                "parcellation": res["parcellation"],
+                "parcellations": res["parcellations"],
+                "saved_path": res.get("saved_path"),
+            }
+        )
+        for client in self.state.active_clients():
+            if not getattr(client, "_closed", True):
+                client.ioloop.add_callback(client._safe_write, ws_msg)
+
+        self.set_header("Content-Type", "application/json")
+        self.set_header("Cache-Control", "no-store")
+        self.finish(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "hemi": eng.hemi,
+                    "parcellation": {
+                        "id": res["parcellation"]["id"],
+                        "label": res["parcellation"]["label"],
+                        "n_parcels": res["parcellation"]["n_parcels"],
+                    },
+                    "parcellations": res["parcellations"],
+                    "saved_path": res.get("saved_path"),
+                }
+            )
+        )
+
+
+class LoadTemplateUploadHandler(_SecurityMixin, tornado.web.RequestHandler):
+    """Upload and load a template JSON file across loaded hemispheres via ``POST /api/load-template``."""
+
+    def initialize(self, state: ServerState) -> None:
+        self.state = state
+
+    async def post(self) -> None:
+        origin = self.request.headers.get("Origin", "")
+        if origin and not self._is_origin_allowed(origin):
+            self.set_status(403)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Forbidden Origin."}))
+            return
+
+        csrf_hdr = self.request.headers.get("X-AutoFlatten-Token", "")
+        if not csrf_hdr or not secrets.compare_digest(csrf_hdr, self.state.csrf_token):
+            self.set_status(403)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Missing or invalid CSRF token."}))
+            return
+
+        raw_body = self.request.body or b""
+        if len(raw_body) == 0:
+            self.set_status(400)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": "Uploaded template file is empty."}))
+            return
+        if len(raw_body) > _MAX_PATCH_UPLOAD_BYTES:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps(
+                    {
+                        "error": (
+                            f"Uploaded template exceeds maximum size "
+                            f"({_MAX_PATCH_UPLOAD_BYTES // (1024 * 1024)} MB)."
+                        )
+                    }
+                )
+            )
+            return
+
+        raw_name = self.request.headers.get(
+            "X-Template-Filename"
+        ) or self.get_query_argument("filename", default="uploaded_template.json")
+        safe_name = Path(str(raw_name)).name[:128] or "uploaded_template.json"
+
+        if not self.state.try_acquire_job_slot():
+            self.set_status(503)
+            self.set_header("Content-Type", "application/json")
+            self.finish(
+                json.dumps(
+                    {
+                        "error": "Server busy: too many pending jobs. Please wait a moment."
+                    }
+                )
+            )
+            return
+
+        self.state.bump_seqs(list(self.state.hemis))
+
+        def _do_load() -> list[dict[str, Any]]:
+            try:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        loaded: list[dict[str, Any]] = []
+                        last_err: Exception | None = None
+                        for h in self.state.hemis:
+                            eng = self.state.engines[h]
+                            try:
+                                res = eng.load_template_bytes(raw_body, label=safe_name)
+                                loaded.append(
+                                    {
+                                        "hemi": h,
+                                        **res,
+                                        **eng.get_history_payload(),
+                                    }
+                                )
+                            except ValueError as exc:
+                                last_err = exc
+                        if not loaded:
+                            if last_err is not None:
+                                raise last_err
+                            raise ValueError(
+                                "Uploaded template did not match any loaded hemisphere."
+                            )
+                        return loaded
+                    finally:
+                        self.state.is_busy = False
+            finally:
+                self.state.release_job_slot()
+
+        try:
+            loop = asyncio.get_running_loop()
+            loaded_list = await loop.run_in_executor(self.state.executor, _do_load)
+        except Exception as exc:
+            traceback.print_exc()
+            self.set_status(400 if isinstance(exc, ValueError) else 500)
+            self.set_header("Content-Type", "application/json")
+            self.finish(json.dumps({"error": _safe_error_message(exc)}))
+            return
+
+        self.set_header("Content-Type", "application/json")
+        self.set_header("Cache-Control", "no-store")
+        self.finish(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "filename": safe_name,
+                    "hemis": loaded_list,
+                }
+            )
+        )
+
+
 class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler):
     """Bidirectional WebSocket protocol for interactive cutting and live flattening."""
 
@@ -640,6 +936,9 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 total_startup_ms = float(
                     round(sum(e.startup_ms for e in self.state.engines.values()), 2)
                 )
+                avail_templates = list_templates(self.state.templates_dir)
+                tpl_dir_str = str(get_templates_dir(self.state.templates_dir))
+                parc_dir_str = str(get_parcellations_dir(self.state.parcellations_dir))
                 for h in avail_hemis:
                     if self._closed:
                         return
@@ -647,6 +946,14 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                     with eng._read_lock:
                         payload = eng.get_init_payload()
                     payload["session_id"] = self.state.session_id
+                    payload["gui_mode"] = self.state.gui_mode
+                    payload["templates_dir"] = tpl_dir_str
+                    payload["parcellations_dir"] = parc_dir_str
+                    payload["initial_template_name"] = self.state.initial_template_name
+                    payload["template_output_path"] = self.state.template_output_path
+                    payload["has_explicit_template"] = self.state.has_explicit_template
+                    payload["available_templates"] = avail_templates
+                    payload["template_summary"] = eng.get_template_hemi_summary()
                     payload["available_hemis"] = avail_hemis
                     payload["total_startup_ms"] = total_startup_ms
                     payload["can_autoload_cuts"] = eng.can_autoload_cuts(
@@ -1142,13 +1449,20 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                 return
             patch_type = str(msg.get("patch_type", "full")).lower()
             auto_flatten = bool(msg.get("auto_flatten", True))
+            sync_other_hemi = bool(msg.get("sync_other_hemi", False))
             h = eng.hemi
+            bump_list = (
+                list(self.state.hemis)
+                if (patch_type == "parcels" and sync_other_hemi)
+                else [h]
+            )
 
             def task(seqs: dict[str, int]) -> None:
                 seq = seqs[h]
                 with self.state.lock:
                     self.state.is_busy = True
                     try:
+                        updated_hemis: list[str] = [h]
                         if patch_type == "full":
                             if "apply_cuts" in msg:
                                 eng.apply_cuts_in_subpatch = bool(msg["apply_cuts"])
@@ -1244,6 +1558,40 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                                 ),
                                 name=clean_pname,
                             )
+                        elif patch_type == "parcels":
+                            raw_pids = msg.get("parcel_ids")
+                            raw_pnames = msg.get("parcel_names")
+                            parc_id = (
+                                str(msg["parcellation_id"]).strip()
+                                if isinstance(msg.get("parcellation_id"), str)
+                                and msg["parcellation_id"].strip()
+                                else None
+                            )
+                            raw_pname = msg.get("name")
+                            clean_pname = (
+                                str(raw_pname).strip()[:_MAX_NAME_LEN]
+                                if isinstance(raw_pname, str) and raw_pname.strip()
+                                else None
+                            )
+                            patch_payload = eng.set_subpatch_parcels(
+                                parcellation_id=parc_id,
+                                parcel_ids=(
+                                    [int(x) for x in raw_pids]
+                                    if isinstance(raw_pids, list)
+                                    else None
+                                ),
+                                parcel_names=(
+                                    [str(x) for x in raw_pnames]
+                                    if isinstance(raw_pnames, list)
+                                    else None
+                                ),
+                                apply_cuts=(
+                                    bool(msg["apply_cuts"])
+                                    if "apply_cuts" in msg
+                                    else None
+                                ),
+                                name=clean_pname,
+                            )
                         elif patch_type == "options":
                             patch_payload = eng.set_subpatch_options(
                                 apply_cuts=bool(msg.get("apply_cuts", False))
@@ -1259,16 +1607,71 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
                                 **eng.get_history_payload(),
                             }
                         )
-                        if auto_flatten and seq == self.state.current_seq(h):
-                            eng.flatten_streaming(
-                                warm_start=False,
-                                on_event=self._emit_from_worker,
-                                should_cancel=lambda: seq != self.state.current_seq(h),
+
+                        # Optionally mirror parcel-based patch to the opposite hemisphere by parcel names
+                        if patch_type == "parcels" and sync_other_hemi:
+                            active_pid = eng.patch_parcellation_id
+                            fine_entry = (
+                                eng._parcellation_fine_cache.get(active_pid)
+                                if active_pid
+                                else None
                             )
+                            if fine_entry is not None and eng.patch_parcel_ids:
+                                sel_names = [
+                                    str(fine_entry["parcels"][pid_i]["name"])
+                                    for pid_i in eng.patch_parcel_ids
+                                    if 0 <= pid_i < len(fine_entry["parcels"])
+                                ]
+                                for oh in self.state.hemis:
+                                    if oh == h:
+                                        continue
+                                    oeng = self.state.engines[oh]
+                                    try:
+                                        opayload = oeng.set_subpatch_parcels(
+                                            parcellation_id=active_pid,
+                                            parcel_names=sel_names,
+                                            apply_cuts=(
+                                                bool(msg["apply_cuts"])
+                                                if "apply_cuts" in msg
+                                                else None
+                                            ),
+                                            name=clean_pname,
+                                        )
+                                        self._emit_from_worker(
+                                            {
+                                                "type": "patch_updated",
+                                                "hemi": oh,
+                                                "patch": opayload,
+                                                **oeng.get_history_payload(),
+                                            }
+                                        )
+                                        updated_hemis.append(oh)
+                                    except Exception as exc_other:
+                                        self._emit_from_worker(
+                                            {
+                                                "type": "error",
+                                                "message": (
+                                                    f"Could not sync parcels to {oh.upper()}: "
+                                                    f"{_safe_error_message(exc_other)}"
+                                                ),
+                                            }
+                                        )
+
+                        if auto_flatten:
+                            for uh in updated_hemis:
+                                seq_u = seqs.get(uh, seq)
+                                if seq_u == self.state.current_seq(uh):
+                                    self.state.engines[uh].flatten_streaming(
+                                        warm_start=False,
+                                        on_event=self._emit_from_worker,
+                                        should_cancel=lambda hh=uh, ss=seq_u: (
+                                            ss != self.state.current_seq(hh)
+                                        ),
+                                    )
                     finally:
                         self.state.is_busy = False
 
-            self._submit_job(task, bump_hemis=[h], sync_hemi=h)
+            self._submit_job(task, bump_hemis=bump_list, sync_hemi=h)
             return
 
         if mtype in ("toggle_mwall", "set_mwall"):
@@ -1829,6 +2232,217 @@ class FlattenWebSocketHandler(_SecurityMixin, tornado.websocket.WebSocketHandler
             self._submit_job(task, bump_hemis=target_hemis)
             return
 
+        if mtype == "load_saved_template":
+            raw_tpl_name = msg.get("template_name") or msg.get("name")
+            if not isinstance(raw_tpl_name, str) or not raw_tpl_name.strip():
+                self._safe_write(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": "load_saved_template requires 'template_name'.",
+                        }
+                    )
+                )
+                return
+            raw_source = msg.get("source")
+            try:
+                clean_tname = sanitize_template_name(raw_tpl_name)
+                target_hemis = self.state.resolve_hemis(raw_hemi, default_all=True)
+            except ValueError as exc:
+                self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
+                return
+            auto_flatten = bool(msg.get("auto_flatten", True))
+
+            def task(seqs: dict[str, int]) -> None:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        avail = list_templates(self.state.templates_dir)
+                        chosen = None
+                        for entry in avail:
+                            if entry["name"] == clean_tname and (
+                                not raw_source or entry["source"] == raw_source
+                            ):
+                                chosen = entry
+                                break
+                        if chosen is None:
+                            raise FileNotFoundError(
+                                f"Template {clean_tname!r} not found in template library."
+                            )
+                        tpl_path = chosen["path"]
+                        loaded_hemis: list[str] = []
+                        last_err: Exception | None = None
+                        for h in target_hemis:
+                            eng = self.state.engines[h]
+                            try:
+                                cuts = eng.load_template_cuts(template_path=tpl_path)
+                                self._emit_from_worker(
+                                    {
+                                        "type": "cuts_updated",
+                                        "hemi": h,
+                                        "cuts": cuts,
+                                        "mwall": eng.get_mwall_payload(),
+                                        "patch": eng.get_patch_payload(),
+                                        "cuts_source": "template",
+                                        "template_name": clean_tname,
+                                        "template_patch_name": chosen.get("patch_name")
+                                        or "",
+                                        **eng.get_history_payload(),
+                                    }
+                                )
+                                loaded_hemis.append(h)
+                            except ValueError as exc_h:
+                                last_err = exc_h
+                        if not loaded_hemis:
+                            if last_err is not None:
+                                raise last_err
+                            raise ValueError(
+                                f"Template {clean_tname!r} has no entries for the loaded hemisphere(s)."
+                            )
+                        if auto_flatten:
+                            for h in loaded_hemis:
+                                seq_h = seqs[h]
+                                if seq_h == self.state.current_seq(h):
+                                    self.state.engines[h].flatten_streaming(
+                                        warm_start=False,
+                                        on_event=self._emit_from_worker,
+                                        should_cancel=lambda hh=h, ss=seq_h: (
+                                            ss != self.state.current_seq(hh)
+                                        ),
+                                    )
+                    finally:
+                        self.state.is_busy = False
+
+            self._submit_job(task, bump_hemis=target_hemis)
+            return
+
+        if mtype == "save_template":
+            raw_name = msg.get("name") or msg.get("template_name")
+            try:
+                clean_name = sanitize_template_name(str(raw_name or ""))
+                clean_patch_name = sanitize_patch_name(
+                    str(msg.get("patch_name") or clean_name)
+                )
+            except ValueError as exc:
+                self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
+                return
+
+            raw_hemis = msg.get("hemis")
+            try:
+                if isinstance(raw_hemis, list) and raw_hemis:
+                    target_hemis = []
+                    for rh in raw_hemis:
+                        resolved_h = self.state.resolve_hemis(
+                            str(rh), default_all=False
+                        )[0]
+                        if resolved_h not in target_hemis:
+                            target_hemis.append(resolved_h)
+                else:
+                    target_hemis = self.state.resolve_hemis(raw_hemi, default_all=True)
+            except ValueError as exc:
+                self._safe_write(json.dumps({"type": "error", "message": str(exc)}))
+                return
+
+            save_to_library = bool(
+                msg.get(
+                    "save_to_library",
+                    self.state.template_output_path is None,
+                )
+            )
+            overwrite = bool(msg.get("overwrite", False))
+
+            def task() -> None:
+                with self.state.lock:
+                    self.state.is_busy = True
+                    try:
+                        if save_to_library:
+                            tpl_dir = get_templates_dir(self.state.templates_dir)
+                            target_path = (tpl_dir / f"{clean_name}.json").resolve()
+                        elif self.state.template_output_path:
+                            out_spec = (
+                                Path(self.state.template_output_path)
+                                .expanduser()
+                                .resolve()
+                            )
+                            if out_spec.suffix.lower() == ".json":
+                                target_path = out_spec
+                            else:
+                                target_path = (
+                                    out_spec / f"{clean_name}.json"
+                                ).resolve()
+                        else:
+                            target_path = (
+                                Path(self.state.export_dir).resolve()
+                                / f"{clean_name}.json"
+                            )
+
+                        if target_path.exists() and not overwrite:
+                            self._emit_from_worker(
+                                {
+                                    "type": "template_save_conflict",
+                                    "name": clean_name,
+                                    "patch_name": clean_patch_name or "",
+                                    "target_path": str(target_path),
+                                    "filename": target_path.name,
+                                    "save_to_library": save_to_library,
+                                    "hemis": target_hemis,
+                                }
+                            )
+                            return
+
+                        combined: dict[str, Any] = {
+                            "patch_name": clean_patch_name or clean_name,
+                            "source_subject": "fsaverage",
+                        }
+                        summaries: list[dict[str, Any]] = []
+                        for h in target_hemis:
+                            eng = self.state.engines[h]
+                            h_dict, h_sum = eng.build_template_hemi_dict()
+                            if not h_dict:
+                                raise ValueError(
+                                    f"{h.upper()} has no sub-patch, medial wall, or enabled cuts to save."
+                                )
+                            combined.update(h_dict)
+                            summaries.append(h_sum)
+
+                        saved_path = save_template_json(
+                            combined, target_path, overwrite=overwrite
+                        )
+
+                        # Build copy-ready CLI command for applying to individual subjects
+                        if save_to_library:
+                            if self.state.templates_dir:
+                                cli_cmd = (
+                                    f"autoflatten <subject_dir> --template-file {clean_name} "
+                                    f"--templates-dir {self.state.templates_dir}"
+                                )
+                            else:
+                                cli_cmd = f"autoflatten <subject_dir> --template-file {clean_name}"
+                        else:
+                            cli_cmd = f"autoflatten <subject_dir> --template-file {saved_path}"
+
+                        self._emit_from_worker(
+                            {
+                                "type": "template_saved",
+                                "name": clean_name,
+                                "patch_name": combined["patch_name"],
+                                "path": str(saved_path),
+                                "filename": saved_path.name,
+                                "save_to_library": save_to_library,
+                                "hemis": target_hemis,
+                                "summaries": summaries,
+                                "cli_command": cli_cmd,
+                                "available_templates": list_templates(
+                                    self.state.templates_dir
+                                ),
+                            }
+                        )
+                    finally:
+                        self.state.is_busy = False
+
+            self._submit_job(task)
+            return
+
         self._safe_write(
             json.dumps({"type": "error", "message": f"Unknown message type: {mtype!r}"})
         )
@@ -1843,6 +2457,12 @@ def make_app(
     auth_token: str | None = None,
     default_export_suffix: str = "",
     browser_launch_token: str | None = None,
+    gui_mode: str = "edit",
+    templates_dir: str | None = None,
+    parcellations_dir: str | None = None,
+    initial_template_name: str = "",
+    template_output_path: str | None = None,
+    has_explicit_template: bool = False,
 ) -> tuple[tornado.web.Application, ServerState]:
     """Create the Tornado web and WebSocket application for the interactive GUI.
 
@@ -1882,6 +2502,12 @@ def make_app(
         auth_token=auth_token,
         default_export_suffix=default_export_suffix,
         browser_launch_token=browser_launch_token,
+        gui_mode=gui_mode,
+        templates_dir=templates_dir,
+        parcellations_dir=parcellations_dir,
+        initial_template_name=initial_template_name,
+        template_output_path=template_output_path,
+        has_explicit_template=has_explicit_template,
     )
     app = tornado.web.Application(
         [
@@ -1892,6 +2518,13 @@ def make_app(
             (r"/api/fullres-flatmap", FullresFlatmapHandler, {"state": state}),
             (r"/api/patches", PatchesListHandler, {"state": state}),
             (r"/api/load-patch", LoadPatchUploadHandler, {"state": state}),
+            (r"/api/templates", TemplatesListHandler, {"state": state}),
+            (
+                r"/api/load-parcellation",
+                LoadParcellationUploadHandler,
+                {"state": state},
+            ),
+            (r"/api/load-template", LoadTemplateUploadHandler, {"state": state}),
             (r"/ws", FlattenWebSocketHandler, {"state": state}),
             (
                 r"/static/(.*)",
@@ -2111,6 +2744,11 @@ async def _serve(
     export_suffix: str = "",
     auto_port: bool = False,
     backend: str = "riga",
+    gui_mode: str = "edit",
+    templates_dir: str | None = None,
+    parcellations_dir: str | None = None,
+    initial_template_name: str = "",
+    template_output_path: str | None = None,
 ) -> None:
     if not (0 <= int(port) <= 65535):
         raise ValueError(f"port must be between 0 and 65535, got {port}.")
@@ -2124,7 +2762,7 @@ async def _serve(
     patch_map = _resolve_patches_for_hemis(patches, target_hemis)
     print(
         f"Initializing RealtimeFlattenEngine ({subject_dir}, "
-        f"hemis={', '.join(target_hemis)})..."
+        f"hemis={', '.join(target_hemis)}, mode={gui_mode})..."
     )
     engines: dict[str, RealtimeFlattenEngine] = {}
     multi_hemi = len(target_hemis) > 1
@@ -2141,6 +2779,8 @@ async def _serve(
             parcellation=parc_h,
             patch_path=patch_map.get(h),
             backend=backend,
+            templates_dir=templates_dir,
+            parcellations_dir=parcellations_dir,
         )
 
     first_eng = next(iter(engines.values()))
@@ -2169,6 +2809,12 @@ async def _serve(
         auth_token=auth_token,
         default_export_suffix=clean_suffix,
         browser_launch_token=browser_launch_token,
+        gui_mode=gui_mode,
+        templates_dir=templates_dir,
+        parcellations_dir=parcellations_dir,
+        initial_template_name=initial_template_name,
+        template_output_path=template_output_path,
+        has_explicit_template=bool(template_path),
     )
     sockets, bound_port = _bind_server_sockets(port, host, auto_port=auto_port)
     http_server = tornado.httpserver.HTTPServer(
@@ -2210,44 +2856,13 @@ def run_gui_server(
     export_suffix: str = "",
     auto_port: bool = False,
     backend: str = "riga",
+    gui_mode: str = "edit",
+    templates_dir: str | None = None,
+    parcellations_dir: str | None = None,
+    initial_template_name: str = "",
+    template_output_path: str | None = None,
 ) -> int:
-    """Launch the interactive cut-and-flatten web server.
-
-    Parameters
-    ----------
-    subject_dir : str
-        Path to the FreeSurfer subject directory.
-    hemi : {'both', 'lh', 'rh'}, default='both'
-        Hemisphere(s) to load and flatten.
-    subjects_dir : str, optional
-        FreeSurfer ``SUBJECTS_DIR`` containing ``fsaverage``.
-    host : str, default='127.0.0.1'
-        Network interface address to bind.
-    port : int, default=8765
-        TCP port to listen on.
-    target_faces : int, default=16000
-        Target coarse face count for live interactive flattening.
-    export_dir : str, optional
-        Output directory for exported patches and flatmaps (defaults to
-        ``<subject_dir>/surf``).
-    open_browser : bool, default=True
-        Whether to open the tokenized GUI URL in the default browser on launch.
-    template_path : str, optional
-        Path to a custom JSON cut template file.
-    parcellation : str, optional
-        FreeSurfer parcellation name or ``.annot`` path to preload.
-    patches : list[str] or str, optional
-        Existing ``.patch.3d`` or ``_cuts.json`` file(s) to preload.
-    export_suffix : str, default=''
-        Default optional filename suffix for exported files.
-    auto_port : bool, default=False
-        If True, automatically increment ``port`` when the requested port is busy.
-
-    Returns
-    -------
-    int
-        Process exit code (``0`` on clean shutdown).
-    """
+    """Launch the interactive cut-and-flatten web server."""
     try:
         asyncio.run(
             _serve(
@@ -2265,6 +2880,11 @@ def run_gui_server(
                 export_suffix=export_suffix,
                 auto_port=auto_port,
                 backend=backend,
+                gui_mode=gui_mode,
+                templates_dir=templates_dir,
+                parcellations_dir=parcellations_dir,
+                initial_template_name=initial_template_name,
+                template_output_path=template_output_path,
             )
         )
     except KeyboardInterrupt:

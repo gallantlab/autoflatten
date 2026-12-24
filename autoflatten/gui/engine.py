@@ -64,7 +64,12 @@ from autoflatten.project import (
     ensure_continuous_cuts,
     fill_holes_in_patch,
     fsaverage_cut_template,
+    get_parcellations_dir,
     map_cuts_to_subject,
+    map_label_surface,
+    resolve_template_path,
+    sanitize_patch_name,
+    sanitize_template_name,
 )
 
 TEMPLATE_CUT_SPECS: list[tuple[str, str, str]] = [
@@ -559,6 +564,8 @@ class RealtimeFlattenEngine:
         parcellation: str | None = None,
         patch_path: str | None = None,
         backend: str = "riga",
+        templates_dir: str | None = None,
+        parcellations_dir: str | None = None,
     ):
         if hemi not in ("lh", "rh"):
             raise ValueError(f"hemi must be 'lh' or 'rh', got {hemi!r}")
@@ -582,8 +589,12 @@ class RealtimeFlattenEngine:
             Path(subjects_dir).resolve() if subjects_dir else self.subject_dir.parent
         )
         self.target_coarse_faces = int(target_coarse_faces)
+        self._templates_dir: str | None = templates_dir
+        self._parcellations_dir: Path = get_parcellations_dir(parcellations_dir)
         self.template_path = (
-            str(template_path) if template_path else fsaverage_cut_template
+            str(resolve_template_path(template_path, templates_dir=templates_dir))
+            if template_path
+            else str(fsaverage_cut_template)
         )
 
         surf_dir = self.subject_dir / "surf"
@@ -714,6 +725,7 @@ class RealtimeFlattenEngine:
         self.patch_mode: str = "full"
         self.patch_preset_id: str | None = "full"
         self.patch_name: str = "Full Hemisphere"
+        self.custom_patch_tag: str | None = None
         self.patch_seed_coarse: int | None = None
         self.patch_seed_fine: int | None = None
         self.patch_radius_mm: float | None = None
@@ -723,6 +735,8 @@ class RealtimeFlattenEngine:
         self.patch_boundary_path_fine: np.ndarray = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall: bool = True
         self.patch_invert: bool = False
+        self.patch_parcel_ids: list[int] = []
+        self.patch_parcellation_id: str | None = None
         self.apply_cuts_in_subpatch: bool = False
         self.patch_fine_mask: np.ndarray | None = None
         self.patch_coarse_mask: np.ndarray | None = None
@@ -733,6 +747,7 @@ class RealtimeFlattenEngine:
         self._fs_lut: dict[str, tuple[int, int, int]] | None = None
         self._fsavg_to_subj_nn: np.ndarray | None = None
         self._custom_parcellations: dict[str, Path] = {}
+        self._uploaded_parcellations: dict[str, str] = {}
         self._parcellation_fine_cache: dict[str, dict[str, Any]] = {}
         self._parcellation_cache: dict[str, dict[str, Any]] = {}
         self.active_parcellation_id: str | None = None
@@ -1168,14 +1183,50 @@ class RealtimeFlattenEngine:
             self._trg_sphere = np.asarray(trg_s, dtype=np.float64)
 
             tpl = load_json(self.template_path)
-            mwall_key: str | None = None
-            for cand_key in (f"{self.hemi}_mwall", f"{self.hemi}_excluded"):
-                if cand_key in tpl and len(tpl[cand_key]) > 0:
-                    mwall_key = cand_key
-                    break
-            if mwall_key is not None:
+            mwall_src_verts: list[int] | None = None
+            mwall_key = f"{self.hemi}_mwall"
+            excl_key = f"{self.hemi}_excluded"
+            if mwall_key in tpl and len(tpl[mwall_key]) > 0:
+                mwall_src_verts = tpl[mwall_key]
+            elif excl_key in tpl and len(tpl[excl_key]) > 0:
+                # If this is a regional sub-patch template (excluding a large portion of
+                # the sphere), resolve the true anatomical medial wall from the default
+                # fsaverage template when vertex counts are compatible.
+                excl_vals = tpl[excl_key]
+                use_default_mwall = False
+                if (
+                    len(excl_vals) > int(0.35 * len(self._src_sphere))
+                    and fsaverage_cut_template.is_file()
+                ):
+                    try:
+                        def_tpl = load_json(str(fsaverage_cut_template))
+                        def_mw = def_tpl.get(mwall_key)
+                        if (
+                            isinstance(def_mw, list)
+                            and len(def_mw) > 0
+                            and max(def_mw) < len(self._src_sphere)
+                        ):
+                            mwall_src_verts = def_mw
+                            use_default_mwall = True
+                    except Exception:
+                        use_default_mwall = False
+                if not use_default_mwall:
+                    mwall_src_verts = excl_vals
+            elif fsaverage_cut_template.is_file():
+                try:
+                    def_tpl = load_json(str(fsaverage_cut_template))
+                    def_mw = def_tpl.get(mwall_key)
+                    if (
+                        isinstance(def_mw, list)
+                        and len(def_mw) > 0
+                        and max(def_mw) < len(self._src_sphere)
+                    ):
+                        mwall_src_verts = def_mw
+                except Exception:
+                    pass
+            if mwall_src_verts is not None:
                 mapped = map_cuts_to_subject(
-                    {"mwall": tpl[mwall_key]},
+                    {"mwall": mwall_src_verts},
                     self.subject,
                     self.hemi,
                     subjects_dir=str(self.subjects_dir),
@@ -2396,6 +2447,7 @@ class RealtimeFlattenEngine:
             "patch_mode": self.patch_mode,
             "patch_preset_id": self.patch_preset_id,
             "patch_name": self.patch_name,
+            "custom_patch_tag": self.custom_patch_tag,
             "patch_seed_coarse": self.patch_seed_coarse,
             "patch_seed_fine": self.patch_seed_fine,
             "patch_radius_mm": self.patch_radius_mm,
@@ -2405,6 +2457,8 @@ class RealtimeFlattenEngine:
             "patch_boundary_path_fine": self.patch_boundary_path_fine.copy(),
             "patch_fence_to_mwall": bool(self.patch_fence_to_mwall),
             "patch_invert": bool(self.patch_invert),
+            "patch_parcel_ids": list(self.patch_parcel_ids),
+            "patch_parcellation_id": self.patch_parcellation_id,
             "apply_cuts_in_subpatch": bool(self.apply_cuts_in_subpatch),
             "patch_fine_mask": (
                 self.patch_fine_mask.copy()
@@ -2468,12 +2522,15 @@ class RealtimeFlattenEngine:
         self.patch_mode = snap["patch_mode"]
         self.patch_preset_id = snap["patch_preset_id"]
         self.patch_name = snap["patch_name"]
+        self.custom_patch_tag = snap.get("custom_patch_tag")
         self.patch_seed_fine = snap["patch_seed_fine"]
         self.patch_radius_mm = snap["patch_radius_mm"]
         self.patch_boundary_waypoints_fine = list(snap["patch_boundary_waypoints_fine"])
         self.patch_boundary_path_fine = snap["patch_boundary_path_fine"].copy()
         self.patch_fence_to_mwall = bool(snap["patch_fence_to_mwall"])
         self.patch_invert = bool(snap["patch_invert"])
+        self.patch_parcel_ids = list(snap.get("patch_parcel_ids", []))
+        self.patch_parcellation_id = snap.get("patch_parcellation_id")
         self.apply_cuts_in_subpatch = bool(snap["apply_cuts_in_subpatch"])
         if snap["patch_fine_mask"] is None:
             self.patch_fine_mask = None
@@ -2783,6 +2840,9 @@ class RealtimeFlattenEngine:
             "boundary_path_fine": [int(x) for x in self.patch_boundary_path_fine],
             "fence_to_mwall": bool(self.patch_fence_to_mwall),
             "invert": bool(self.patch_invert),
+            "parcel_ids": [int(x) for x in self.patch_parcel_ids],
+            "parcellation_id": self.patch_parcellation_id,
+            "patch_tag": self.custom_patch_tag,
             "apply_cuts": bool(self.apply_cuts_in_subpatch),
             "n_coarse": n_coarse,
             "n_fine": n_fine,
@@ -2860,6 +2920,16 @@ class RealtimeFlattenEngine:
                 base_lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
                 found[pid] = (cpath, "file", base_lbl)
 
+        if self._parcellations_dir.is_dir():
+            for p in sorted(self._parcellations_dir.glob(f"{prefix}*{suffix}")):
+                if not p.is_file():
+                    continue
+                pid = p.name[len(prefix) : -len(suffix)]
+                if not pid or pid in found:
+                    continue
+                base_lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
+                found[pid] = (p, "library", f"{base_lbl} [library]")
+
         subj_label_dir = self.subject_dir / "label"
         if subj_label_dir.is_dir():
             for p in sorted(subj_label_dir.glob(f"{prefix}*{suffix}")):
@@ -2890,13 +2960,25 @@ class RealtimeFlattenEngine:
     def list_parcellations(self) -> list[dict[str, Any]]:
         """List available cortical parcellations (``.annot``) for this hemisphere."""
         sources = self._discover_parcellation_sources()
-        source_rank = {"file": 0, "subject": 1, "fsaverage": 2}
+        source_rank = {
+            "uploaded": 0,
+            "file": 1,
+            "library": 2,
+            "subject": 3,
+            "fsaverage": 4,
+        }
+        items: list[tuple[str, str, str]] = [
+            (pid, src, lbl) for pid, (_, src, lbl) in sources.items()
+        ]
+        for pid, lbl in self._uploaded_parcellations.items():
+            if pid not in sources and pid in self._parcellation_fine_cache:
+                items.append((pid, "uploaded", lbl))
         ordered = sorted(
-            sources.items(),
-            key=lambda kv: (
-                source_rank.get(kv[1][1], 9),
-                _PARCELLATION_PRIORITY.get(kv[0], 50),
-                kv[0].lower(),
+            items,
+            key=lambda it: (
+                source_rank.get(it[1], 9),
+                _PARCELLATION_PRIORITY.get(it[0], 50),
+                it[0].lower(),
             ),
         )
         return [
@@ -2905,7 +2987,7 @@ class RealtimeFlattenEngine:
                 "label": lbl,
                 "source": src,
             }
-            for pid, (_, src, lbl) in ordered
+            for pid, src, lbl in ordered
         ]
 
     def _project_fine_labels_to_coarse(
@@ -3009,7 +3091,7 @@ class RealtimeFlattenEngine:
             parcellation, allow_file_path=allow_file_path
         )
         sources = self._discover_parcellation_sources()
-        if pid not in sources:
+        if pid not in sources and pid not in self._parcellation_fine_cache:
             avail = ", ".join(sorted(sources.keys())) or "none"
             raise FileNotFoundError(
                 f"Parcellation {parcellation!r} not found for {self.subject} "
@@ -3083,6 +3165,126 @@ class RealtimeFlattenEngine:
         self.parcellation_enabled = True
         return self.get_parcellation_payload()  # type: ignore[return-value]
 
+    def load_parcellation_bytes(
+        self,
+        raw_bytes: bytes,
+        filename: str = "uploaded.annot",
+        *,
+        save_to_library: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and load a FreeSurfer ``.annot`` file from raw bytes.
+
+        Supports both native-resolution annotations and ``fsaverage``-resolution
+        annotations (automatically projected via ``sphere.reg``). When
+        ``save_to_library`` is True, atomically copies the validated file into
+        ``self._parcellations_dir`` as ``{hemi}.{pid}.annot``.
+        """
+        if not raw_bytes:
+            raise ValueError("Uploaded parcellation file is empty.")
+        if len(raw_bytes) > _MAX_PATCH_UPLOAD_BYTES:
+            raise ValueError(
+                f"Uploaded parcellation exceeds maximum size "
+                f"({_MAX_PATCH_UPLOAD_BYTES // (1024 * 1024)} MB)."
+            )
+
+        base_name = Path(str(filename or "uploaded.annot")).name
+        stem = base_name
+        if stem.lower().endswith(".annot"):
+            stem = stem[:-6]
+        for hemi_pref in ("lh.", "rh."):
+            if stem.lower().startswith(hemi_pref):
+                stem = stem[3:]
+                break
+        pid = sanitize_template_name(stem or "custom_parc")
+
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".af_annot_", suffix=".annot")
+        try:
+            with os.fdopen(tmp_fd, "wb") as fp:
+                fp.write(raw_bytes)
+            try:
+                labels_raw, parcels = read_freesurfer_annot(
+                    tmp_path,
+                    hemi=self.hemi,
+                    lut=self._get_freesurfer_lut(),
+                )
+            except Exception as exc:
+                raise ValueError(
+                    f"Could not parse FreeSurfer .annot file {base_name!r}: {exc}"
+                ) from exc
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        n_fine = len(self.pts_inf)
+        source = "uploaded"
+        if len(labels_raw) == n_fine:
+            labels_fine = labels_raw
+        elif (
+            self._src_sphere is not None
+            and self._trg_sphere is not None
+            and len(labels_raw) == len(self._src_sphere)
+        ):
+            labels_fine = labels_raw[self._get_fsavg_to_subj_nn()]
+        else:
+            raise ValueError(
+                f"Annotation {base_name!r} has {len(labels_raw):,} vertices, which "
+                f"matches neither {self.subject} ({n_fine:,}) nor fsaverage"
+                + (
+                    f" ({len(self._src_sphere):,})."
+                    if self._src_sphere is not None
+                    else "."
+                )
+            )
+
+        saved_path: str | None = None
+        base_lbl = PARCELLATION_DISPLAY_NAMES.get(pid, pid)
+        if save_to_library:
+            self._parcellations_dir.mkdir(parents=True, exist_ok=True)
+            dst_path = _safe_export_target(
+                self._parcellations_dir, f"{self.hemi}.{pid}.annot"
+            )
+            lib_fd, lib_tmp = tempfile.mkstemp(
+                dir=str(self._parcellations_dir),
+                prefix=f".af_lib_{self.hemi}_",
+                suffix=".annot",
+            )
+            try:
+                with os.fdopen(lib_fd, "wb") as fp:
+                    fp.write(raw_bytes)
+                _apply_export_permissions(lib_tmp, dst_path)
+                os.replace(lib_tmp, dst_path)
+            except Exception:
+                if os.path.exists(lib_tmp):
+                    try:
+                        os.unlink(lib_tmp)
+                    except OSError:
+                        pass
+                raise
+            source = "library"
+            display_label = f"{base_lbl} [library]"
+            saved_path = str(dst_path)
+            self._uploaded_parcellations.pop(pid, None)
+        else:
+            display_label = f"{base_lbl} [uploaded]"
+            self._uploaded_parcellations[pid] = display_label
+
+        self._parcellation_fine_cache[pid] = {
+            "labels_fine": labels_fine,
+            "parcels": parcels,
+            "source": source,
+            "label": display_label,
+        }
+        self._parcellation_cache.pop(pid, None)
+        payload = self.load_parcellation(pid, allow_file_path=False)
+        return {
+            "parcellation": payload,
+            "parcellations": self.list_parcellations(),
+            "saved_path": saved_path,
+        }
+
     def set_parcellation_enabled(self, enabled: bool) -> dict[str, Any]:
         """Toggle parcellation overlay visibility on or off."""
         new_enabled = bool(enabled)
@@ -3113,13 +3315,44 @@ class RealtimeFlattenEngine:
             "enabled": bool(self.parcellation_enabled),
         }
 
-    def load_template_cuts(self) -> list[dict[str, Any]]:
-        """Load the 5 anatomical cuts from ``fsaverage_cut_template``."""
+    def _load_template_dict(
+        self,
+        tpl: dict[str, Any],
+        *,
+        fallback_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a template JSON dictionary (full-hemisphere cuts or regional sub-patch)."""
+        if not isinstance(tpl, dict):
+            raise ValueError("Template JSON must be a JSON object.")
         if self._src_sphere is None or self._trg_sphere is None:
             raise RuntimeError(
                 f"Cannot map template cuts: {self.hemi}.sphere.reg missing for "
                 f"{self.subject} or fsaverage."
             )
+
+        prefix = f"{self.hemi}_"
+        solid_suffixes = {"mwall", "excluded"}
+        has_hemi_entries = any(
+            isinstance(k, str) and k.startswith(prefix) and isinstance(v, list)
+            for k, v in tpl.items()
+        )
+        if not has_hemi_entries:
+            raise ValueError(
+                f"Template contains no '{prefix}*' vertex entries for {self.hemi.upper()}."
+            )
+
+        raw_tpl_pname = tpl.get("patch_name")
+        tpl_patch_tag = (
+            sanitize_patch_name(raw_tpl_pname)
+            if isinstance(raw_tpl_pname, str) and raw_tpl_pname.strip()
+            else None
+        )
+        source_subject = (
+            str(tpl.get("source_subject")).strip()
+            if isinstance(tpl.get("source_subject"), str)
+            and str(tpl.get("source_subject")).strip()
+            else "fsaverage"
+        )
 
         self._push_undo_snapshot()
         prev_sup = self._suppress_undo
@@ -3133,36 +3366,62 @@ class RealtimeFlattenEngine:
                 self._apply_mwall_mask(default_mask, edited=False)
                 self._cut_removed_since_flatten = True
 
-            tpl = load_json(self.template_path)
-            prefix = f"{self.hemi}_"
-            solid_suffixes = {"mwall", "excluded"}
+            # Handle optional custom medial wall in full-hemisphere templates
+            mwall_key = f"{prefix}mwall"
+            excl_key = f"{prefix}excluded"
+            has_excluded = (
+                excl_key in tpl
+                and isinstance(tpl[excl_key], list)
+                and len(tpl[excl_key]) > 0
+            )
+            has_mwall = (
+                mwall_key in tpl
+                and isinstance(tpl[mwall_key], list)
+                and len(tpl[mwall_key]) > 0
+            )
+
             ordered_specs: list[tuple[str, str, str]] = [
                 (key, display_name, color)
                 for key, display_name, color in TEMPLATE_CUT_SPECS
-                if f"{prefix}{key}" in tpl
+                if f"{prefix}{key}" in tpl and isinstance(tpl[f"{prefix}{key}"], list)
             ]
             known_keys = {key for key, _, _ in ordered_specs}
             extra_idx = 0
-            for raw_k in tpl:
-                if not isinstance(raw_k, str) or not raw_k.startswith(prefix):
+            for raw_k, raw_v in tpl.items():
+                if (
+                    not isinstance(raw_k, str)
+                    or not raw_k.startswith(prefix)
+                    or not isinstance(raw_v, list)
+                ):
                     continue
                 suffix = raw_k[len(prefix) :]
-                if not suffix or suffix in solid_suffixes or suffix in known_keys:
+                if (
+                    not suffix
+                    or suffix in solid_suffixes
+                    or suffix in known_keys
+                    or suffix.startswith("_")
+                ):
                     continue
                 disp = suffix.replace("_", " ").replace("-", " ").title()
                 col = CUSTOM_CUT_COLORS[extra_idx % len(CUSTOM_CUT_COLORS)]
                 extra_idx += 1
                 ordered_specs.append((suffix, disp, col))
+
             vdict = {
                 key: np.asarray(tpl[f"{prefix}{key}"], dtype=np.int64)
                 for key, _, _ in ordered_specs
             }
+            if has_excluded:
+                vdict["excluded"] = np.asarray(tpl[excl_key], dtype=np.int64)
+            elif has_mwall:
+                vdict["mwall"] = np.asarray(tpl[mwall_key], dtype=np.int64)
 
             mapped = (
                 map_cuts_to_subject(
                     vdict,
                     self.subject,
                     self.hemi,
+                    source_subject=source_subject,
                     subjects_dir=str(self.subjects_dir),
                     src_sphere=self._src_sphere,
                     trg_sphere=self._trg_sphere,
@@ -3170,9 +3429,12 @@ class RealtimeFlattenEngine:
                 if vdict
                 else {}
             )
+            cut_only_mapped = {
+                k: v for k, v in mapped.items() if k not in solid_suffixes
+            }
             fixed = (
                 ensure_continuous_cuts(
-                    mapped,
+                    cut_only_mapped,
                     self.subject,
                     self.hemi,
                     solid_keys={"mwall", "excluded"},
@@ -3181,17 +3443,78 @@ class RealtimeFlattenEngine:
                     polys=self.polys,
                     pts_fiducial=self.pts_fid,
                 )
-                if mapped
+                if cut_only_mapped
                 else {}
             )
+
+            # Apply solid excluded region as a sub-patch if it is distinct from mwall
+            loaded_as_subpatch = False
+            if has_excluded:
+                mapped_excl = np.asarray(mapped["excluded"], dtype=np.int64)
+                same_as_mwall = len(self.mwall) > 0 and np.array_equal(
+                    np.unique(mapped_excl), np.unique(self.mwall)
+                )
+                if not same_as_mwall:
+                    raw_keep = np.ones(len(self.pts_inf), dtype=bool)
+                    valid_e = mapped_excl[
+                        (mapped_excl >= 0) & (mapped_excl < len(self.pts_inf))
+                    ]
+                    raw_keep[valid_e] = False
+                    fine_mask, coarse_mask, border_c, border_f = (
+                        self._finalize_subpatch_masks(raw_keep)
+                    )
+                    self.patch_mode = "template"
+                    self.patch_preset_id = None
+                    self.patch_name = (
+                        str(raw_tpl_pname).strip()
+                        if isinstance(raw_tpl_pname, str) and raw_tpl_pname.strip()
+                        else (fallback_name or "Template Patch")
+                    )
+                    self.custom_patch_tag = tpl_patch_tag
+                    self.patch_seed_coarse = None
+                    self.patch_seed_fine = None
+                    self.patch_radius_mm = None
+                    self.patch_boundary_waypoints = []
+                    self.patch_boundary_waypoints_fine = []
+                    self.patch_boundary_path_coarse = np.array([], dtype=np.int64)
+                    self.patch_boundary_path_fine = np.array([], dtype=np.int64)
+                    self.patch_fence_to_mwall = True
+                    self.patch_invert = False
+                    self.patch_parcel_ids = []
+                    self.patch_parcellation_id = None
+                    self.apply_cuts_in_subpatch = len(ordered_specs) > 0
+                    self.patch_fine_mask = fine_mask
+                    self.patch_coarse_mask = coarse_mask
+                    self.patch_border_coarse = border_c
+                    self.patch_border_fine = border_f
+                    loaded_as_subpatch = True
+            elif has_mwall:
+                mapped_mw = np.asarray(mapped["mwall"], dtype=np.int64)
+                if not np.array_equal(np.unique(mapped_mw), np.unique(self.mwall)):
+                    mw_mask = np.zeros(len(self.pts_inf), dtype=bool)
+                    valid_m = mapped_mw[
+                        (mapped_mw >= 0) & (mapped_mw < len(self.pts_inf))
+                    ]
+                    mw_mask[valid_m] = True
+                    self.exclude_mwall = True
+                    self._apply_mwall_mask(mw_mask, edited=True)
+
+            if not loaded_as_subpatch:
+                if self.patch_mode in ("loaded", "template"):
+                    self.clear_subpatch()
+                self.custom_patch_tag = tpl_patch_tag
 
             had_enabled_template = any(
                 c["source"] == "template" and c["enabled"] for c in self.cuts
             )
-            if had_enabled_template:
+            if had_enabled_template or loaded_as_subpatch:
                 self._cut_removed_since_flatten = True
 
-            custom_cuts = [c for c in self.cuts if c["source"] == "custom"]
+            custom_cuts = (
+                []
+                if loaded_as_subpatch
+                else [c for c in self.cuts if c["source"] == "custom"]
+            )
             template_cuts: list[dict[str, Any]] = []
             for key, display_name, color in ordered_specs:
                 fine_verts = np.asarray(fixed.get(key, []), dtype=np.int64)
@@ -3219,15 +3542,48 @@ class RealtimeFlattenEngine:
                     }
                 )
 
-            if self.patch_mode == "loaded":
-                self.clear_subpatch()
             self.cuts = template_cuts + custom_cuts
             self.loaded_patch_name = None
             self._last_flatten_cache = None
             self._last_fullres_cache = None
         finally:
             self._suppress_undo = prev_sup
-        return self.get_cuts_payload()
+
+        return {
+            "cuts": self.get_cuts_payload(),
+            "mwall": self.get_mwall_payload(),
+            "patch": self.get_patch_payload(),
+            "template_patch_name": tpl_patch_tag or "",
+        }
+
+    def load_template_cuts(
+        self, template_path: str | Path | None = None
+    ) -> list[dict[str, Any]]:
+        """Load cuts (or a regional sub-patch) from ``template_path`` or ``self.template_path``."""
+        target_path = (
+            str(resolve_template_path(template_path, templates_dir=self._templates_dir))
+            if template_path is not None
+            else self.template_path
+        )
+        tpl = load_json(target_path)
+        if template_path is not None:
+            self.template_path = target_path
+        res = self._load_template_dict(tpl, fallback_name=Path(target_path).stem)
+        return res["cuts"]
+
+    def load_template_bytes(
+        self, raw_bytes: bytes, label: str = "uploaded_template.json"
+    ) -> dict[str, Any]:
+        """Parse and load a template JSON file from raw uploaded bytes."""
+        if not raw_bytes:
+            raise ValueError("Uploaded template JSON is empty.")
+        if len(raw_bytes) > _MAX_CUTS_JSON_BYTES:
+            raise ValueError("Uploaded template JSON exceeds maximum allowed size.")
+        try:
+            tpl = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid template JSON: {exc}") from exc
+        return self._load_template_dict(tpl, fallback_name=Path(label).stem)
 
     def _discover_patch_sources(
         self, extra_dirs: list[str | Path] | None = None
@@ -4092,6 +4448,7 @@ class RealtimeFlattenEngine:
         self.patch_mode = "full"
         self.patch_preset_id = "full"
         self.patch_name = "Full Hemisphere"
+        self.custom_patch_tag = None
         self.patch_seed_coarse = None
         self.patch_seed_fine = None
         self.patch_radius_mm = None
@@ -4101,6 +4458,8 @@ class RealtimeFlattenEngine:
         self.patch_boundary_path_fine = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall = True
         self.patch_invert = False
+        self.patch_parcel_ids = []
+        self.patch_parcellation_id = None
         self.patch_fine_mask = None
         self.patch_coarse_mask = None
         self.patch_border_coarse = np.array([], dtype=np.int64)
@@ -4307,6 +4666,124 @@ class RealtimeFlattenEngine:
         self.patch_boundary_path_fine = np.array([], dtype=np.int64)
         self.patch_fence_to_mwall = True
         self.patch_invert = False
+        self.patch_parcel_ids = []
+        self.patch_parcellation_id = None
+        self.custom_patch_tag = None
+        if apply_cuts is not None:
+            self.apply_cuts_in_subpatch = bool(apply_cuts)
+        self.patch_fine_mask = fine_mask
+        self.patch_coarse_mask = coarse_mask
+        self.patch_border_coarse = border_coarse
+        self.patch_border_fine = border_fine
+        self._last_flatten_cache = None
+        self._cut_removed_since_flatten = True
+        return self.get_patch_payload()
+
+    def set_subpatch_parcels(
+        self,
+        parcellation_id: str | None = None,
+        parcel_ids: list[int] | None = None,
+        parcel_names: list[str] | None = None,
+        *,
+        apply_cuts: bool | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a regional sub-patch from the union of selected parcellation parcels."""
+        pid = parcellation_id or self.active_parcellation_id
+        if not pid:
+            avail = self.list_parcellations()
+            if not avail:
+                raise FileNotFoundError(
+                    f"No FreeSurfer parcellations (.annot) available for {self.subject} ({self.hemi})."
+                )
+            pid = avail[0]["id"]
+        if pid not in self._parcellation_fine_cache:
+            self.load_parcellation(pid, allow_file_path=False)
+            pid = self.active_parcellation_id or pid
+
+        fine_entry = self._parcellation_fine_cache[pid]
+        labels_fine = np.asarray(fine_entry["labels_fine"], dtype=np.int32)
+        parcels = fine_entry["parcels"]
+
+        selected_ids: set[int] = set()
+        if parcel_ids:
+            for raw_id in parcel_ids:
+                iv = int(raw_id)
+                if 0 <= iv < len(parcels):
+                    selected_ids.add(iv)
+        if parcel_names:
+            wanted_names = {
+                str(nm).strip().lower() for nm in parcel_names if str(nm).strip()
+            }
+            for p_info in parcels:
+                if str(p_info.get("name", "")).strip().lower() in wanted_names:
+                    selected_ids.add(int(p_info["id"]))
+
+        if not selected_ids:
+            raise ValueError(
+                "Select at least one cortical parcel to create a parcel-based patch."
+            )
+
+        sorted_ids = sorted(selected_ids)
+        raw_keep = np.isin(labels_fine, np.asarray(sorted_ids, dtype=np.int32))
+        if self.exclude_mwall:
+            raw_keep = raw_keep & (~self._mwall_mask)
+
+        # Bridge 1-vertex unlabeled seams between adjacent selected parcels
+        # without absorbing vertices belonging to other named parcels.
+        unknown_ids = {
+            int(p_info["id"])
+            for p_info in parcels
+            if str(p_info.get("name", "")).strip().lower()
+            in ("unknown", "corpuscallosum", "medial_wall", "???")
+        }
+        unlabeled = (labels_fine < 0) | np.isin(
+            labels_fine, np.asarray(sorted(unknown_ids), dtype=np.int32)
+        )
+        if self.exclude_mwall:
+            unlabeled &= ~self._mwall_mask
+        cand_unlabeled = np.flatnonzero(unlabeled & (~raw_keep))
+        if len(cand_unlabeled) > 0:
+            indptr = self.fine_csr.indptr
+            indices = self.fine_csr.indices
+            for uv in cand_unlabeled:
+                nbs = indices[indptr[uv] : indptr[uv + 1]]
+                if int(np.sum(raw_keep[nbs])) >= 2:
+                    raw_keep[uv] = True
+
+        fine_mask, coarse_mask, border_coarse, border_fine = (
+            self._finalize_subpatch_masks(raw_keep)
+        )
+
+        # Build concise display name from selected parcel names
+        chosen_names = [
+            str(parcels[i]["name"]) for i in sorted_ids if 0 <= i < len(parcels)
+        ]
+        clean_name = str(name).strip()[:128] if name else ""
+        if not clean_name:
+            if len(chosen_names) == 1:
+                clean_name = chosen_names[0]
+            elif len(chosen_names) <= 3:
+                clean_name = " + ".join(chosen_names)
+            else:
+                clean_name = f"{chosen_names[0]} + {len(chosen_names) - 1} parcels"
+
+        self._push_undo_snapshot()
+        self.patch_mode = "parcels"
+        self.patch_preset_id = None
+        self.patch_name = clean_name
+        self.custom_patch_tag = None
+        self.patch_seed_coarse = None
+        self.patch_seed_fine = None
+        self.patch_radius_mm = None
+        self.patch_boundary_waypoints = []
+        self.patch_boundary_waypoints_fine = []
+        self.patch_boundary_path_coarse = np.array([], dtype=np.int64)
+        self.patch_boundary_path_fine = np.array([], dtype=np.int64)
+        self.patch_fence_to_mwall = True
+        self.patch_invert = False
+        self.patch_parcel_ids = sorted_ids
+        self.patch_parcellation_id = pid
         if apply_cuts is not None:
             self.apply_cuts_in_subpatch = bool(apply_cuts)
         self.patch_fine_mask = fine_mask
@@ -4488,6 +4965,9 @@ class RealtimeFlattenEngine:
         self.patch_boundary_path_fine = fence_arr
         self.patch_fence_to_mwall = bool(fence_to_mwall)
         self.patch_invert = bool(invert)
+        self.patch_parcel_ids = []
+        self.patch_parcellation_id = None
+        self.custom_patch_tag = None
         if apply_cuts is not None:
             self.apply_cuts_in_subpatch = bool(apply_cuts)
         self.patch_fine_mask = fine_mask
@@ -4839,9 +5319,14 @@ class RealtimeFlattenEngine:
         """Return ``(prefix, clean_suffix)`` matching FreeSurfer/AutoFlatten naming."""
         clean_suffix = sanitize_export_suffix(suffix)
         if self.patch_coarse_mask is None:
-            prefix = f"{self.hemi}.autoflatten"
+            if self.custom_patch_tag:
+                prefix = f"{self.hemi}.autoflatten.{self.custom_patch_tag}"
+            else:
+                prefix = f"{self.hemi}.autoflatten"
         else:
-            if (
+            if self.custom_patch_tag:
+                patch_tag = self.custom_patch_tag
+            elif (
                 self.patch_preset_id
                 and str(self.patch_preset_id).lower() in _VALID_PATCH_PRESET_IDS
             ):
@@ -5360,3 +5845,151 @@ class RealtimeFlattenEngine:
                     os.unlink(tmp_p)
             raise
         return result
+
+    def _is_fsaverage_space(self) -> bool:
+        """Return True if this engine's surface is already in ``fsaverage`` vertex space."""
+        if self.subject.lower() == "fsaverage":
+            return True
+        if (
+            self._src_sphere is not None
+            and self._trg_sphere is not None
+            and len(self._src_sphere) == len(self._trg_sphere)
+            and len(self._src_sphere) == len(self.pts_inf)
+            and bool(np.allclose(self._src_sphere, self._trg_sphere, atol=1e-4))
+        ):
+            return True
+        return False
+
+    def get_template_hemi_summary(self) -> dict[str, Any]:
+        """Return a lightweight summary of this hemisphere's template-ready state."""
+        is_subpatch = self.patch_fine_mask is not None
+        active_cuts = (
+            [c for c in self.cuts if c["enabled"] and len(c["fine_indices"]) > 0]
+            if (not is_subpatch or self.apply_cuts_in_subpatch)
+            else []
+        )
+        n_fine_total = int(len(self.pts_inf))
+        if is_subpatch and self.patch_fine_mask is not None:
+            keep_mask = self.patch_fine_mask.copy()
+            if self.exclude_mwall:
+                keep_mask &= ~self._mwall_mask
+            n_patch_verts = int(np.sum(keep_mask))
+        else:
+            n_patch_verts = (
+                int(n_fine_total - len(self.mwall))
+                if self.exclude_mwall
+                else n_fine_total
+            )
+        return {
+            "hemi": self.hemi,
+            "kind": "subpatch" if is_subpatch else "full",
+            "patch_mode": self.patch_mode,
+            "patch_label": self.patch_name,
+            "n_cuts": len(active_cuts),
+            "n_patch_verts": n_patch_verts,
+            "n_total_verts": n_fine_total,
+            "exclude_mwall": bool(self.exclude_mwall),
+            "is_fsaverage": self._is_fsaverage_space(),
+            "can_export_template": bool(
+                self._is_fsaverage_space()
+                or (self._src_sphere is not None and self._trg_sphere is not None)
+            ),
+        }
+
+    def build_template_hemi_dict(self) -> tuple[dict[str, list[int]], dict[str, Any]]:
+        """Build ``{hemi}_*`` template entries in ``fsaverage`` vertex space.
+
+        When the loaded subject is ``fsaverage``, exports exact native vertex
+        indices with zero resampling. When editing an individual participant,
+        maps vertices back to ``fsaverage`` via ``sphere.reg``.
+        """
+        is_fsavg = self._is_fsaverage_space()
+        if not is_fsavg and (self._src_sphere is None or self._trg_sphere is None):
+            raise RuntimeError(
+                f"Cannot export template from {self.subject} ({self.hemi}): "
+                f"{self.hemi}.sphere.reg is required for both {self.subject} and fsaverage."
+            )
+
+        nearest_trg_on_fsavg: np.ndarray | None = None
+        fsavg_tree: cKDTree | None = None
+        n_fsavg = len(self.pts_inf)
+        if not is_fsavg:
+            assert self._src_sphere is not None and self._trg_sphere is not None
+            n_fsavg = len(self._src_sphere)
+            _, nearest_trg_on_fsavg = cKDTree(self._trg_sphere).query(
+                self._src_sphere, k=1
+            )
+            fsavg_tree = cKDTree(self._src_sphere)
+
+        def _to_fsavg(verts: np.ndarray) -> list[int]:
+            arr = np.unique(np.asarray(verts, dtype=np.int64))
+            if arr.size == 0:
+                return []
+            if is_fsavg:
+                return arr.astype(int).tolist()
+            assert self._src_sphere is not None and self._trg_sphere is not None
+            mapped = map_label_surface(
+                self._trg_sphere,
+                self._src_sphere,
+                arr,
+                nearest_src=nearest_trg_on_fsavg,
+                trg_tree=fsavg_tree,
+            )
+            return mapped.astype(int).tolist()
+
+        prefix = f"{self.hemi}_"
+        out: dict[str, list[int]] = {}
+        is_subpatch = self.patch_fine_mask is not None
+
+        if is_subpatch and self.patch_fine_mask is not None:
+            keep_mask = self.patch_fine_mask.copy()
+            if self.exclude_mwall:
+                keep_mask &= ~self._mwall_mask
+            if is_fsavg:
+                excl_verts = np.flatnonzero(~keep_mask).astype(np.int64)
+                out[f"{prefix}excluded"] = excl_verts.astype(int).tolist()
+            else:
+                keep_fsavg = _to_fsavg(np.flatnonzero(keep_mask))
+                keep_fsavg_mask = np.zeros(n_fsavg, dtype=bool)
+                if keep_fsavg:
+                    keep_fsavg_mask[np.asarray(keep_fsavg, dtype=np.int64)] = True
+                out[f"{prefix}excluded"] = (
+                    np.flatnonzero(~keep_fsavg_mask).astype(int).tolist()
+                )
+        else:
+            if self.exclude_mwall and len(self.mwall) > 0:
+                out[f"{prefix}mwall"] = _to_fsavg(self.mwall)
+
+        # Include enabled cuts (for full-hemisphere templates, or relaxation cuts in sub-patches)
+        if not is_subpatch or self.apply_cuts_in_subpatch:
+            used_keys: set[str] = {"mwall", "excluded"}
+            for idx_c, cut in enumerate(self.cuts):
+                if not cut["enabled"] or len(cut["fine_indices"]) == 0:
+                    continue
+                raw_id = str(cut.get("id", f"cut_{idx_c + 1}"))
+                if raw_id.startswith("template_"):
+                    base_k = raw_id[len("template_") :]
+                else:
+                    base_k = re.sub(
+                        r"[^A-Za-z0-9_-]",
+                        "_",
+                        str(cut.get("name") or raw_id).strip().lower(),
+                    ).strip("_")
+                    if not base_k or base_k in used_keys or base_k.startswith("_"):
+                        base_k = re.sub(r"[^A-Za-z0-9_-]", "_", raw_id)
+                k_final = base_k
+                n_dup = 2
+                while k_final in used_keys or k_final.startswith("_"):
+                    k_final = f"{base_k}_{n_dup}"
+                    n_dup += 1
+                used_keys.add(k_final)
+                verts_fsavg = _to_fsavg(np.asarray(cut["fine_indices"], dtype=np.int64))
+                if verts_fsavg:
+                    out[f"{prefix}{k_final}"] = verts_fsavg
+
+        summary = {
+            **self.get_template_hemi_summary(),
+            "mapped_to_fsaverage": not is_fsavg,
+            "keys": sorted(out.keys()),
+        }
+        return out, summary

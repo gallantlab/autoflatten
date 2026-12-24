@@ -19,7 +19,12 @@ from autoflatten.backend import (
     registered_backends,
 )
 from autoflatten.io import find_base_surface
-from autoflatten.project import ProjectionConfig, project_hemisphere
+from autoflatten.project import (
+    ProjectionConfig,
+    find_fsaverage_dir,
+    patch_output_stem,
+    project_hemisphere,
+)
 from autoflatten.viz import plot_patch, plot_projection
 
 
@@ -59,6 +64,8 @@ def process_hemisphere(
     output_dir: str,
     *,
     template_file: str | None = None,
+    templates_dir: str | None = None,
+    patch_name: str | None = None,
     refine_geodesic: bool = False,
     run_flatten: bool = True,
     backend_name: str | None = None,
@@ -86,6 +93,8 @@ def process_hemisphere(
 
     proj_cfg = ProjectionConfig(
         template_file=template_file,
+        templates_dir=templates_dir,
+        patch_name=patch_name,
         refine_geodesic=refine_geodesic,
         overwrite=proj_overwrite,
         verbose=True,
@@ -103,6 +112,7 @@ def process_hemisphere(
             "hemi": hemi,
             "patch_path": patch_file,
             "flat_path": None,
+            "patch_name": proj_result.patch_name,
             "base_surface_path": find_base_surface(patch_file),
             "backend": "projection",
             "backend_params": None,
@@ -124,7 +134,13 @@ def process_hemisphere(
                 f"(checked {fiducial_path} and {smoothwm_path})"
             )
 
-    flat_file = os.path.join(out_dir_abs, f"{hemi}.autoflatten.flat.patch.3d")
+    if patch_file.endswith(".patch.3d"):
+        flat_file = patch_file[: -len(".patch.3d")] + ".flat.patch.3d"
+    else:
+        flat_file = os.path.join(
+            out_dir_abs,
+            f"{patch_output_stem(hemi, proj_result.patch_name)}.flat.patch.3d",
+        )
     resolved_snap = _resolve_snapshot_path(
         snapshot_path,
         flat_file,
@@ -152,6 +168,7 @@ def process_hemisphere(
         "hemi": hemi,
         "patch_path": patch_file,
         "flat_path": flat_result.output_path,
+        "patch_name": proj_result.patch_name,
         "base_surface_path": base_surface,
         "backend": None if flat_result.skipped else flat_result.backend,
         "backend_params": None if flat_result.skipped else flat_result.config.to_dict(),
@@ -234,12 +251,17 @@ def _generate_pipeline_report(
     if not hemi_specs:
         return
 
+    patch_names = {r.get("patch_name") for r in results.values() if r.get("patch_name")}
+    tag_suffix = f".{next(iter(patch_names))}" if len(patch_names) == 1 else ""
+
     if len(hemi_specs) > 1:
-        report_name = "autoflatten_report.html"
+        report_name = f"autoflatten{tag_suffix}_report.html"
     elif hemi_specs[0].get("flat_patch_path"):
-        report_name = f"{hemi_specs[0]['hemi']}.autoflatten.report.html"
+        report_name = f"{hemi_specs[0]['hemi']}.autoflatten{tag_suffix}.report.html"
     else:
-        report_name = f"{hemi_specs[0]['hemi']}.autoflatten.projection.report.html"
+        report_name = (
+            f"{hemi_specs[0]['hemi']}.autoflatten{tag_suffix}.projection.report.html"
+        )
     report_path = os.path.join(output_dir, report_name)
     report_file = create_report(
         output_path=report_path,
@@ -341,6 +363,8 @@ def _run_hemispheres(args: argparse.Namespace, *, run_flatten: bool) -> int:
 
     kwargs_common = {
         "template_file": args.template_file,
+        "templates_dir": getattr(args, "templates_dir", None),
+        "patch_name": getattr(args, "patch_name", None),
         "refine_geodesic": getattr(args, "refine_geodesic", False),
         "run_flatten": run_flatten,
         "backend_name": backend_name,
@@ -584,10 +608,12 @@ def cmd_report(args: argparse.Namespace) -> int:
 
             hemi_specs = []
             raw_base_surface = getattr(args, "base_surface", None)
+            report_patch_name = getattr(args, "patch_name", None)
             multi_report_hemis = len(hemis) > 1
             for h in hemis:
-                p_path = os.path.join(patch_dir, f"{h}.autoflatten.patch.3d")
-                f_path = os.path.join(patch_dir, f"{h}.autoflatten.flat.patch.3d")
+                stem = patch_output_stem(h, report_patch_name)
+                p_path = os.path.join(patch_dir, f"{stem}.patch.3d")
+                f_path = os.path.join(patch_dir, f"{stem}.flat.patch.3d")
                 has_p = os.path.isfile(p_path)
                 has_f = os.path.isfile(f_path)
                 if not has_p and not has_f:
@@ -825,10 +851,21 @@ def cmd_render_snapshots(args: argparse.Namespace) -> int:
 
 def cmd_edit(args: argparse.Namespace) -> int:
     """Launch the real-time interactive cut-and-flatten web editor."""
-    subject_dir = os.path.abspath(args.subject_dir)
-    if not os.path.isdir(subject_dir):
-        print(f"Error: Subject directory not found: {subject_dir}")
-        return 1
+    raw_subject_dir = args.subject_dir
+    if raw_subject_dir == "fsaverage" and not os.path.isdir(raw_subject_dir):
+        fsavg_dir = find_fsaverage_dir(args.subjects_dir)
+        if fsavg_dir is None:
+            print(
+                "Error: Could not locate 'fsaverage'. Pass --subjects-dir or set "
+                "$SUBJECTS_DIR / $FREESURFER_HOME."
+            )
+            return 1
+        subject_dir = str(fsavg_dir)
+    else:
+        subject_dir = os.path.abspath(raw_subject_dir)
+        if not os.path.isdir(subject_dir):
+            print(f"Error: Subject directory not found: {subject_dir}")
+            return 1
 
     try:
         from autoflatten.gui.server import run_gui_server
@@ -852,9 +889,63 @@ def cmd_edit(args: argparse.Namespace) -> int:
             export_suffix=getattr(args, "export_suffix", "") or "",
             auto_port=args.port is None,
             backend=args.backend,
+            gui_mode="edit",
+            templates_dir=getattr(args, "templates_dir", None),
+            parcellations_dir=getattr(args, "parcellations_dir", None),
         )
     except Exception as exc:
         print(f"Error starting interactive editor server: {exc}")
+        traceback.print_exc()
+        return 1
+
+
+def cmd_create_template(args: argparse.Namespace) -> int:
+    """Launch the interactive GUI in Template Authoring Mode (defaults to fsaverage)."""
+    if args.subject_dir:
+        subject_dir = os.path.abspath(args.subject_dir)
+        if not os.path.isdir(subject_dir):
+            print(f"Error: Subject directory not found: {subject_dir}")
+            return 1
+    else:
+        fsavg_dir = find_fsaverage_dir(args.subjects_dir)
+        if fsavg_dir is None:
+            print(
+                "Error: Could not locate 'fsaverage' automatically. "
+                "Provide --subjects-dir, --subject-dir, or set $SUBJECTS_DIR / $FREESURFER_HOME."
+            )
+            return 1
+        subject_dir = str(fsavg_dir)
+
+    try:
+        from autoflatten.gui.server import run_gui_server
+    except ImportError as exc:
+        print(f"Error: {exc}")
+        return 1
+
+    try:
+        return run_gui_server(
+            subject_dir=subject_dir,
+            hemi=args.hemi,
+            subjects_dir=args.subjects_dir or str(Path(subject_dir).parent),
+            host=args.host,
+            port=args.port if args.port is not None else 8765,
+            target_faces=args.target_faces,
+            export_dir=None,
+            open_browser=not args.no_browser,
+            template_path=args.template_file,
+            parcellation=getattr(args, "parcellation", None),
+            patches=None,
+            export_suffix="",
+            auto_port=args.port is None,
+            backend=args.backend,
+            gui_mode="template",
+            templates_dir=getattr(args, "templates_dir", None),
+            parcellations_dir=getattr(args, "parcellations_dir", None),
+            initial_template_name=getattr(args, "name", "") or "",
+            template_output_path=getattr(args, "output", None),
+        )
+    except Exception as exc:
+        print(f"Error starting template authoring studio: {exc}")
         traceback.print_exc()
         return 1
 
@@ -863,7 +954,24 @@ def add_projection_args(parser: argparse.ArgumentParser) -> None:
     """Add projection-related arguments to a parser."""
     parser.add_argument(
         "--template-file",
-        help="Path to custom JSON template file defining cuts",
+        help=(
+            "Path to custom JSON template file or template name in the template library "
+            "(e.g. 'atl')"
+        ),
+    )
+    parser.add_argument(
+        "--templates-dir",
+        help=(
+            "Override user template library directory "
+            "(defaults to $AUTOFLATTEN_TEMPLATES_DIR or ~/.config/autoflatten/templates)"
+        ),
+    )
+    parser.add_argument(
+        "--patch-name",
+        help=(
+            "Optional patch name tag (e.g. 'atl' -> lh.autoflatten.atl.patch.3d). "
+            "Defaults to the template's patch_name if set."
+        ),
     )
     parser.add_argument(
         "--refine-geodesic",
@@ -991,6 +1099,9 @@ Examples:
   autoflatten /path/to/subjects/sub-01 --backend pyflatten_c2f --preset fast
   autoflatten /path/to/subjects/sub-01 --backend riga --set coarse_target_faces=4500
 
+  # Author a reusable regional or cut template on fsaverage:
+  autoflatten create-template --name atl
+
   # Interactively inspect/edit cuts in the browser:
   autoflatten edit /path/to/subjects/sub-01
 
@@ -1092,6 +1203,10 @@ Examples:
     parser_report.add_argument(
         "--output-dir",
         help="Directory containing patch files (when target is a subject directory)",
+    )
+    parser_report.add_argument(
+        "--patch-name",
+        help="Optional patch name tag (e.g. 'atl' to inspect lh.autoflatten.atl.flat.patch.3d)",
     )
     parser_report.add_argument(
         "--hemispheres",
@@ -1264,7 +1379,15 @@ Examples:
     )
     parser_edit.add_argument(
         "--template-file",
-        help="Path to custom JSON template file defining cuts",
+        help="Path to custom JSON template file or template library name",
+    )
+    parser_edit.add_argument(
+        "--templates-dir",
+        help="Override user template library directory",
+    )
+    parser_edit.add_argument(
+        "--parcellations-dir",
+        help="Override user parcellations (.annot) library directory",
     )
     parser_edit.add_argument(
         "--patch",
@@ -1332,6 +1455,95 @@ Examples:
     )
     parser_edit.set_defaults(func=cmd_edit)
 
+    # 'create-template' subcommand
+    parser_tpl = subparsers.add_parser(
+        "create-template",
+        help="Interactively author a reusable patch/cut template on fsaverage",
+    )
+    parser_tpl.add_argument(
+        "--name",
+        default="",
+        help="Initial template / patch name (e.g. 'atl')",
+    )
+    parser_tpl.add_argument(
+        "--subject-dir",
+        default=None,
+        help="Reference subject directory (auto-detects fsaverage if omitted)",
+    )
+    parser_tpl.add_argument(
+        "--subjects-dir",
+        default=None,
+        help="FreeSurfer SUBJECTS_DIR containing fsaverage (optional)",
+    )
+    parser_tpl.add_argument(
+        "--hemi",
+        choices=["both", "lh", "rh"],
+        default="both",
+        help="Hemisphere(s) to load (default: both)",
+    )
+    parser_tpl.add_argument(
+        "--template-file",
+        default=None,
+        help="Optional existing template path or library name to preload and refine",
+    )
+    parser_tpl.add_argument(
+        "--templates-dir",
+        default=None,
+        help=(
+            "Override user template library directory "
+            "(defaults to $AUTOFLATTEN_TEMPLATES_DIR or ~/.config/autoflatten/templates)"
+        ),
+    )
+    parser_tpl.add_argument(
+        "--parcellation",
+        default=None,
+        help="FreeSurfer parcellation name (e.g. aparc, aparc.a2009s) or .annot path to preload",
+    )
+    parser_tpl.add_argument(
+        "--parcellations-dir",
+        default=None,
+        help="Override user parcellations (.annot) library directory",
+    )
+    parser_tpl.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help=(
+            "Optional custom output path or directory for saving the template JSON "
+            "(defaults to the user template library)"
+        ),
+    )
+    parser_tpl.add_argument(
+        "--backend",
+        type=normalize_backend_name,
+        choices=registered_backends(),
+        default="riga",
+        help="Flattening backend for interactive preview (default: riga)",
+    )
+    parser_tpl.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host address (default: 127.0.0.1)",
+    )
+    parser_tpl.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP/WebSocket server port (default: 8765; auto-increments if busy)",
+    )
+    parser_tpl.add_argument(
+        "--target-faces",
+        type=int,
+        default=16000,
+        help="Target face count for interactive coarse surface (default: 16000)",
+    )
+    parser_tpl.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open a web browser window automatically",
+    )
+    parser_tpl.set_defaults(func=cmd_create_template)
+
     # Implicit 'run' when first arg looks like a subject path
     known_commands = {
         "project",
@@ -1342,6 +1554,7 @@ Examples:
         "render-snapshots",
         "edit",
         "gui",
+        "create-template",
         "run",
     }
     if (

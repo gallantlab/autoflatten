@@ -63,6 +63,149 @@
       display: none !important;
     }
 
+    .app-shell.template-mode .edit-only {
+      display: none !important;
+    }
+
+    .app-shell:not(.template-mode) .template-only {
+      display: none !important;
+    }
+
+    .template-mode-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      color: #6ee7b7;
+      white-space: nowrap;
+    }
+
+    .btn-row-2x2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+    }
+
+    .parcel-chips-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-height: 92px;
+      overflow-y: auto;
+      padding: 2px 0;
+    }
+
+    .parcel-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(52, 211, 153, 0.4);
+      font-size: 10px;
+      color: #d1fae5;
+      max-width: 100%;
+    }
+
+    .parcel-chip-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .parcel-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 120px;
+    }
+
+    .parcel-chip-x {
+      border: none;
+      background: transparent;
+      color: #6ee7b7;
+      cursor: pointer;
+      font-size: 11px;
+      line-height: 1;
+      padding: 0 1px;
+    }
+
+    .parcel-chip-x:hover {
+      color: #ffffff;
+    }
+
+    .parc-lut-item.selected-parcel {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #ecfdf5;
+    }
+
+    .template-cli-box {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      background: rgba(16, 185, 129, 0.09);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 6px;
+      padding: 6px 7px;
+      font-size: 10.5px;
+    }
+
+    .template-cli-box.visible {
+      display: flex;
+    }
+
+    .template-cli-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: #6ee7b7;
+      font-weight: 600;
+    }
+
+    .template-cli-code {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: #e2e8f0;
+      background: rgba(11, 16, 27, 0.8);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 6px;
+      word-break: break-all;
+      user-select: all;
+    }
+
+    .template-hemi-checks {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      background: rgba(11, 16, 27, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 7px;
+    }
+
+    .template-hemi-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .template-hemi-meta {
+      font-size: 10px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .mode-switch-bar {
       display: grid;
       grid-template-columns: 1fr 1.25fr;
@@ -1739,14 +1882,15 @@
     <!-- TOP HEADER -->
     <header class="topbar">
       <div class="brand-group">
-        <span class="brand-title">AutoFlatten Interactive Studio</span>
+        <span class="brand-title" id="brandTitle">AutoFlatten Interactive Studio</span>
+        <span class="template-mode-badge template-only" id="badgeTemplateMode">Template Mode</span>
         <span class="subject-badge" id="badgeSubjectHemi">loading...</span>
         <div class="hemi-pill-group" id="hemiViewSwitch" style="display:none;" title="Display both hemispheres side-by-side or focus a single hemisphere">
           <button type="button" class="hemi-pill-btn active" data-hemi-view="both">Both</button>
           <button type="button" class="hemi-pill-btn" data-hemi-view="lh">LH</button>
           <button type="button" class="hemi-pill-btn" data-hemi-view="rh">RH</button>
         </div>
-        <button type="button" class="tour-trigger-btn" id="btnStartTour" title="Quick guided tour of the Simple Mode flattening workflow">
+        <button type="button" class="tour-trigger-btn edit-only" id="btnStartTour" title="Quick guided tour of the Simple Mode flattening workflow">
           <span class="tour-trigger-q">?</span>
           <span>Tour</span>
         </button>
@@ -1798,8 +1942,8 @@
     <div class="workspace">
       <!-- LEFT SIDEBAR -->
       <aside class="sidebar">
-        <!-- Simple vs Advanced Mode Switch -->
-        <div class="mode-switch-bar" role="group" aria-label="Interface Complexity Mode">
+        <!-- Simple vs Advanced Mode Switch (Subject Edit Mode only) -->
+        <div class="mode-switch-bar edit-only" role="group" aria-label="Interface Complexity Mode">
           <button type="button" class="mode-btn active" id="btnModeSimple" title="Streamlined controls for inspecting and adjusting AutoFlatten cuts">
             Simple
           </button>
@@ -1808,14 +1952,60 @@
           </button>
         </div>
 
+        <!-- Template Authoring Actions (Template Mode only) -->
+        <section class="panel-section template-only" id="templateActionsSection">
+          <div class="section-header">
+            <span>Template Authoring</span>
+            <div class="history-btn-group">
+              <button type="button" class="history-icon-btn" id="btnTplUndoEdit" disabled title="Undo edit (⌘Z / Ctrl+Z)" aria-label="Undo">&#8630;</button>
+              <button type="button" class="history-icon-btn" id="btnTplRedoEdit" disabled title="Redo edit (⌘Y / ⇧⌘Z / Ctrl+Y)" aria-label="Redo">&#8631;</button>
+            </div>
+          </div>
+          <div class="export-suffix-box">
+            <div class="export-suffix-row">
+              <label class="export-suffix-lbl" for="inputTemplateName">Name</label>
+              <input type="text" class="input-text input-text-sm" id="inputTemplateName" placeholder="e.g. atl" maxlength="64" autocomplete="off" spellcheck="false" title="Template &amp; patch name (used for <name>.json and {hemi}.autoflatten.<name>.flat.patch.3d)" />
+            </div>
+            <div class="export-preview-line" id="templatePreviewLine" title="Saved template and participant output preview">Enter a template name (e.g. atl)</div>
+          </div>
+          <div class="template-hemi-checks" id="templateHemiChecks">
+            <label class="template-hemi-row" id="rowTplHemiLh">
+              <span style="display:flex;align-items:center;gap:5px;"><input type="checkbox" id="chkTplHemiLh" checked /><strong>LH</strong></span>
+              <span class="template-hemi-meta" id="lblTplHemiLhSummary">Full Hemisphere</span>
+            </label>
+            <label class="template-hemi-row" id="rowTplHemiRh">
+              <span style="display:flex;align-items:center;gap:5px;"><input type="checkbox" id="chkTplHemiRh" checked /><strong>RH</strong></span>
+              <span class="template-hemi-meta" id="lblTplHemiRhSummary">Full Hemisphere</span>
+            </label>
+          </div>
+          <button class="btn btn-emerald" id="btnSaveTemplateMain" title="Save combined fsaverage-space template JSON for applying to individual subjects">
+            Save Template (.json)
+          </button>
+          <div class="template-cli-box" id="templateSavedBanner">
+            <div class="template-cli-head">
+              <span id="lblTemplateSavedPath">Saved!</span>
+              <button type="button" class="btn btn-sm" id="btnCopyTemplateCli" style="padding:1px 6px;font-size:9.5px;">Copy CLI</button>
+            </div>
+            <div class="template-cli-code" id="lblTemplateCliCmd"></div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" id="btnTemplateFlattenNow">Flatten Preview</button>
+            <button class="btn btn-sm" id="btnOpenLoadTemplate" title="Load an existing saved or built-in template JSON">Load Template…</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnTemplateLoadDefaultCuts" title="Load the 5 default full-hemisphere AutoFlatten cuts">Load 5 Cuts</button>
+            <button class="btn btn-danger btn-sm" id="btnTemplateClearCuts">Clear Cuts</button>
+          </div>
+        </section>
+
         <!-- Compact active sub-patch indicator when returning to Simple Mode -->
-        <div class="subpatch-pill-banner simple-only" id="simpleSubpatchBanner" style="display:none;">
+        <div class="subpatch-pill-banner simple-only edit-only" id="simpleSubpatchBanner" style="display:none;">
           <span id="lblSimpleSubpatchName">Patch: Regional</span>
           <button type="button" class="btn btn-sm" id="btnSimpleResetPatch">Full Brain</button>
         </div>
 
-        <!-- Workflow Actions -->
-        <section class="panel-section" id="actionsSection">
+        <!-- Workflow Actions (Subject Edit Mode only) -->
+        <section class="panel-section edit-only" id="actionsSection">
           <div class="section-header">
             <span class="simple-only">Actions</span>
             <span class="adv-only">Workflow Actions</span>
@@ -1846,6 +2036,9 @@
           <button class="btn btn-emerald btn-sm" id="btnExportFlat" title="Run native full-resolution RIGA flattening (~6-10s/hemi) and save .flat.patch.3d">
             Flatten &amp; Export Full-Res (.flat.patch.3d)
           </button>
+          <button class="btn btn-sm adv-only" id="btnSaveAsTemplate" title="Export current cuts or regional patch as a reusable fsaverage template JSON">
+            Save as Template (.json)…
+          </button>
           <label class="check-row adv-only" title="Also write a sidecar *_cuts.json file preserving exact waypoint handles and custom cut names">
             <input type="checkbox" id="chkSaveCutsJson" />
             <span>Save Cuts Metadata (_cuts.json)</span>
@@ -1861,7 +2054,7 @@
           <button class="btn btn-danger btn-sm adv-only" id="btnClearCuts">Clear Cuts</button>
         </section>
 
-        <!-- Patch Region (Sub-Patch) — Advanced Mode -->
+        <!-- Patch Region (Sub-Patch) — Advanced Mode & Template Mode -->
         <section class="panel-section adv-only" id="patchRegionSection">
           <div class="section-header">
             <span>Patch Region</span>
@@ -1875,10 +2068,26 @@
             <option value="sensorimotor">Sensorimotor Cortex</option>
             <option value="frontal">Anterior Prefrontal</option>
           </select>
-          <div class="btn-row-3">
+          <div class="btn-row-2x2">
+            <button class="btn btn-sm" id="btnPatchParcelsMode" title="Click parcellation regions on 3D cortex (or LUT list) to compose a patch">Select Parcels</button>
             <button class="btn btn-sm" id="btnPatchSeedMode" title="Click 3D cortex to place seed center">Seed+Radius</button>
             <button class="btn btn-sm" id="btnPatchBoundaryMode" title="Pick waypoints along region border">Draw Border</button>
             <button class="btn btn-sm" id="btnPatchReset" disabled>Reset Full</button>
+          </div>
+          <div class="pending-box" id="patchParcelsBox" style="display:none;">
+            <div class="pending-top" style="color:#34d399;">
+              <span id="patchParcelsCount">Parcels: 0 selected</span>
+              <span style="color:var(--text-muted);font-size:10px;">Click 3D / LUT</span>
+            </div>
+            <div class="parcel-chips-wrap" id="selectedParcelsChips"></div>
+            <div class="btn-row">
+              <button class="btn btn-emerald btn-sm" id="btnCommitPatchParcels" disabled>Create Patch</button>
+              <button class="btn btn-sm" id="btnSyncParcelsBothHemis" disabled style="display:none;" title="Create matching parcel patch on both LH and RH by parcel names">Both Hemis</button>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm" id="btnClearPatchParcels" disabled>Clear Selection</button>
+              <button class="btn btn-sm" id="btnDonePatchParcels">Done</button>
+            </div>
           </div>
           <div class="slider-wrap" id="patchRadiusBox" style="display:none;">
             <div class="slider-head">
@@ -1920,7 +2129,10 @@
         <section class="panel-section" id="parcellationSection">
           <div class="section-header">
             <span>Parcellation</span>
-            <span class="count-chip" id="parcStatusBadge">OFF</span>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <button type="button" class="btn btn-sm" id="btnAddAnnot" style="padding:1px 6px;font-size:10px;" title="Upload a custom FreeSurfer .annot parcellation file">+ Add .annot…</button>
+              <span class="count-chip" id="parcStatusBadge">OFF</span>
+            </div>
           </div>
           <label class="check-row">
             <input type="checkbox" id="chkShowParc" />
@@ -1942,10 +2154,11 @@
           </label>
           <details class="parc-lut-details adv-only" id="parcLutDetails" style="display:none;">
             <summary id="parcLutSummary">FreeSurfer LUT Regions (0)</summary>
+            <input type="text" class="input-text input-text-sm" id="inputParcSearch" placeholder="Filter regions (e.g. temporal)..." autocomplete="off" spellcheck="false" style="margin:5px 0 4px;" />
             <div class="parc-lut-list" id="parcLutList"></div>
           </details>
           <div class="hint-text" id="parcEmptyHint" style="display:none;">
-            No FreeSurfer <code>.annot</code> parcellations found in subject or fsaverage <code>label/</code>.
+            No FreeSurfer <code>.annot</code> parcellations found. Click <b>+ Add .annot…</b> to upload one.
           </div>
         </section>
 
@@ -2237,6 +2450,99 @@
     </div>
   </div>
 
+  <!-- SAVE AS TEMPLATE MODAL (Edit Mode & Overwrite Confirmation) -->
+  <div class="modal-overlay" id="saveTemplateModal" role="dialog" aria-modal="true" aria-labelledby="saveTemplateModalTitle">
+    <div class="modal-card" style="width:450px;">
+      <div class="modal-head">
+        <span class="modal-title" id="saveTemplateModalTitle">Save Reusable Template (.json)</span>
+        <button type="button" class="tour-close-btn" id="btnCloseSaveTemplateModal" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:11.5px;color:var(--text-dim);line-height:1.45;" id="lblSaveTemplateNote">
+          Saves your current cuts / regional patch in <code>fsaverage</code> vertex space so it can be applied to any participant via <code>--template-file</code>.
+        </div>
+        <div class="export-suffix-box">
+          <div class="export-suffix-row">
+            <label class="export-suffix-lbl" for="inputModalTemplateName">Name</label>
+            <input type="text" class="input-text input-text-sm" id="inputModalTemplateName" placeholder="e.g. atl" maxlength="64" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="export-preview-line" id="modalTemplatePreviewLine">atl.json → {hemi}.autoflatten.atl.flat.patch.3d</div>
+        </div>
+        <div class="template-hemi-checks" id="modalTplHemiChecks">
+          <label class="template-hemi-row" id="rowModalTplHemiLh">
+            <span style="display:flex;align-items:center;gap:5px;"><input type="checkbox" id="chkModalTplHemiLh" checked /><strong>LH</strong></span>
+            <span class="template-hemi-meta" id="lblModalTplHemiLhSummary">--</span>
+          </label>
+          <label class="template-hemi-row" id="rowModalTplHemiRh">
+            <span style="display:flex;align-items:center;gap:5px;"><input type="checkbox" id="chkModalTplHemiRh" checked /><strong>RH</strong></span>
+            <span class="template-hemi-meta" id="lblModalTplHemiRhSummary">--</span>
+          </label>
+        </div>
+        <label class="check-row" id="rowSaveTplToLib">
+          <input type="checkbox" id="chkSaveTplToLib" checked />
+          <span id="lblSaveTplToLib">Save to template library</span>
+        </label>
+      </div>
+      <div class="modal-footer-actions">
+        <button type="button" class="btn btn-sm" id="btnCancelSaveTemplate">Cancel</button>
+        <button type="button" class="btn btn-emerald btn-sm" id="btnConfirmSaveTemplate">Save Template</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LOAD TEMPLATE MODAL -->
+  <div class="modal-overlay" id="loadTemplateModal" role="dialog" aria-modal="true" aria-labelledby="loadTemplateModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="loadTemplateModalTitle">Load Template (.json)</span>
+        <button type="button" class="tour-close-btn" id="btnCloseLoadTemplateModal" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <div class="modal-subhead"><span>Upload Local Template JSON</span></div>
+          <input type="file" id="inputTemplateFile" accept=".json" style="display:none;" />
+          <div class="patch-dropzone" id="templateDropzone" tabindex="0" role="button">
+            <div class="patch-dropzone-title">Click to browse or drop a template .json file</div>
+            <div class="patch-dropzone-hint">Loads fsaverage-space full-hemisphere or regional sub-patch templates.</div>
+          </div>
+        </div>
+        <div>
+          <div class="modal-subhead">
+            <span id="lblLibraryTemplatesTitle">Template Library</span>
+            <button type="button" class="btn btn-sm" id="btnRefreshTemplates" style="padding:2px 7px;font-size:10px;">Refresh</button>
+          </div>
+          <div class="patch-list" id="libraryTemplateList">
+            <div class="patch-list-empty">Scanning template library…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD PARCELLATION (.ANNOT) MODAL -->
+  <div class="modal-overlay" id="addAnnotModal" role="dialog" aria-modal="true" aria-labelledby="addAnnotModalTitle">
+    <div class="modal-card" style="width:450px;">
+      <div class="modal-head">
+        <span class="modal-title" id="addAnnotModalTitle">Add Parcellation (.annot)</span>
+        <button type="button" class="tour-close-btn" id="btnCloseAddAnnotModal" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="file" id="inputAnnotFiles" accept=".annot" multiple style="display:none;" />
+        <div class="patch-dropzone" id="annotDropzone" tabindex="0" role="button">
+          <div class="patch-dropzone-title">Click to browse or drop .annot file(s)</div>
+          <div class="patch-dropzone-hint">Select one or both hemispheres (e.g. <code>lh.HCP-MMP1.annot</code> &amp; <code>rh.HCP-MMP1.annot</code>). Supports native or fsaverage resolution.</div>
+        </div>
+        <label class="check-row" title="Copy the uploaded .annot file into your user parcellations folder for future sessions">
+          <input type="checkbox" id="chkSaveAnnotToLib" />
+          <span id="lblSaveAnnotToLib">Also save to parcellation library for future sessions</span>
+        </label>
+        <div class="hint-text" id="annotLibPathHint">
+          Leave unchecked to use for this session only (keeps config directory clean).
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- GUIDED TOUR OVERLAY (SIMPLE MODE WORKFLOW) -->
   <div class="tour-overlay" id="tourOverlay" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
     <div class="tour-backdrop" id="tourBackdrop"></div>
@@ -2435,21 +2741,30 @@
         didInitialAutoload: false,
 
         advancedMode: false,
+        guiMode: "edit",        // "edit" | "template"
+        templatesDir: "",
+        parcellationsDir: "",
+        templateOutputPath: null,
+        hasExplicitTemplate: false,
+        availableTemplates: [],
+        lastSavedTemplateCli: "",
         resolutionId: "8k",
         resolutionSwitching: false,
 
         drawMode: false,
         extendCutMode: false,
         extendCutHemi: null,
-        patchPickMode: null,    // null | "seed" | "boundary"
+        patchPickMode: null,    // null | "seed" | "boundary" | "parcels"
         pendingWaypoints: [],   // Array<{hemi, fineIdx, coarseIdx, renderIdx}>
         pendingPatchWaypoints: [], // Array<{hemi, fineIdx, coarseIdx, renderIdx}>
+        pendingParcelIds: { lh: new Set(), rh: new Set() },
 
         selectedParcId: "",
         showParcellation: false,
         parcLoading: false,
         parcOpacity: 1.0,
         showParcBorders: true,
+        parcSearchQuery: "",
 
         colorMode: "curv",
         showFlips: true,
@@ -2578,8 +2893,61 @@
        * ================================================================ */
       const el = {
         appShell: document.getElementById("appShell"),
+        brandTitle: document.getElementById("brandTitle"),
+        badgeTemplateMode: document.getElementById("badgeTemplateMode"),
         btnModeSimple: document.getElementById("btnModeSimple"),
         btnAdvancedMode: document.getElementById("btnAdvancedMode"),
+        btnTplUndoEdit: document.getElementById("btnTplUndoEdit"),
+        btnTplRedoEdit: document.getElementById("btnTplRedoEdit"),
+        inputTemplateName: document.getElementById("inputTemplateName"),
+        templatePreviewLine: document.getElementById("templatePreviewLine"),
+        rowTplHemiLh: document.getElementById("rowTplHemiLh"),
+        rowTplHemiRh: document.getElementById("rowTplHemiRh"),
+        chkTplHemiLh: document.getElementById("chkTplHemiLh"),
+        chkTplHemiRh: document.getElementById("chkTplHemiRh"),
+        lblTplHemiLhSummary: document.getElementById("lblTplHemiLhSummary"),
+        lblTplHemiRhSummary: document.getElementById("lblTplHemiRhSummary"),
+        btnSaveTemplateMain: document.getElementById("btnSaveTemplateMain"),
+        templateSavedBanner: document.getElementById("templateSavedBanner"),
+        lblTemplateSavedPath: document.getElementById("lblTemplateSavedPath"),
+        lblTemplateCliCmd: document.getElementById("lblTemplateCliCmd"),
+        btnCopyTemplateCli: document.getElementById("btnCopyTemplateCli"),
+        btnTemplateFlattenNow: document.getElementById("btnTemplateFlattenNow"),
+        btnOpenLoadTemplate: document.getElementById("btnOpenLoadTemplate"),
+        btnTemplateLoadDefaultCuts: document.getElementById("btnTemplateLoadDefaultCuts"),
+        btnTemplateClearCuts: document.getElementById("btnTemplateClearCuts"),
+        btnSaveAsTemplate: document.getElementById("btnSaveAsTemplate"),
+        saveTemplateModal: document.getElementById("saveTemplateModal"),
+        btnCloseSaveTemplateModal: document.getElementById("btnCloseSaveTemplateModal"),
+        lblSaveTemplateNote: document.getElementById("lblSaveTemplateNote"),
+        inputModalTemplateName: document.getElementById("inputModalTemplateName"),
+        modalTemplatePreviewLine: document.getElementById("modalTemplatePreviewLine"),
+        rowModalTplHemiLh: document.getElementById("rowModalTplHemiLh"),
+        rowModalTplHemiRh: document.getElementById("rowModalTplHemiRh"),
+        chkModalTplHemiLh: document.getElementById("chkModalTplHemiLh"),
+        chkModalTplHemiRh: document.getElementById("chkModalTplHemiRh"),
+        lblModalTplHemiLhSummary: document.getElementById("lblModalTplHemiLhSummary"),
+        lblModalTplHemiRhSummary: document.getElementById("lblModalTplHemiRhSummary"),
+        chkSaveTplToLib: document.getElementById("chkSaveTplToLib"),
+        lblSaveTplToLib: document.getElementById("lblSaveTplToLib"),
+        btnCancelSaveTemplate: document.getElementById("btnCancelSaveTemplate"),
+        btnConfirmSaveTemplate: document.getElementById("btnConfirmSaveTemplate"),
+        loadTemplateModal: document.getElementById("loadTemplateModal"),
+        btnCloseLoadTemplateModal: document.getElementById("btnCloseLoadTemplateModal"),
+        inputTemplateFile: document.getElementById("inputTemplateFile"),
+        templateDropzone: document.getElementById("templateDropzone"),
+        lblLibraryTemplatesTitle: document.getElementById("lblLibraryTemplatesTitle"),
+        btnRefreshTemplates: document.getElementById("btnRefreshTemplates"),
+        libraryTemplateList: document.getElementById("libraryTemplateList"),
+        btnAddAnnot: document.getElementById("btnAddAnnot"),
+        addAnnotModal: document.getElementById("addAnnotModal"),
+        btnCloseAddAnnotModal: document.getElementById("btnCloseAddAnnotModal"),
+        inputAnnotFiles: document.getElementById("inputAnnotFiles"),
+        annotDropzone: document.getElementById("annotDropzone"),
+        chkSaveAnnotToLib: document.getElementById("chkSaveAnnotToLib"),
+        lblSaveAnnotToLib: document.getElementById("lblSaveAnnotToLib"),
+        annotLibPathHint: document.getElementById("annotLibPathHint"),
+        inputParcSearch: document.getElementById("inputParcSearch"),
         hemiViewSwitch: document.getElementById("hemiViewSwitch"),
         editHemiSwitch: document.getElementById("editHemiSwitch"),
         lblCutsSectionTitle: document.getElementById("lblCutsSectionTitle"),
@@ -2663,9 +3031,17 @@
 
         patchVertBadge: document.getElementById("patchVertBadge"),
         selPatchPreset: document.getElementById("selPatchPreset"),
+        btnPatchParcelsMode: document.getElementById("btnPatchParcelsMode"),
         btnPatchSeedMode: document.getElementById("btnPatchSeedMode"),
         btnPatchBoundaryMode: document.getElementById("btnPatchBoundaryMode"),
         btnPatchReset: document.getElementById("btnPatchReset"),
+        patchParcelsBox: document.getElementById("patchParcelsBox"),
+        patchParcelsCount: document.getElementById("patchParcelsCount"),
+        selectedParcelsChips: document.getElementById("selectedParcelsChips"),
+        btnCommitPatchParcels: document.getElementById("btnCommitPatchParcels"),
+        btnSyncParcelsBothHemis: document.getElementById("btnSyncParcelsBothHemis"),
+        btnClearPatchParcels: document.getElementById("btnClearPatchParcels"),
+        btnDonePatchParcels: document.getElementById("btnDonePatchParcels"),
         patchRadiusBox: document.getElementById("patchRadiusBox"),
         lblPatchRadiusVal: document.getElementById("lblPatchRadiusVal"),
         rngPatchRadius: document.getElementById("rngPatchRadius"),
@@ -3546,7 +3922,26 @@
 
         const Nr = H.nRenderVerts;
         const mask = new Float32Array(Nr);
-        if (H.isFine3D && H.patch && H.patch.is_subpatch && H.patchFineMask && H.patchFineMask.length === Nr) {
+        const pendingPids = ui.pendingParcelIds[H.hemi];
+        const useParcelPreview = !!(
+          ui.patchPickMode === "parcels" &&
+          pendingPids &&
+          pendingPids.size > 0 &&
+          H.parcellation
+        );
+        if (useParcelPreview) {
+          const vLabels =
+            H.isFine3D && H.parcellation.fineVertexLabels && H.parcellation.fineVertexLabels.length === Nr
+              ? H.parcellation.fineVertexLabels
+              : H.parcellation.vertexLabels;
+          if (vLabels && vLabels.length === Nr) {
+            for (let i = 0; i < Nr; i++) {
+              mask[i] = pendingPids.has(vLabels[i]) ? 1.0 : 0.0;
+            }
+          } else {
+            mask.fill(1.0);
+          }
+        } else if (H.isFine3D && H.patch && H.patch.is_subpatch && H.patchFineMask && H.patchFineMask.length === Nr) {
           for (let i = 0; i < Nr; i++) mask[i] = H.patchFineMask[i] ? 1.0 : 0.0;
         } else if (H.isFine3D && H.patch && H.patch.is_subpatch && H.patch.coarse_mask && H.fineToCoarse) {
           const cm = H.patch.coarse_mask;
@@ -6888,13 +7283,20 @@
           }
         }
         let activeRegions = 0;
+        const query = (ui.parcSearchQuery || "").trim().toLowerCase();
+        const selSet = ui.pendingParcelIds[H.hemi] || new Set();
+        const inPick = ui.patchPickMode === "parcels";
         for (const p of parc.parcels) {
           if (counts[p.id] === 0) continue;
           activeRegions++;
+          if (query && !String(p.name || "").toLowerCase().includes(query)) continue;
+          const isSel = selSet.has(p.id);
           const row = document.createElement("div");
-          row.className = "parc-lut-item";
+          row.className = "parc-lut-item" + (isSel ? " selected-parcel" : "");
           row.dataset.pid = String(p.id);
-          row.title = `${p.name} — RGB(${p.rgb[0]}, ${p.rgb[1]}, ${p.rgb[2]}) · Click to locate`;
+          row.title = inPick
+            ? `${p.name} — Click to toggle in parcel patch`
+            : `${p.name} — RGB(${p.rgb[0]}, ${p.rgb[1]}, ${p.rgb[2]}) · Click to locate`;
 
           const sw = document.createElement("span");
           sw.className = "parc-swatch";
@@ -6902,11 +7304,17 @@
 
           const nm = document.createElement("span");
           nm.className = "parc-lut-name";
-          nm.textContent = p.name;
+          nm.textContent = isSel ? `✓ ${p.name}` : p.name;
 
           row.appendChild(sw);
           row.appendChild(nm);
-          row.onclick = () => focusParcelById(p.id);
+          row.onclick = () => {
+            if (ui.patchPickMode === "parcels") {
+              toggleParcelSelection(H, p.id);
+            } else {
+              focusParcelById(p.id);
+            }
+          };
           el.parcLutList.appendChild(row);
         }
         el.parcLutSummary.textContent = `FreeSurfer LUT Regions (${activeRegions})`;
@@ -7182,11 +7590,120 @@
         }
       }
 
+      function toggleParcelSelection(H, parcelId) {
+        if (!H || parcelId === null || parcelId === undefined || parcelId < 0) return;
+        const set = ui.pendingParcelIds[H.hemi];
+        if (!set) return;
+        if (set.has(parcelId)) {
+          set.delete(parcelId);
+        } else {
+          set.add(parcelId);
+        }
+        uploadPatchToGL(H);
+        updatePatchUI();
+        renderParcellationLutList();
+        request3DRender();
+      }
+
+      function renderSelectedParcelChips() {
+        if (!el.selectedParcelsChips) return;
+        const H = activeH();
+        const set = ui.pendingParcelIds[H.hemi] || new Set();
+        const parc = H.parcellation;
+        const parcels = parc && Array.isArray(parc.parcels) ? parc.parcels : [];
+        el.selectedParcelsChips.textContent = "";
+        const ids = Array.from(set).sort((a, b) => a - b);
+        if (el.patchParcelsCount) {
+          el.patchParcelsCount.textContent = `Parcels (${H.hemi.toUpperCase()}): ${ids.length} selected`;
+        }
+        for (const pid of ids) {
+          const info = parcels[pid] || { id: pid, name: `Parcel ${pid}`, hex: "#34d399" };
+          const chip = document.createElement("span");
+          chip.className = "parcel-chip";
+          const dot = document.createElement("span");
+          dot.className = "parcel-chip-dot";
+          dot.style.backgroundColor = info.hex || "#34d399";
+          const nm = document.createElement("span");
+          nm.className = "parcel-chip-name";
+          nm.textContent = info.name;
+          nm.title = info.name;
+          const xBtn = document.createElement("button");
+          xBtn.type = "button";
+          xBtn.className = "parcel-chip-x";
+          xBtn.textContent = "×";
+          xBtn.title = `Remove ${info.name}`;
+          xBtn.onclick = () => toggleParcelSelection(H, pid);
+          chip.appendChild(dot);
+          chip.appendChild(nm);
+          chip.appendChild(xBtn);
+          el.selectedParcelsChips.appendChild(chip);
+        }
+      }
+
+      function commitPatchParcels(syncBothHemis = false) {
+        const H = activeH();
+        const set = ui.pendingParcelIds[H.hemi];
+        if (!set || set.size === 0) return;
+        const ids = Array.from(set).sort((a, b) => a - b);
+        const parcId = (H.parcellation && H.parcellation.id) || ui.selectedParcId || null;
+        sendAction({
+          action: "set_patch",
+          hemi: H.hemi,
+          patch_type: "parcels",
+          parcellation_id: parcId,
+          parcel_ids: ids,
+          sync_other_hemi: !!syncBothHemis,
+          apply_cuts: el.chkApplyCutsSubpatch.checked,
+          auto_flatten: el.chkAutoFlatten.checked,
+        });
+        ui.patchPickMode = null;
+        updatePatchUI();
+        renderParcellationLutList();
+        request3DRender();
+      }
+
       function setPatchPickMode(mode) {
+        const prevMode = ui.patchPickMode;
         ui.patchPickMode = ui.patchPickMode === mode ? null : mode;
         if (ui.patchPickMode !== null) {
           setDrawMode(false);
           ui.extendCutMode = false;
+        }
+        const H = activeH();
+        if (ui.patchPickMode === "parcels") {
+          // Pre-populate pending parcel set if editing an existing parcel patch
+          if (
+            H.patch &&
+            H.patch.mode === "parcels" &&
+            Array.isArray(H.patch.parcel_ids) &&
+            ui.pendingParcelIds[H.hemi].size === 0
+          ) {
+            for (const pid of H.patch.parcel_ids) ui.pendingParcelIds[H.hemi].add(pid);
+          }
+          // Auto-enable parcellation overlay so user immediately sees regions to click
+          if (!ui.showParcellation || !H.parcellation) {
+            const targetId =
+              (H.parcellation && H.parcellation.id) ||
+              ui.selectedParcId ||
+              (H.parcellations && H.parcellations.length > 0 ? H.parcellations[0].id : "");
+            if (targetId) {
+              requestLoadParcellation(targetId, true);
+            } else {
+              showToast(
+                "No Parcellation Loaded",
+                ["Click '+ Add .annot…' in the Parcellation section to upload a FreeSurfer .annot file."],
+                "info",
+                6000
+              );
+            }
+          }
+          if (el.parcLutDetails && H.parcellation) el.parcLutDetails.open = true;
+        }
+        if (prevMode === "parcels" || ui.patchPickMode === "parcels") {
+          for (const hk of ui.availableHemis) {
+            if (hemis[hk]) uploadPatchToGL(hemis[hk]);
+          }
+          renderParcellationLutList();
         }
         updatePatchUI();
         updateSelectedCutEditorUI();
@@ -7201,10 +7718,34 @@
           ? `${(p.n_coarse || 0).toLocaleString()} v`
           : "Full";
         el.btnPatchReset.disabled = !p.is_subpatch;
+        if (el.btnPatchParcelsMode) {
+          el.btnPatchParcelsMode.className =
+            ui.patchPickMode === "parcels" ? "btn btn-sm btn-emerald" : "btn btn-sm";
+        }
         el.btnPatchSeedMode.className =
           ui.patchPickMode === "seed" ? "btn btn-sm btn-emerald" : "btn btn-sm";
         el.btnPatchBoundaryMode.className =
           ui.patchPickMode === "boundary" ? "btn btn-sm btn-emerald" : "btn btn-sm";
+
+        const pendingPids = ui.pendingParcelIds[H.hemi] || new Set();
+        const showParcels = ui.patchPickMode === "parcels" || (p.is_subpatch && p.mode === "parcels" && pendingPids.size > 0);
+        if (el.patchParcelsBox) {
+          el.patchParcelsBox.style.display = showParcels ? "flex" : "none";
+          renderSelectedParcelChips();
+          if (el.btnCommitPatchParcels) {
+            el.btnCommitPatchParcels.disabled = pendingPids.size === 0;
+            el.btnCommitPatchParcels.textContent =
+              p.is_subpatch && p.mode === "parcels" ? "Update Patch" : "Create Patch";
+          }
+          if (el.btnSyncParcelsBothHemis) {
+            const hasBoth = ui.availableHemis.length > 1;
+            el.btnSyncParcelsBothHemis.style.display = hasBoth ? "inline-flex" : "none";
+            el.btnSyncParcelsBothHemis.disabled = pendingPids.size === 0;
+          }
+          if (el.btnClearPatchParcels) {
+            el.btnClearPatchParcels.disabled = pendingPids.size === 0;
+          }
+        }
 
         const showRadius =
           ui.patchPickMode === "seed" ||
@@ -8098,6 +8639,23 @@
             const prevSelectedWpIdx = H.selectedWaypointIdx;
             ui.resolutionSwitching = false;
             ui.subject = msg.subject || ui.subject || "subject";
+            if (!isReload && typeof msg.gui_mode === "string") {
+              ui.guiMode = msg.gui_mode === "template" ? "template" : "edit";
+            }
+            if (typeof msg.templates_dir === "string") ui.templatesDir = msg.templates_dir;
+            if (typeof msg.parcellations_dir === "string") ui.parcellationsDir = msg.parcellations_dir;
+            if (msg.template_output_path !== undefined) ui.templateOutputPath = msg.template_output_path;
+            if (typeof msg.has_explicit_template === "boolean") ui.hasExplicitTemplate = msg.has_explicit_template;
+            if (Array.isArray(msg.available_templates)) ui.availableTemplates = msg.available_templates;
+            if (!isReload && typeof msg.initial_template_name === "string" && msg.initial_template_name) {
+              if (el.inputTemplateName && !el.inputTemplateName.value) {
+                el.inputTemplateName.value = msg.initial_template_name;
+              }
+              if (el.inputModalTemplateName && !el.inputModalTemplateName.value) {
+                el.inputModalTemplateName.value = msg.initial_template_name;
+              }
+            }
+            applyGuiMode();
 
             if (Array.isArray(msg.available_hemis) && msg.available_hemis.length > 0) {
               ui.availableHemis = msg.available_hemis.map((x) => String(x).toLowerCase());
@@ -8312,7 +8870,10 @@
                 }
                 const allowAutoload =
                   new URLSearchParams(location.search).get("autoload") !== "0";
-                const missingCutsHemis = allowAutoload
+                const shouldAutoloadDefault =
+                  allowAutoload &&
+                  (ui.guiMode !== "template" || ui.hasExplicitTemplate);
+                const missingCutsHemis = shouldAutoloadDefault
                   ? ui.availableHemis.filter(
                       (x) =>
                         hemis[x].canAutoloadCuts &&
@@ -8383,11 +8944,17 @@
                   }
                 }
                 if (missingCutsHemis.length === 0 && unflattenedWithCuts.length === 0) {
-                  setCameraPreset(anyExistingCuts ? "medial" : "reset");
+                  setCameraPreset(anyExistingCuts ? "medial" : "lateral");
                   view2d.initialized = false;
                   view2d.needsRunFit = true;
                   setStatus("ready", "Ready", 100);
+                  if (ui.guiMode === "template" && el.empty2d && !anyExistingCuts) {
+                    el.empty2d.innerHTML =
+                      '<div style="font-weight:600;color:var(--text-dim);">2D Template Preview</div>' +
+                      '<div>Pick a <b>Patch Region</b> (Preset, Select Parcels, Seed+Radius, or Draw Border) or click <b>Load 5 Cuts</b> to preview flattening.</div>';
+                  }
                 }
+                updateTemplateAuthoringUI();
               }
             } else {
               setStatus("ready", "Ready", 100);
@@ -8475,6 +9042,12 @@
               renderCutsList();
               updateSelectedCutEditorUI();
             }
+            if (typeof msg.template_patch_name === "string" && msg.template_patch_name) {
+              if (el.inputTemplateName && !el.inputTemplateName.value) {
+                el.inputTemplateName.value = msg.template_patch_name;
+              }
+            }
+            updateTemplateAuthoringUI();
             uploadCutsToGL(H);
             request3DRender();
             request2DRender();
@@ -8501,6 +9074,12 @@
               updateExportPreview();
               updateHistoryUI();
             }
+            if (H.patch && H.patch.mode === "parcels" && Array.isArray(H.patch.parcel_ids)) {
+              ui.pendingParcelIds[H.hemi] = new Set(H.patch.parcel_ids);
+            } else if (!H.patch || !H.patch.is_subpatch) {
+              ui.pendingParcelIds[H.hemi].clear();
+            }
+            updateTemplateAuthoringUI();
             uploadPatchToGL(H);
             request3DRender();
             request2DRender();
@@ -8596,6 +9175,60 @@
             updateHeaderAndTelemetry();
             updateHoverReadout();
             request2DRender();
+            break;
+          }
+
+          case "template_save_conflict": {
+            setStatus("ready", "Ready", 100);
+            const ok = window.confirm(
+              `Template file already exists:\n${msg.target_path}\n\nOverwrite it?`
+            );
+            if (ok) {
+              sendAction({
+                action: "save_template",
+                name: msg.name,
+                patch_name: msg.patch_name || msg.name,
+                hemis: msg.hemis,
+                save_to_library: !!msg.save_to_library,
+                overwrite: true,
+              });
+            }
+            break;
+          }
+
+          case "template_saved": {
+            if (Array.isArray(msg.available_templates)) {
+              ui.availableTemplates = msg.available_templates;
+            }
+            for (const hk of (msg.hemis || [])) {
+              if (hemis[hk]) hemis[hk].hasUnsavedEdits = false;
+            }
+            syncUnsavedEditsFlag();
+            ui.lastSavedTemplateCli = msg.cli_command || "";
+            if (el.templateSavedBanner) {
+              el.templateSavedBanner.classList.add("visible");
+              if (el.lblTemplateSavedPath) {
+                el.lblTemplateSavedPath.textContent = `Saved ${msg.filename || "template.json"}`;
+                el.lblTemplateSavedPath.title = msg.path || "";
+              }
+              if (el.lblTemplateCliCmd) {
+                el.lblTemplateCliCmd.textContent = ui.lastSavedTemplateCli;
+              }
+            }
+            const lines = [`Saved: ${msg.path}`];
+            if (ui.lastSavedTemplateCli) {
+              lines.push(`Apply: ${ui.lastSavedTemplateCli}`);
+            }
+            const mappedNote = Array.isArray(msg.summaries) && msg.summaries.some((s) => s.mapped_to_fsaverage)
+              ? " (mapped to fsaverage via sphere.reg)"
+              : "";
+            showToast(
+              `Saved Template "${msg.name}"${mappedNote}`,
+              lines,
+              "success",
+              9000
+            );
+            setStatus("ready", "Ready", 100);
             break;
           }
 
@@ -9028,6 +9661,191 @@
           };
         }
 
+        // --- Template Mode & Save/Load Template + Add .annot controls ---
+        if (el.btnTplUndoEdit) el.btnTplUndoEdit.onclick = triggerUndo;
+        if (el.btnTplRedoEdit) el.btnTplRedoEdit.onclick = triggerRedo;
+        if (el.inputTemplateName) {
+          el.inputTemplateName.addEventListener("input", () => updateTemplateAuthoringUI());
+        }
+        if (el.inputModalTemplateName) {
+          el.inputModalTemplateName.addEventListener("input", () => updateTemplateAuthoringUI());
+        }
+        if (el.btnSaveTemplateMain) {
+          el.btnSaveTemplateMain.onclick = () => {
+            const chosenHemis = [];
+            if (el.chkTplHemiLh && el.chkTplHemiLh.checked && ui.availableHemis.includes("lh")) {
+              chosenHemis.push("lh");
+            }
+            if (el.chkTplHemiRh && el.chkTplHemiRh.checked && ui.availableHemis.includes("rh")) {
+              chosenHemis.push("rh");
+            }
+            triggerSaveTemplate({
+              name: el.inputTemplateName ? el.inputTemplateName.value : "",
+              hemisList: chosenHemis,
+              saveToLibrary: !ui.templateOutputPath,
+            });
+          };
+        }
+        if (el.btnCopyTemplateCli) {
+          el.btnCopyTemplateCli.onclick = async () => {
+            if (!ui.lastSavedTemplateCli) return;
+            try {
+              await navigator.clipboard.writeText(ui.lastSavedTemplateCli);
+              showToast("Copied CLI Command", [ui.lastSavedTemplateCli], "info", 3000);
+            } catch {
+              showToast("Copy Command", [ui.lastSavedTemplateCli], "info", 5000);
+            }
+          };
+        }
+        if (el.btnTemplateFlattenNow) {
+          el.btnTemplateFlattenNow.onclick = () => {
+            const hParam = ui.availableHemis.length > 1 ? "both" : ui.activeHemi;
+            sendAction({
+              action: "flatten",
+              hemi: hParam,
+              warm_start: el.chkWarmStart.checked,
+            });
+          };
+        }
+        if (el.btnTemplateLoadDefaultCuts) {
+          el.btnTemplateLoadDefaultCuts.onclick = () => {
+            const hParam = ui.availableHemis.length > 1 ? "both" : ui.activeHemi;
+            sendAction({
+              action: "load_template",
+              hemi: hParam,
+              auto_flatten: el.chkAutoFlatten.checked,
+            });
+          };
+        }
+        if (el.btnTemplateClearCuts) {
+          el.btnTemplateClearCuts.onclick = () => {
+            const H = activeH();
+            sendAction({
+              action: "clear_cuts",
+              hemi: H.hemi,
+              auto_flatten: false,
+            });
+          };
+        }
+        if (el.btnOpenLoadTemplate) {
+          el.btnOpenLoadTemplate.onclick = () => openLoadTemplateModal();
+        }
+        if (el.btnSaveAsTemplate) {
+          el.btnSaveAsTemplate.onclick = () => openSaveTemplateModal();
+        }
+        if (el.btnCloseSaveTemplateModal) {
+          el.btnCloseSaveTemplateModal.onclick = () => closeSaveTemplateModal();
+        }
+        if (el.btnCancelSaveTemplate) {
+          el.btnCancelSaveTemplate.onclick = () => closeSaveTemplateModal();
+        }
+        if (el.saveTemplateModal) {
+          el.saveTemplateModal.addEventListener("click", (ev) => {
+            if (ev.target === el.saveTemplateModal) closeSaveTemplateModal();
+          });
+        }
+        if (el.btnConfirmSaveTemplate) {
+          el.btnConfirmSaveTemplate.onclick = () => {
+            const chosenHemis = [];
+            if (el.chkModalTplHemiLh && el.chkModalTplHemiLh.checked && ui.availableHemis.includes("lh")) {
+              chosenHemis.push("lh");
+            }
+            if (el.chkModalTplHemiRh && el.chkModalTplHemiRh.checked && ui.availableHemis.includes("rh")) {
+              chosenHemis.push("rh");
+            }
+            const sent = triggerSaveTemplate({
+              name: el.inputModalTemplateName ? el.inputModalTemplateName.value : "",
+              hemisList: chosenHemis,
+              saveToLibrary: !!(el.chkSaveTplToLib && el.chkSaveTplToLib.checked),
+            });
+            if (sent) closeSaveTemplateModal();
+          };
+        }
+
+        if (el.btnCloseLoadTemplateModal) {
+          el.btnCloseLoadTemplateModal.onclick = () => closeLoadTemplateModal();
+        }
+        if (el.loadTemplateModal) {
+          el.loadTemplateModal.addEventListener("click", (ev) => {
+            if (ev.target === el.loadTemplateModal) closeLoadTemplateModal();
+          });
+        }
+        if (el.btnRefreshTemplates) {
+          el.btnRefreshTemplates.onclick = () => refreshLibraryTemplates();
+        }
+        if (el.templateDropzone && el.inputTemplateFile) {
+          el.templateDropzone.onclick = () => el.inputTemplateFile.click();
+          el.templateDropzone.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              el.inputTemplateFile.click();
+            }
+          });
+          el.templateDropzone.addEventListener("dragover", (ev) => {
+            ev.preventDefault();
+            el.templateDropzone.classList.add("dragover");
+          });
+          el.templateDropzone.addEventListener("dragleave", () => {
+            el.templateDropzone.classList.remove("dragover");
+          });
+          el.templateDropzone.addEventListener("drop", (ev) => {
+            ev.preventDefault();
+            el.templateDropzone.classList.remove("dragover");
+            const files = ev.dataTransfer && ev.dataTransfer.files;
+            if (files && files.length > 0) uploadTemplateFile(files[0]);
+          });
+          el.inputTemplateFile.onchange = () => {
+            const file = el.inputTemplateFile.files && el.inputTemplateFile.files[0];
+            el.inputTemplateFile.value = "";
+            if (file) uploadTemplateFile(file);
+          };
+        }
+
+        if (el.btnAddAnnot) {
+          el.btnAddAnnot.onclick = () => openAddAnnotModal();
+        }
+        if (el.btnCloseAddAnnotModal) {
+          el.btnCloseAddAnnotModal.onclick = () => closeAddAnnotModal();
+        }
+        if (el.addAnnotModal) {
+          el.addAnnotModal.addEventListener("click", (ev) => {
+            if (ev.target === el.addAnnotModal) closeAddAnnotModal();
+          });
+        }
+        if (el.annotDropzone && el.inputAnnotFiles) {
+          el.annotDropzone.onclick = () => el.inputAnnotFiles.click();
+          el.annotDropzone.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              el.inputAnnotFiles.click();
+            }
+          });
+          el.annotDropzone.addEventListener("dragover", (ev) => {
+            ev.preventDefault();
+            el.annotDropzone.classList.add("dragover");
+          });
+          el.annotDropzone.addEventListener("dragleave", () => {
+            el.annotDropzone.classList.remove("dragover");
+          });
+          el.annotDropzone.addEventListener("drop", (ev) => {
+            ev.preventDefault();
+            el.annotDropzone.classList.remove("dragover");
+            const files = ev.dataTransfer && ev.dataTransfer.files;
+            if (files && files.length > 0) uploadAnnotFiles(files);
+          });
+          el.inputAnnotFiles.onchange = () => {
+            const files = el.inputAnnotFiles.files;
+            if (files && files.length > 0) uploadAnnotFiles(files);
+            el.inputAnnotFiles.value = "";
+          };
+        }
+        if (el.inputParcSearch) {
+          el.inputParcSearch.addEventListener("input", () => {
+            ui.parcSearchQuery = el.inputParcSearch.value || "";
+            renderParcellationLutList();
+          });
+        }
+
         // --- Patch Region controls ---
         el.selPatchPreset.onchange = () => {
           const H = activeH();
@@ -9054,12 +9872,43 @@
           updatePatchUI();
         };
 
+        if (el.btnPatchParcelsMode) {
+          el.btnPatchParcelsMode.onclick = () => setPatchPickMode("parcels");
+        }
+        if (el.btnCommitPatchParcels) {
+          el.btnCommitPatchParcels.onclick = () => commitPatchParcels(false);
+        }
+        if (el.btnSyncParcelsBothHemis) {
+          el.btnSyncParcelsBothHemis.onclick = () => commitPatchParcels(true);
+        }
+        if (el.btnClearPatchParcels) {
+          el.btnClearPatchParcels.onclick = () => {
+            const H = activeH();
+            ui.pendingParcelIds[H.hemi].clear();
+            uploadPatchToGL(H);
+            updatePatchUI();
+            renderParcellationLutList();
+            request3DRender();
+          };
+        }
+        if (el.btnDonePatchParcels) {
+          el.btnDonePatchParcels.onclick = () => {
+            ui.patchPickMode = null;
+            for (const hk of ui.availableHemis) {
+              if (hemis[hk]) uploadPatchToGL(hemis[hk]);
+            }
+            updatePatchUI();
+            renderParcellationLutList();
+            request3DRender();
+          };
+        }
         el.btnPatchSeedMode.onclick = () => setPatchPickMode("seed");
         el.btnPatchBoundaryMode.onclick = () => setPatchPickMode("boundary");
         el.btnPatchReset.onclick = () => {
           const H = activeH();
           ui.patchPickMode = null;
           ui.pendingPatchWaypoints = [];
+          ui.pendingParcelIds[H.hemi].clear();
           sendAction({
             action: "set_patch",
             hemi: H.hemi,
@@ -9521,7 +10370,16 @@
               }
             }
           } else if (ev.key === "Escape") {
-            if (ui.pendingWaypoints.length > 0) {
+            if (el.saveTemplateModal && el.saveTemplateModal.classList.contains("open")) {
+              ev.preventDefault();
+              closeSaveTemplateModal();
+            } else if (el.loadTemplateModal && el.loadTemplateModal.classList.contains("open")) {
+              ev.preventDefault();
+              closeLoadTemplateModal();
+            } else if (el.addAnnotModal && el.addAnnotModal.classList.contains("open")) {
+              ev.preventDefault();
+              closeAddAnnotModal();
+            } else if (ui.pendingWaypoints.length > 0) {
               ev.preventDefault();
               ui.pendingWaypoints = [];
               updatePendingUI();
@@ -9531,7 +10389,11 @@
               ev.preventDefault();
               ui.pendingPatchWaypoints = [];
               ui.patchPickMode = null;
+              for (const hk of ui.availableHemis) {
+                if (hemis[hk]) uploadPatchToGL(hemis[hk]);
+              }
               updatePatchUI();
+              renderParcellationLutList();
               request3DRender();
             } else if (ui.extendCutMode) {
               ev.preventDefault();
@@ -9851,6 +10713,30 @@
             }
             if (HP && HP.hemi !== ui.activeHemi) setActiveHemi(HP.hemi, false);
 
+            if (ui.patchPickMode === "parcels") {
+              if (!HP || !HP.parcellation) {
+                showToast(
+                  "No Parcellation Active",
+                  ["Enable or upload a parcellation (.annot) first to pick parcels."],
+                  "info",
+                  4000
+                );
+                return;
+              }
+              const vLabels =
+                HP.isFine3D && HP.parcellation.fineVertexLabels
+                  ? HP.parcellation.fineVertexLabels
+                  : HP.parcellation.vertexLabels;
+              const idx = HP.isFine3D ? pick.fineIdx : pick.coarseIdx;
+              if (vLabels && typeof idx === "number" && idx >= 0 && idx < vLabels.length) {
+                const pid = vLabels[idx];
+                if (pid >= 0) {
+                  toggleParcelSelection(HP, pid);
+                }
+              }
+              return;
+            }
+
             if (ui.patchPickMode === "seed") {
               ui.patchPickMode = null;
               const seedPayload = {
@@ -10146,8 +11032,357 @@
 
       function updateHistoryUI() {
         const H = activeH();
-        if (el.btnUndoEdit) el.btnUndoEdit.disabled = !(H && H.canUndo);
-        if (el.btnRedoEdit) el.btnRedoEdit.disabled = !(H && H.canRedo);
+        const canU = !(H && H.canUndo);
+        const canR = !(H && H.canRedo);
+        if (el.btnUndoEdit) el.btnUndoEdit.disabled = canU;
+        if (el.btnRedoEdit) el.btnRedoEdit.disabled = canR;
+        if (el.btnTplUndoEdit) el.btnTplUndoEdit.disabled = canU;
+        if (el.btnTplRedoEdit) el.btnTplRedoEdit.disabled = canR;
+      }
+
+      function applyGuiMode() {
+        const isTpl = ui.guiMode === "template";
+        if (el.appShell) {
+          el.appShell.classList.toggle("template-mode", isTpl);
+        }
+        if (el.brandTitle) {
+          el.brandTitle.textContent = isTpl
+            ? "AutoFlatten Template Studio"
+            : "AutoFlatten Interactive Studio";
+        }
+        if (isTpl && !ui.advancedMode) {
+          setAdvancedMode(true);
+        }
+        if (el.annotLibPathHint && ui.parcellationsDir) {
+          el.annotLibPathHint.textContent =
+            `Leave unchecked to use for this session only. Library folder: ${ui.parcellationsDir}`;
+        }
+        updateTemplateAuthoringUI();
+      }
+
+      function summarizeHemiForTemplate(hKey) {
+        const H = hemis[hKey];
+        if (!H || !H.loaded) return "Not loaded";
+        const p = H.patch || {};
+        if (p.is_subpatch) {
+          const nV = p.n_fine ? `${p.n_fine.toLocaleString()}v` : `${(p.n_coarse || 0).toLocaleString()}v`;
+          const nCuts = (p.apply_cuts && Array.isArray(H.cuts))
+            ? H.cuts.filter((c) => c.enabled).length
+            : 0;
+          return `${p.name || "Regional"} (${nV}${nCuts > 0 ? `, +${nCuts} cut${nCuts === 1 ? "" : "s"}` : ""})`;
+        }
+        const nCuts = Array.isArray(H.cuts) ? H.cuts.filter((c) => c.enabled).length : 0;
+        return `Full (${nCuts} cut${nCuts === 1 ? "" : "s"})`;
+      }
+
+      function sanitizeTemplateNameJS(raw) {
+        let s = String(raw || "").trim();
+        if (s.toLowerCase().endsWith(".json")) s = s.slice(0, -5).trim();
+        if (!s) return { valid: false, cleaned: "", error: "Enter a template name (e.g. atl)" };
+        if (/[\/\\\0:]|\.\.|\s/.test(s)) {
+          return { valid: false, cleaned: "", error: "Invalid characters in template name." };
+        }
+        const cleaned = s.replace(/^[._-]+/, "");
+        if (!cleaned || cleaned.endsWith(".") || !/^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,63}$/.test(cleaned)) {
+          return { valid: false, cleaned: "", error: "Use letters, digits, '_', '-', or single '.'" };
+        }
+        return { valid: true, cleaned, error: "" };
+      }
+
+      function updateTemplateAuthoringUI() {
+        const hasLh = ui.availableHemis.includes("lh");
+        const hasRh = ui.availableHemis.includes("rh");
+        const lhSum = summarizeHemiForTemplate("lh");
+        const rhSum = summarizeHemiForTemplate("rh");
+
+        if (el.rowTplHemiLh) el.rowTplHemiLh.style.display = hasLh ? "flex" : "none";
+        if (el.rowTplHemiRh) el.rowTplHemiRh.style.display = hasRh ? "flex" : "none";
+        if (el.lblTplHemiLhSummary) {
+          el.lblTplHemiLhSummary.textContent = lhSum;
+          el.lblTplHemiLhSummary.title = lhSum;
+        }
+        if (el.lblTplHemiRhSummary) {
+          el.lblTplHemiRhSummary.textContent = rhSum;
+          el.lblTplHemiRhSummary.title = rhSum;
+        }
+        if (el.rowModalTplHemiLh) el.rowModalTplHemiLh.style.display = hasLh ? "flex" : "none";
+        if (el.rowModalTplHemiRh) el.rowModalTplHemiRh.style.display = hasRh ? "flex" : "none";
+        if (el.lblModalTplHemiLhSummary) el.lblModalTplHemiLhSummary.textContent = lhSum;
+        if (el.lblModalTplHemiRhSummary) el.lblModalTplHemiRhSummary.textContent = rhSum;
+
+        const updatePreview = (inputEl, previewEl) => {
+          if (!inputEl || !previewEl) return;
+          const res = sanitizeTemplateNameJS(inputEl.value);
+          if (!res.valid) {
+            previewEl.textContent = res.error;
+            previewEl.classList.toggle("invalid", inputEl.value.trim().length > 0);
+            return;
+          }
+          previewEl.classList.remove("invalid");
+          const pTag = res.cleaned.toLowerCase() === "autoflatten" ? "" : `.${res.cleaned}`;
+          previewEl.textContent = `${res.cleaned}.json → {hemi}.autoflatten${pTag}.flat.patch.3d`;
+        };
+        updatePreview(el.inputTemplateName, el.templatePreviewLine);
+        updatePreview(el.inputModalTemplateName, el.modalTemplatePreviewLine);
+
+        if (el.lblSaveTplToLib && ui.templatesDir) {
+          el.lblSaveTplToLib.textContent = `Save to template library (${ui.templatesDir})`;
+        }
+      }
+
+      function triggerSaveTemplate({ name, hemisList, saveToLibrary }) {
+        const res = sanitizeTemplateNameJS(name);
+        if (!res.valid) {
+          showToast("Invalid Template Name", [res.error], "error", 4500);
+          return false;
+        }
+        const chosen = (hemisList || []).filter((h) => ui.availableHemis.includes(h));
+        if (chosen.length === 0) {
+          showToast("No Hemisphere Selected", ["Select at least one hemisphere (LH or RH) to include in the template."], "error", 4500);
+          return false;
+        }
+        setStatus("running", `Saving template ${res.cleaned}.json…`, 40);
+        return sendAction({
+          action: "save_template",
+          name: res.cleaned,
+          patch_name: res.cleaned,
+          hemis: chosen,
+          save_to_library: !!saveToLibrary,
+          overwrite: false,
+        });
+      }
+
+      function openSaveTemplateModal() {
+        if (!el.saveTemplateModal) return;
+        if (tourState.active) endTour();
+        const H = activeH();
+        if (el.inputModalTemplateName && !el.inputModalTemplateName.value) {
+          const suggested =
+            (H.patch && H.patch.preset_id && H.patch.preset_id !== "full")
+              ? H.patch.preset_id
+              : (H.patch && H.patch.patch_tag) || "";
+          if (suggested) el.inputModalTemplateName.value = suggested;
+        }
+        if (el.lblSaveTemplateNote) {
+          const isFsavg = String(ui.subject || "").toLowerCase() === "fsaverage";
+          el.lblSaveTemplateNote.innerHTML = isFsavg
+            ? 'Saves your current cuts / regional patch directly in <code>fsaverage</code> vertex space for <code>--template-file</code>.'
+            : `Maps your current cuts / regional patch from <b>${ui.subject}</b> to <code>fsaverage</code> via <code>sphere.reg</code> so it can be applied to any participant.`;
+        }
+        updateTemplateAuthoringUI();
+        el.saveTemplateModal.classList.add("open");
+        if (el.inputModalTemplateName) el.inputModalTemplateName.focus();
+      }
+
+      function closeSaveTemplateModal() {
+        if (el.saveTemplateModal) el.saveTemplateModal.classList.remove("open");
+      }
+
+      async function refreshLibraryTemplates() {
+        if (!el.libraryTemplateList) return;
+        el.libraryTemplateList.innerHTML = '<div class="patch-list-empty">Scanning template library…</div>';
+        try {
+          const resp = await fetch("/api/templates", { cache: "no-store" });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          if (typeof data.templates_dir === "string") ui.templatesDir = data.templates_dir;
+          const items = Array.isArray(data.templates) ? data.templates : [];
+          ui.availableTemplates = items;
+          if (el.lblLibraryTemplatesTitle && ui.templatesDir) {
+            el.lblLibraryTemplatesTitle.textContent = `Template Library (${items.length})`;
+            el.lblLibraryTemplatesTitle.title = ui.templatesDir;
+          }
+          el.libraryTemplateList.textContent = "";
+          if (items.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "patch-list-empty";
+            empty.textContent = "No templates found yet.";
+            el.libraryTemplateList.appendChild(empty);
+            return;
+          }
+          for (const item of items) {
+            const row = document.createElement("div");
+            row.className = "patch-item";
+            const meta = document.createElement("div");
+            meta.className = "patch-item-meta";
+            const nm = document.createElement("div");
+            nm.className = "patch-item-name";
+            nm.textContent = item.name;
+            nm.title = item.path;
+            const sub = document.createElement("div");
+            sub.className = "patch-item-sub";
+            const hemisTxt = Array.isArray(item.hemis) ? item.hemis.map((x) => x.toUpperCase()).join("+") : "";
+            const kindTxt = item.kind === "subpatch" ? "Regional patch" : "Full-hemi cuts";
+            sub.textContent = `${item.source} · ${kindTxt} · ${hemisTxt}`;
+            meta.appendChild(nm);
+            meta.appendChild(sub);
+
+            const loadBtn = document.createElement("button");
+            loadBtn.type = "button";
+            loadBtn.className = "btn btn-primary btn-sm";
+            loadBtn.textContent = "Load";
+            loadBtn.onclick = () => {
+              closeLoadTemplateModal();
+              setStatus("running", `Loading template ${item.name}…`, 15);
+              if (el.inputTemplateName && item.source === "user") {
+                el.inputTemplateName.value = item.patch_name || item.name;
+                updateTemplateAuthoringUI();
+              }
+              sendAction({
+                action: "load_saved_template",
+                template_name: item.name,
+                source: item.source,
+                hemi: ui.availableHemis.length > 1 ? "both" : ui.activeHemi,
+                auto_flatten: el.chkAutoFlatten.checked,
+              });
+            };
+            row.appendChild(meta);
+            row.appendChild(loadBtn);
+            el.libraryTemplateList.appendChild(row);
+          }
+        } catch (err) {
+          el.libraryTemplateList.textContent = "";
+          const errEl = document.createElement("div");
+          errEl.className = "patch-list-empty";
+          errEl.textContent = `Could not list templates: ${err.message || err}`;
+          el.libraryTemplateList.appendChild(errEl);
+        }
+      }
+
+      function openLoadTemplateModal() {
+        if (!el.loadTemplateModal) return;
+        if (tourState.active) endTour();
+        el.loadTemplateModal.classList.add("open");
+        refreshLibraryTemplates();
+      }
+
+      function closeLoadTemplateModal() {
+        if (el.loadTemplateModal) el.loadTemplateModal.classList.remove("open");
+      }
+
+      async function uploadTemplateFile(file) {
+        if (!file) return;
+        if (file.size > 32 * 1024 * 1024) {
+          showToast("Template File Too Large", ["Maximum allowed file size is 32 MB."], "error", 6000);
+          return;
+        }
+        setStatus("running", `Loading ${file.name}…`, 15);
+        try {
+          const buf = await file.arrayBuffer();
+          const resp = await fetch(`/api/load-template?filename=${encodeURIComponent(file.name)}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-AutoFlatten-Token": getCsrfToken(),
+            },
+            body: buf,
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          closeLoadTemplateModal();
+          const loadedHemis = Array.isArray(data.hemis) ? data.hemis : [];
+          for (const item of loadedHemis) {
+            handleServerMessage({
+              type: "cuts_updated",
+              hemi: item.hemi,
+              cuts: item.cuts,
+              mwall: item.mwall,
+              patch: item.patch,
+              cuts_source: "template",
+              template_patch_name: item.template_patch_name || "",
+              can_undo: item.can_undo,
+              can_redo: item.can_redo,
+            });
+          }
+          if (el.chkAutoFlatten.checked && loadedHemis.length > 0) {
+            const hParam = loadedHemis.length > 1 ? "both" : loadedHemis[0].hemi;
+            sendAction({ action: "flatten", hemi: hParam, warm_start: false });
+          } else {
+            setStatus("ready", "Ready", 100);
+          }
+          showToast(
+            `Loaded Template ${file.name}`,
+            [`Applied to ${loadedHemis.map((x) => x.hemi.toUpperCase()).join(" + ")}`],
+            "success",
+            5000
+          );
+        } catch (err) {
+          setStatus("error", "Error", 0);
+          showToast("Failed to Load Template", [err.message || String(err)], "error", 7000);
+        }
+      }
+
+      function openAddAnnotModal() {
+        if (!el.addAnnotModal) return;
+        if (tourState.active) endTour();
+        if (el.annotLibPathHint && ui.parcellationsDir) {
+          el.annotLibPathHint.textContent =
+            `Leave unchecked to use for this session only. Library folder: ${ui.parcellationsDir}`;
+        }
+        el.addAnnotModal.classList.add("open");
+      }
+
+      function closeAddAnnotModal() {
+        if (el.addAnnotModal) el.addAnnotModal.classList.remove("open");
+      }
+
+      async function uploadAnnotFiles(fileList) {
+        const files = Array.from(fileList || []).filter(Boolean);
+        if (files.length === 0) return;
+        const saveToLib = !!(el.chkSaveAnnotToLib && el.chkSaveAnnotToLib.checked);
+        const uploadedSummary = [];
+        let lastParcId = null;
+
+        setStatus("running", `Uploading ${files.length} .annot file(s)…`, 25);
+        try {
+          for (const file of files) {
+            if (file.size > 32 * 1024 * 1024) {
+              throw new Error(`${file.name} exceeds maximum allowed size (32 MB).`);
+            }
+            const lname = String(file.name || "").toLowerCase();
+            let targetH = ui.activeHemi || ui.availableHemis[0] || "lh";
+            if (lname.startsWith("lh.") && hemis.lh && hemis.lh.loaded) {
+              targetH = "lh";
+            } else if (lname.startsWith("rh.") && hemis.rh && hemis.rh.loaded) {
+              targetH = "rh";
+            }
+            const buf = await file.arrayBuffer();
+            const qs = new URLSearchParams({
+              hemi: targetH,
+              filename: file.name,
+              save_to_library: saveToLib ? "1" : "0",
+            });
+            const resp = await fetch(`/api/load-parcellation?${qs.toString()}`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "X-AutoFlatten-Token": getCsrfToken(),
+              },
+              body: buf,
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(`${file.name}: ${data.error || `HTTP ${resp.status}`}`);
+            lastParcId = data.parcellation && data.parcellation.id ? data.parcellation.id : lastParcId;
+            uploadedSummary.push(
+              `${String(data.hemi || targetH).toUpperCase()}: ${data.parcellation.label} (${data.parcellation.n_parcels} regions)`
+            );
+          }
+          closeAddAnnotModal();
+          if (lastParcId) {
+            ui.selectedParcId = lastParcId;
+            ui.showParcellation = true;
+          }
+          setStatus("ready", "Ready", 100);
+          showToast(
+            `Loaded Parcellation${saveToLib ? " (Saved to Library)" : ""}`,
+            uploadedSummary,
+            "success",
+            6000
+          );
+        } catch (err) {
+          setStatus("error", "Error", 0);
+          showToast("Failed to Load .annot", [err.message || String(err)], "error", 7000);
+        }
       }
 
       function updateLoadPatchCountBadge() {

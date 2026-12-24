@@ -465,3 +465,126 @@ class TestCLICommands:
         unprefixed.write_text("x")
         with pytest.raises(ValueError, match="prefix"):
             _resolve_base_surface_for_hemi(str(unprefixed), "lh", True)
+
+
+class TestCreateTemplateAndPatchNameCLI:
+    def test_create_template_auto_finds_fsaverage(self, tmp_path):
+        fsavg_surf = tmp_path / "fsaverage" / "surf"
+        fsavg_surf.mkdir(parents=True)
+        (fsavg_surf / "lh.inflated").write_bytes(b"")
+
+        tpl_dir = tmp_path / "my_templates"
+        parc_dir = tmp_path / "my_parcs"
+
+        with (
+            mock.patch(
+                "autoflatten.gui.server.run_gui_server", return_value=0
+            ) as mock_gui,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "create-template",
+                    "--name",
+                    "atl",
+                    "--subjects-dir",
+                    str(tmp_path),
+                    "--templates-dir",
+                    str(tpl_dir),
+                    "--parcellations-dir",
+                    str(parc_dir),
+                    "--no-browser",
+                ],
+            ),
+        ):
+            assert main() == 0
+
+        _, kw = mock_gui.call_args
+        assert kw["gui_mode"] == "template"
+        assert kw["subject_dir"] == str((tmp_path / "fsaverage").resolve())
+        assert kw["initial_template_name"] == "atl"
+        assert kw["templates_dir"] == str(tpl_dir)
+        assert kw["parcellations_dir"] == str(parc_dir)
+        assert kw["open_browser"] is False
+
+    def test_edit_fsaverage_shorthand_and_run_patch_name(self, tmp_path):
+        fsavg_surf = tmp_path / "fsaverage" / "surf"
+        fsavg_surf.mkdir(parents=True)
+        (fsavg_surf / "lh.inflated").write_bytes(b"")
+
+        with (
+            mock.patch(
+                "autoflatten.gui.server.run_gui_server", return_value=0
+            ) as mock_gui,
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "edit",
+                    "fsaverage",
+                    "--subjects-dir",
+                    str(tmp_path),
+                    "--no-browser",
+                ],
+            ),
+        ):
+            assert main() == 0
+
+        _, kw = mock_gui.call_args
+        assert kw["gui_mode"] == "edit"
+        assert kw["subject_dir"] == str((tmp_path / "fsaverage").resolve())
+
+        # Full pipeline propagates --patch-name and derives matching .flat.patch.3d
+        sub_dir = tmp_path / "sub-01"
+        surf_dir = sub_dir / "surf"
+        surf_dir.mkdir(parents=True)
+        fid = surf_dir / "lh.fiducial"
+        fid.write_bytes(b"")
+        atl_patch = surf_dir / "lh.autoflatten.atl.patch.3d"
+        atl_flat = surf_dir / "lh.autoflatten.atl.flat.patch.3d"
+
+        fake_proj = ProjectionResult(
+            patch_path=str(atl_patch),
+            subject="sub-01",
+            hemi="lh",
+            patch_name="atl",
+        )
+        fake_flat = FlattenResult(
+            output_path=str(atl_flat),
+            backend="riga",
+            preset="default",
+            config=RigaConfig(),
+            metrics={},
+            elapsed_seconds=0.1,
+        )
+        with (
+            mock.patch(
+                "autoflatten.cli.project_hemisphere", return_value=fake_proj
+            ) as mock_proj,
+            mock.patch("autoflatten.cli.get_backend", return_value=RigaBackend()),
+            mock.patch.object(
+                RigaBackend, "flatten", return_value=fake_flat
+            ) as mock_flat,
+            mock.patch("autoflatten.cli.find_base_surface", return_value=str(fid)),
+            mock.patch(
+                "sys.argv",
+                [
+                    "autoflatten",
+                    "run",
+                    str(sub_dir),
+                    "--hemispheres",
+                    "lh",
+                    "--template-file",
+                    "atl",
+                    "--patch-name",
+                    "atl",
+                    "--no-report",
+                ],
+            ),
+        ):
+            assert main() == 0
+
+        proj_cfg = mock_proj.call_args.kwargs["config"]
+        assert proj_cfg.template_file == "atl"
+        assert proj_cfg.patch_name == "atl"
+        assert mock_flat.call_args.args[2] == str(atl_flat)
