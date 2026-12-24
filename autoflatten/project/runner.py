@@ -8,16 +8,54 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csgraph, csr_matrix
 
 from ..io import create_patch_file, load_json, load_surface
 from ..logging import restore_logging, setup_logging
-from .config import ProjectionConfig, fsaverage_cut_template
+from .config import (
+    ProjectionConfig,
+    patch_output_stem,
+    resolve_template_path,
+    sanitize_patch_name,
+)
 from .cuts import (
     ensure_continuous_cuts,
     fill_holes_in_patch,
     map_cuts_to_subject,
     refine_cuts_with_geodesic,
 )
+
+
+def _trim_disconnected_patch_fragments(
+    polys: np.ndarray, n_verts: int, excluded_vertices: set[int]
+) -> np.ndarray:
+    """Return vertices belonging to smaller disconnected face components, if any."""
+    excl_mask = np.zeros(n_verts, dtype=bool)
+    if excluded_vertices:
+        excl_arr = np.fromiter(excluded_vertices, dtype=np.int64)
+        valid = (excl_arr >= 0) & (excl_arr < n_verts)
+        excl_mask[excl_arr[valid]] = True
+
+    rem_mask = ~(
+        excl_mask[polys[:, 0]] | excl_mask[polys[:, 1]] | excl_mask[polys[:, 2]]
+    )
+    rem_faces = polys[rem_mask]
+    if len(rem_faces) == 0:
+        return np.empty(0, dtype=np.int64)
+
+    u_verts, inv = np.unique(rem_faces, return_inverse=True)
+    f_loc = inv.reshape(-1, 3)
+    row = np.concatenate([f_loc[:, 0], f_loc[:, 1], f_loc[:, 2]])
+    col = np.concatenate([f_loc[:, 1], f_loc[:, 2], f_loc[:, 0]])
+    data = np.ones(len(row), dtype=np.int8)
+    adj = csr_matrix((data, (row, col)), shape=(len(u_verts), len(u_verts)))
+    adj = adj + adj.T
+    n_comp, labels = csgraph.connected_components(adj, directed=False)
+    if n_comp <= 1:
+        return np.empty(0, dtype=np.int64)
+
+    largest_cid = int(np.argmax(np.bincount(labels)))
+    return u_verts[labels != largest_cid].astype(np.int64)
 
 
 @dataclass
@@ -31,6 +69,7 @@ class ProjectionResult(os.PathLike[str]):
     patch_path: str
     subject: str
     hemi: str
+    patch_name: str | None = None
     cuts: dict[str, int] = field(default_factory=dict)
     n_patch_vertices: int = 0
     n_total_vertices: int = 0
@@ -80,8 +119,31 @@ def project_hemisphere(
         out_dir_str = os.fspath(output_dir)
     os.makedirs(out_dir_str, exist_ok=True)
 
-    patch_file = os.path.join(out_dir_str, f"{hemi}.autoflatten.patch.3d")
-    log_base = os.path.join(out_dir_str, f"{hemi}.autoflatten.projection")
+    resolved_template = resolve_template_path(
+        cfg.template_file, templates_dir=cfg.templates_dir
+    )
+    template_data = load_json(str(resolved_template))
+
+    if cfg.patch_name is not None:
+        effective_patch_name = sanitize_patch_name(cfg.patch_name)
+    else:
+        raw_tpl_pname = template_data.get("patch_name")
+        effective_patch_name = (
+            sanitize_patch_name(raw_tpl_pname)
+            if isinstance(raw_tpl_pname, str) and raw_tpl_pname.strip()
+            else None
+        )
+
+    source_subject = (
+        str(template_data.get("source_subject")).strip()
+        if isinstance(template_data.get("source_subject"), str)
+        and str(template_data.get("source_subject")).strip()
+        else "fsaverage"
+    )
+
+    stem = patch_output_stem(hemi, effective_patch_name)
+    patch_file = os.path.join(out_dir_str, f"{stem}.patch.3d")
+    log_base = os.path.join(out_dir_str, f"{stem}.projection")
     log_path = f"{log_base}.log"
 
     if os.path.exists(patch_file) and not cfg.overwrite:
@@ -93,6 +155,7 @@ def project_hemisphere(
             patch_path=patch_file,
             subject=subject,
             hemi=hemi,
+            patch_name=effective_patch_name,
             log_path=log_path if os.path.isfile(log_path) else None,
             skipped=True,
         )
@@ -107,32 +170,39 @@ def project_hemisphere(
         print()
         print(f"Subject: {subject}")
         print(f"Hemisphere: {hemi}")
+        if effective_patch_name:
+            print(f"Patch name: {effective_patch_name}")
         print(f"Subject directory: {subject_dir_str}")
         print(f"Output directory: {out_dir_str}")
 
         print("\nTemplate Loading")
         print("-" * 16)
-        template_file = (
-            os.fspath(cfg.template_file)
-            if cfg.template_file is not None
-            else str(fsaverage_cut_template)
-        )
-        print(f"Template file: {template_file}")
-        template_data = load_json(template_file)
+        print(f"Template file: {resolved_template}")
+        print(f"Source subject: {source_subject}")
 
         vertex_dict = {}
         prefix = f"{hemi}_"
         for key, value in template_data.items():
-            if key.startswith(prefix):
+            if key.startswith(prefix) and isinstance(value, list):
                 new_key = key[len(prefix) :]
                 vertex_dict[new_key] = np.array(value)
                 print(f"  {new_key}: {len(value)} vertices")
+
+        if not vertex_dict:
+            raise ValueError(
+                f"Template {resolved_template} contains no '{prefix}*' entries for "
+                f"hemisphere '{hemi}'."
+            )
 
         print("\nCut Mapping (sphere.reg KDTree)")
         print("-" * 28)
         step_start = time.time()
         vertex_dict_mapped = map_cuts_to_subject(
-            vertex_dict, subject, hemi, subjects_dir=subjects_dir
+            vertex_dict,
+            subject,
+            hemi,
+            source_subject=source_subject,
+            subjects_dir=subjects_dir,
         )
         step_elapsed = time.time() - step_start
         print(f"Mapping completed in {step_elapsed:.2f}s")
@@ -201,20 +271,44 @@ def project_hemisphere(
         print("-" * 14)
         print(f"Surface loaded: {len(pts)} vertices, {len(polys)} faces")
 
-        print("\nHole Filling")
-        print("-" * 12)
-        step_start = time.time()
         excluded_vertices = set()
         for vertices in vertex_dict_fixed.values():
             excluded_vertices.update(int(v) for v in vertices)
 
+        # Trim any disconnected small fragments BEFORE hole filling so island
+        # outer boundaries are not mistaken for internal holes.
+        trim_verts = _trim_disconnected_patch_fragments(
+            polys, len(pts), excluded_vertices
+        )
+        all_trimmed: set[int] = set()
+        if trim_verts.size > 0:
+            print(f"Trimmed {len(trim_verts)} vertices in disconnected fragment(s)")
+            all_trimmed.update(int(v) for v in trim_verts)
+            excluded_vertices.update(all_trimmed)
+
+        print("\nHole Filling")
+        print("-" * 12)
+        step_start = time.time()
         hole_vertices = fill_holes_in_patch(polys, excluded_vertices)
         step_elapsed = time.time() - step_start
         if hole_vertices:
             print(f"Filled {len(hole_vertices)} hole boundary vertices")
-            vertex_dict_fixed["_hole_fill"] = np.array(list(hole_vertices))
+            vertex_dict_fixed["_hole_fill"] = np.array(sorted(hole_vertices))
+            excluded_vertices.update(int(v) for v in hole_vertices)
+            post_trim = _trim_disconnected_patch_fragments(
+                polys, len(pts), excluded_vertices
+            )
+            if post_trim.size > 0:
+                print(
+                    f"Trimmed {len(post_trim)} vertices disconnected after hole filling"
+                )
+                all_trimmed.update(int(v) for v in post_trim)
         else:
             print("No holes detected")
+        if all_trimmed:
+            vertex_dict_fixed["_disconnected_trim"] = np.array(
+                sorted(all_trimmed), dtype=np.int64
+            )
         print(f"Hole filling completed in {step_elapsed:.2f}s")
 
         print("\nPatch File Creation")
@@ -253,6 +347,7 @@ def project_hemisphere(
         patch_path=patch_file,
         subject=subject,
         hemi=hemi,
+        patch_name=effective_patch_name,
         cuts=cuts_counts,
         n_patch_vertices=n_patch_vertices,
         n_total_vertices=len(pts),

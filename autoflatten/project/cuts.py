@@ -837,9 +837,9 @@ def refine_cuts_with_geodesic(
     # Convert medial wall to set for fast lookup
     mwall_set = set(medial_wall_vertices) if medial_wall_vertices is not None else set()
 
-    # Process each cut in the vertex_dict (excluding medial wall)
+    # Process each cut in the vertex_dict (excluding solid regions like mwall/excluded)
     for cut_key in vertex_dict.keys():
-        if cut_key == "mwall":  # Skip medial wall
+        if cut_key in _SOLID_REGION_KEYS or str(cut_key).startswith("_"):
             continue
         if len(vertex_dict[cut_key]) == 0:
             continue
@@ -1072,7 +1072,7 @@ def refine_cuts_with_geodesic(
             best_dist = float("inf")
 
             for key in vertex_dict.keys():
-                if key == "mwall":
+                if key in _SOLID_REGION_KEYS or str(key).startswith("_"):
                     continue
                 if len(vertex_dict[key]) > 0:
                     cut_verts = vertex_dict[key]
