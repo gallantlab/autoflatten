@@ -609,6 +609,7 @@ class RealtimeFlattenEngine:
         if fid_path.exists():
             pts_fid, _ = read_surface(str(fid_path))
             self.pts_fid = np.asarray(pts_fid, dtype=np.float64)
+            self.folded_surface_name = "fiducial"
         else:
             wm_path = surf_dir / f"{hemi}.smoothwm"
             pial_path = surf_dir / f"{hemi}.pial"
@@ -618,6 +619,7 @@ class RealtimeFlattenEngine:
                 np.asarray(pts_wm, dtype=np.float64)
                 + np.asarray(pts_pial, dtype=np.float64)
             ) * 0.5
+            self.folded_surface_name = "mid-cortical"
 
         curv_loaded = False
         if curv_path.exists():
@@ -1293,6 +1295,8 @@ class RealtimeFlattenEngine:
             f2c_i32 = np.ascontiguousarray(self.fine_to_coarse_idx, dtype="<i4")
             c2f_i32 = np.ascontiguousarray(self.coarse_to_full_idx, dtype="<i4")
             mwb_u32 = np.ascontiguousarray(self.mwall_border_fine, dtype="<u4")
+            folded_center = 0.5 * (self.pts_fid.min(axis=0) + self.pts_fid.max(axis=0))
+            folded_f32 = np.ascontiguousarray(self.pts_fid - folded_center, dtype="<f4")
             mwm_u8 = np.ascontiguousarray(self._mwall_mask, dtype=np.uint8)
 
         return b"".join(
@@ -1304,6 +1308,7 @@ class RealtimeFlattenEngine:
                 f2c_i32.tobytes(),
                 c2f_i32.tobytes(),
                 mwb_u32.tobytes(),
+                folded_f32.tobytes(),
                 mwm_u8.tobytes(),
             ]
         )
@@ -2859,6 +2864,7 @@ class RealtimeFlattenEngine:
             "solver": self._backend.name,
             "subject": self.subject,
             "hemi": self.hemi,
+            "folded_surface": self.folded_surface_name,
             "n_fine_verts": int(len(self.pts_inf)),
             "n_coarse_verts": int(self.v_max),
             "n_coarse_faces": int(self.f_max),

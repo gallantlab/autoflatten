@@ -2314,6 +2314,7 @@
             <div class="pane-topbar-row" id="pane3dTopbarRow">
               <div class="pane-title" id="pane3dTitle">3D Surface (Full-Res)</div>
               <div class="pane-actions">
+                <button class="cam-btn" id="btnToggleFolded" style="display:none;">Folded</button>
                 <button class="cam-btn" data-cam="medial">Medial</button>
                 <button class="cam-btn" data-cam="lateral">Lateral</button>
                 <button class="cam-btn" data-cam="ventral">Ventral</button>
@@ -2632,6 +2633,11 @@
           spatialGrid3D: null,
           fineCsr: null,
 
+          // Folded (fiducial / mid-cortical) companion of the full-res mesh
+          foldedName: "fiducial",
+          foldedVerts: null,      // Float32Array (Nf * 3), same vertex order as renderVertsInf
+          folded: null,           // Derived view, built on first display (see getFoldedView)
+
           meshCenter: [0, 0, 0],
           meshRadius: 100,
           cam: createCameraState(isLh),
@@ -2769,6 +2775,7 @@
         colorMode: "curv",
         showFlips: true,
         qcVisible: true,
+        foldedVisible: true,    // Folded surface next to the inflated one (single-hemisphere view)
         link3dCameras: true,
         match3dScale: false,
 
@@ -2782,6 +2789,9 @@
         patchPresets: [],
         hasUnsavedEdits: false,
       };
+
+      // Active drag in the 3D pane; also read when cut updates arrive from the server
+      let drag3d = null;
 
       function activeH() {
         return hemis[ui.activeHemi] || hemis.lh;
@@ -3088,6 +3098,7 @@
         pane3dTitle: document.getElementById("pane3dTitle"),
         glCanvas: document.getElementById("glCanvas"),
         hud3dCanvas: document.getElementById("hud3dCanvas"),
+        btnToggleFolded: document.getElementById("btnToggleFolded"),
         hoverReadout3d: document.getElementById("hoverReadout3d"),
 
         pane2d: document.getElementById("pane2d"),
@@ -3263,6 +3274,7 @@
             ? "3D Surface (Full-Res)"
             : "3D Surface";
         }
+        updateFoldedToggle();
       }
 
       function setActiveHemi(hemi, rerender = true) {
@@ -3450,6 +3462,132 @@
         return vps[vps.length - 1];
       }
 
+      /* ================================================================
+       * FOLDED SURFACE VIEW (SINGLE-HEMISPHERE LAYOUT)
+       *
+       * The folded view inherits from its hemisphere state and overrides only the
+       * geometry, camera and GL buffers. Cuts, masks, parcels and index maps are
+       * therefore always read from the hemisphere, and every function that takes a
+       * hemisphere to draw, pick or project also accepts its folded view.
+       * ================================================================ */
+      function setFoldedGeometry(F, verts) {
+        const { normals, windingSign } = computeNormalsAndWinding(
+          verts,
+          F.renderFaces,
+          F.nRenderVerts,
+          F.nRenderFaces
+        );
+        F.renderVertsInf = verts;
+        F.renderNormalsInf = normals;
+        F.windingSign = windingSign;
+        // Vertices arrive centered on their bounding box
+        let hx = 0, hy = 0, hz = 0;
+        for (let i = 0; i < verts.length; i += 3) {
+          hx = Math.max(hx, Math.abs(verts[i]));
+          hy = Math.max(hy, Math.abs(verts[i + 1]));
+          hz = Math.max(hz, Math.abs(verts[i + 2]));
+        }
+        F.meshCenter = [0, 0, 0];
+        F.meshRadius = Math.hypot(hx, hy, hz) || 100;
+        F.stale = { mesh: true };
+        buildSpatialGrid3D(F);
+      }
+
+      function getFoldedView(H) {
+        if (!H || !H.isFine3D || !H.foldedVerts || !glState.gl) return null;
+        if (!H.folded) {
+          const F = Object.create(H);
+          F.isFolded = true;
+          F.base = H;
+          F.cam = createCameraState(H.hemi === "lh");
+          F.glBufs = createHemiGLBuffers(glState.gl);
+          setFoldedGeometry(F, H.foldedVerts);
+          H.folded = F;
+        }
+        return H.folded;
+      }
+
+      // Same orientation as the inflated camera; zoom and pan scaled to the folded size
+      function syncFoldedCamera(F) {
+        const src = F.base.cam;
+        const ratio = F.meshRadius / F.base.meshRadius;
+        const pan = v3AddScaled(src.target, F.base.meshCenter, -1);
+        F.cam.right = src.right;
+        F.cam.up = src.up;
+        F.cam.back = src.back;
+        F.cam.dist = src.dist * ratio;
+        F.cam.target = v3AddScaled(F.meshCenter, pan, ratio);
+      }
+
+      // Folded buffers are uploaded only when that view is drawn
+      function markFoldedStale(H, part) {
+        if (!H.isFolded && H.folded) H.folded.stale[part] = true;
+      }
+
+      function flushFoldedUploads(F) {
+        const stale = F.stale;
+        F.stale = {};
+        if (stale.mesh) {
+          uploadMeshToGL(F);
+          return;
+        }
+        if (stale.mwall) uploadMwallToGL(F);
+        if (stale.patch) uploadPatchToGL(F);
+        if (stale.parc) uploadParcellationToGL(F);
+        if (stale.cuts) uploadCutsToGL(F);
+      }
+
+      function get3DViewports(cssW, cssH) {
+        const vps = getSubViewports(cssW, cssH);
+        for (const vp of vps) vp.surf = hemis[vp.hemi];
+        if (vps.length > 1 || !ui.foldedVisible) return vps;
+        const { hemi, surf } = vps[0];
+        const F = getFoldedView(surf);
+        if (!F) return vps;
+
+        // Pick the split that draws the cortex larger (it is ~1.5x longer than tall)
+        const w = Math.max(1, cssW);
+        const h = Math.max(1, cssH);
+        const sideBySide = Math.min(w / 3.0, h) > Math.min(w / 1.5, h / 2);
+        const w0 = sideBySide ? Math.max(1, Math.floor(w * 0.5)) : w;
+        const h0 = sideBySide ? h : Math.max(1, Math.floor(h * 0.5));
+        return [
+          { hemi, surf, label: "Inflated", x: 0, y: 0, w: w0, h: h0 },
+          {
+            hemi,
+            surf: F,
+            label: `Folded (${surf.foldedName})`,
+            x: sideBySide ? w0 : 0,
+            y: sideBySide ? 0 : h0,
+            w: sideBySide ? Math.max(1, w - w0) : w,
+            h: sideBySide ? h : Math.max(1, h - h0),
+          },
+        ];
+      }
+
+      function find3DViewportAt(cssX, cssY, cssW, cssH) {
+        const vps = get3DViewports(cssW, cssH);
+        for (const vp of vps) {
+          if (cssX < vp.x + vp.w && cssY < vp.y + vp.h) return vp;
+        }
+        return vps[vps.length - 1];
+      }
+
+      function updateFoldedToggle() {
+        const btn = el.btnToggleFolded;
+        if (!btn) return;
+        const vis = visibleHemis();
+        const single = vis.length === 1;
+        const shown = single && ui.foldedVisible;
+        btn.style.display = vis.some((h) => hemis[h].foldedVerts) ? "" : "none";
+        btn.title = single
+          ? "Toggle the folded surface next to the inflated one"
+          : `Show ${ui.activeHemi.toUpperCase()} alone, with its folded surface next to the inflated one`;
+        btn.style.borderColor = shown ? "var(--accent)" : "";
+        btn.style.color = shown ? "#7dd3fc" : "";
+        btn.style.background = shown ? "rgba(56, 189, 248, 0.22)" : "";
+      }
+
       function setCameraPresetForHemi(H, preset) {
         if (!H) return;
         const isLh = H.hemi === "lh";
@@ -3498,6 +3636,7 @@
       }
 
       function updateHemiCameraMatrices(H, vpW, vpH) {
+        if (H.isFolded) syncFoldedCamera(H);
         const cam = H.cam;
         cam.width = Math.max(1, vpW);
         cam.height = Math.max(1, vpH);
@@ -3685,13 +3824,20 @@
 
         const overlayVS = `
           attribute vec3 aPos;
+          attribute vec3 aSideNorm;
+          uniform vec3 uSideDir;
+          varying float vSide;
           uniform mat4 uPV;
           uniform float uPointSize;
-          uniform float uDepthBias;
+          uniform float uLiftMm;
+          uniform vec2 uDepthCoef;
           void main() {
             vec4 clip = uPV * vec4(aPos, 1.0);
-            clip.z -= uDepthBias * clip.w;
+            // Depth of the same point moved uLiftMm toward the camera, at any zoom
+            float depth = max(clip.w - uLiftMm, 0.5);
+            clip.z = (uDepthCoef.y / depth - uDepthCoef.x) * clip.w;
             gl_Position = clip;
+            vSide = dot(aSideNorm, uSideDir);
             gl_PointSize = uPointSize;
           }
         `;
@@ -3699,13 +3845,16 @@
         const overlayFS = `
           precision mediump float;
           uniform vec3 uColor;
+          uniform float uAlpha;
           uniform float uRoundPoint;
+          varying float vSide;
           void main() {
+            if (vSide < 0.0) discard;
             if (uRoundPoint > 0.5) {
               vec2 c = gl_PointCoord - vec2(0.5);
               if (dot(c, c) > 0.25) discard;
             }
-            gl_FragColor = vec4(uColor, 1.0);
+            gl_FragColor = vec4(uColor * uAlpha, uAlpha);
           }
         `;
 
@@ -3868,6 +4017,7 @@
       function uploadMeshToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
+        if (H) markFoldedStale(H, "mesh");
         if (!gl || !B || !H.renderVertsInf || !H.renderFaces) return;
 
         gl.bindBuffer(gl.ARRAY_BUFFER, B.posBuf);
@@ -3898,6 +4048,7 @@
       function uploadMwallToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
+        if (H) markFoldedStale(H, "mwall");
         if (!gl || !B || !H.renderVertsInf) return;
         if (H.mwallCut && ((H.mwallCut.fine_path && H.mwallCut.fine_path.length > 0) || (H.mwallCut.coarse_indices && H.mwallCut.coarse_indices.length > 0))) {
           B.mwallPtCount = 0;
@@ -3918,6 +4069,7 @@
       function uploadPatchToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
+        if (H) markFoldedStale(H, "patch");
         if (!gl || !B || !H.renderVertsInf || H.nRenderVerts <= 0) return;
 
         const Nr = H.nRenderVerts;
@@ -3960,7 +4112,7 @@
             }
           }
         }
-        H.patchMaskFloat = mask;
+        if (!H.isFolded) H.patchMaskFloat = mask;
         gl.bindBuffer(gl.ARRAY_BUFFER, B.patchMaskBuf);
         gl.bufferData(gl.ARRAY_BUFFER, mask, gl.STATIC_DRAW);
 
@@ -3994,6 +4146,7 @@
       function uploadParcellationToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
+        if (H) markFoldedStale(H, "parc");
         if (!gl || !B) return;
         const parc = H.parcellation;
         if (!parc || !H.renderVertsInf || !H.renderFaces || !H.renderNormalsInf) {
@@ -4253,10 +4406,12 @@
       function uploadCutsToGL(H) {
         const gl = glState.gl;
         const B = H && H.glBufs;
+        if (H) markFoldedStale(H, "cuts");
         if (!gl || !B) return;
         for (const item of B.cutRenderItems) {
           if (item.ptBuf) gl.deleteBuffer(item.ptBuf);
           if (item.lineBuf) gl.deleteBuffer(item.lineBuf);
+          if (item.sideBuf) gl.deleteBuffer(item.sideBuf);
         }
         B.cutRenderItems = [];
         if (!H.renderVertsInf) return;
@@ -4289,6 +4444,18 @@
             gl.bufferData(gl.ARRAY_BUFFER, lines, gl.STATIC_DRAW);
           }
 
+          // Inflated normals tell which side of the brain a buried cut point is on
+          let sideBuf = null;
+          if (H.isFolded) {
+            sideBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, sideBuf);
+            gl.bufferData(
+              gl.ARRAY_BUFFER,
+              buildPointPosArray(H.base.renderNormalsInf, displayIdx, H.nRenderVerts),
+              gl.STATIC_DRAW
+            );
+          }
+
           B.cutRenderItems.push({
             id: cut.id,
             selected: H.hemi === ui.activeHemi && cut.id === H.selectedCutId,
@@ -4297,6 +4464,7 @@
             ptCount,
             lineBuf,
             lineCount,
+            sideBuf,
           });
         }
       }
@@ -4306,10 +4474,11 @@
         if (!B || B.idxCount <= 0) return;
 
         const vx = Math.round(vp.x * dpr);
+        const vy = Math.round((cssH - vp.y - vp.h) * dpr);
         const vw = Math.max(1, Math.round(vp.w * dpr));
-        const vh = Math.max(1, Math.round(cssH * dpr));
-        gl.viewport(vx, 0, vw, vh);
-        gl.scissor(vx, 0, vw, vh);
+        const vh = Math.max(1, Math.round(vp.h * dpr));
+        gl.viewport(vx, vy, vw, vh);
+        gl.scissor(vx, vy, vw, vh);
         updateHemiCameraMatrices(H, vp.w, vp.h);
 
         gl.enable(gl.DEPTH_TEST);
@@ -4410,13 +4579,22 @@
         const locOPos = gl.getAttribLocation(op, "aPos");
         const uColor = gl.getUniformLocation(op, "uColor");
         const uPointSize = gl.getUniformLocation(op, "uPointSize");
-        const uDepthBias = gl.getUniformLocation(op, "uDepthBias");
+        const uLiftMm = gl.getUniformLocation(op, "uLiftMm");
+        gl.uniform2f(
+          gl.getUniformLocation(op, "uDepthCoef"),
+          H.cam.projMat[10],
+          H.cam.projMat[14]
+        );
         const uRoundPoint = gl.getUniformLocation(op, "uRoundPoint");
+        const uAlpha = gl.getUniformLocation(op, "uAlpha");
+        const uSideDir = gl.getUniformLocation(op, "uSideDir");
         gl.enableVertexAttribArray(locOPos);
+        gl.uniform1f(uAlpha, 1.0);
+        gl.uniform3f(uSideDir, 0.0, 0.0, 0.0);
 
         if (useParc3D && ui.showParcBorders && B.parcBorderVertCount > 0) {
           gl.uniform3f(uColor, 0.06, 0.08, 0.12);
-          gl.uniform1f(uDepthBias, 0.0007);
+          gl.uniform1f(uLiftMm, 0.8);
           gl.uniform1f(uRoundPoint, 0.0);
           gl.lineWidth(1.0);
           gl.bindBuffer(gl.ARRAY_BUFFER, B.parcBorderBuf);
@@ -4428,7 +4606,7 @@
         if (B.mwallPtCount > 0 && (!H.mwall || H.mwall.excluded)) {
           gl.uniform3f(uColor, 0.984, 0.749, 0.141);
           gl.uniform1f(uPointSize, 3.8 * ptScale * dpr);
-          gl.uniform1f(uDepthBias, 0.0012);
+          gl.uniform1f(uLiftMm, 1.4);
           gl.uniform1f(uRoundPoint, 1.0);
           gl.bindBuffer(gl.ARRAY_BUFFER, B.mwallPtBuf);
           gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
@@ -4438,16 +4616,44 @@
         if (B.patchBorderCount > 0) {
           gl.uniform3f(uColor, 0.204, 0.827, 0.600);
           gl.uniform1f(uPointSize, 4.6 * ptScale * dpr);
-          gl.uniform1f(uDepthBias, 0.0016);
+          gl.uniform1f(uLiftMm, 1.9);
           gl.uniform1f(uRoundPoint, 1.0);
           gl.bindBuffer(gl.ARRAY_BUFFER, B.patchBorderBuf);
           gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
           gl.drawArrays(gl.POINTS, 0, B.patchBorderCount);
         }
 
+        // On the folded surface most of a cut lies inside a sulcus. Draw the hidden part
+        // faintly through the cortex, for cuts on the side facing the camera.
+        if (H.isFolded) {
+          const locSide = gl.getAttribLocation(op, "aSideNorm");
+          gl.disable(gl.DEPTH_TEST);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(uAlpha, 0.55);
+          gl.uniform3f(uSideDir, H.cam.back[0], H.cam.back[1], H.cam.back[2]);
+          gl.uniform1f(uLiftMm, 0.0);
+          gl.uniform1f(uRoundPoint, 1.0);
+          gl.enableVertexAttribArray(locSide);
+          for (const item of B.cutRenderItems) {
+            gl.uniform3f(uColor, item.colorRgb[0], item.colorRgb[1], item.colorRgb[2]);
+            gl.uniform1f(uPointSize, (item.selected ? 5.6 : 4.2) * ptScale * dpr);
+            gl.bindBuffer(gl.ARRAY_BUFFER, item.ptBuf);
+            gl.vertexAttribPointer(locOPos, 3, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, item.sideBuf);
+            gl.vertexAttribPointer(locSide, 3, gl.FLOAT, false, 0, 0);
+            gl.drawArrays(gl.POINTS, 0, item.ptCount);
+          }
+          gl.disableVertexAttribArray(locSide);
+          gl.uniform1f(uAlpha, 1.0);
+          gl.uniform3f(uSideDir, 0.0, 0.0, 0.0);
+          gl.disable(gl.BLEND);
+          gl.enable(gl.DEPTH_TEST);
+        }
+
         for (const item of B.cutRenderItems) {
           gl.uniform3f(uColor, item.colorRgb[0], item.colorRgb[1], item.colorRgb[2]);
-          gl.uniform1f(uDepthBias, item.selected ? 0.0028 : 0.0020);
+          gl.uniform1f(uLiftMm, item.selected ? 3.3 : 2.4);
           if (item.lineBuf && item.lineCount > 0) {
             gl.uniform1f(uRoundPoint, 0.0);
             gl.lineWidth(Math.min(item.selected ? 3.5 : 2.5, dpr * (item.selected ? 2.2 : 1.5)));
@@ -4470,6 +4676,8 @@
         if (!H.renderNormalsInf || !H.renderVertsInf || rIdx < 0 || rIdx >= H.nRenderVerts) {
           return false;
         }
+        // A handle inside a sulcus faces the sulcal wall, so use the inflated side instead
+        if (H.isFolded) return isRenderVertexFrontFacing(H.base, rIdx);
         const vi = rIdx * 3;
         const nx = H.renderNormalsInf[vi];
         const ny = H.renderNormalsInf[vi + 1];
@@ -4486,21 +4694,27 @@
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, cssW, cssH);
 
-        const vps = getSubViewports(cssW, cssH);
+        const vps = get3DViewports(cssW, cssH);
         if (vps.length > 1) {
           const splitX = vps[1].x;
+          const splitY = vps[1].y;
           ctx.save();
           ctx.strokeStyle = "rgba(56, 74, 110, 0.65)";
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.moveTo(splitX + 0.5, 0);
-          ctx.lineTo(splitX + 0.5, cssH);
+          if (splitY > 0) {
+            ctx.moveTo(0, splitY + 0.5);
+            ctx.lineTo(cssW, splitY + 0.5);
+          } else {
+            ctx.moveTo(splitX + 0.5, 0);
+            ctx.lineTo(splitX + 0.5, cssH);
+          }
           ctx.stroke();
           ctx.restore();
         }
 
         for (const vp of vps) {
-          const H = hemis[vp.hemi];
+          const H = vp.surf;
           if (!H || !H.renderVertsInf) continue;
 
           ctx.save();
@@ -4508,26 +4722,27 @@
           ctx.rect(vp.x, vp.y, vp.w, vp.h);
           ctx.clip();
 
-          // Hemisphere badge when both hemispheres are visible
+          // Hemisphere badge (both hemispheres) or surface badge (inflated + folded)
           if (vps.length > 1) {
-            const isAct = H.hemi === ui.activeHemi;
-            const label = H.hemi.toUpperCase();
-            const bx = vp.x + vp.w * 0.5 - 20;
+            const isAct = !vp.label && H.hemi === ui.activeHemi;
+            const label = vp.label || H.hemi.toUpperCase();
             const rowH = el.pane3dTopbarRow ? el.pane3dTopbarRow.offsetHeight : 26;
-            const by = 10 + rowH + 26;
+            const by = vp.y > 0 ? vp.y + 10 : 10 + rowH + 26;
             ctx.save();
+            ctx.font = "bold 10.5px ui-monospace, monospace";
+            const bw = Math.max(40, Math.ceil(ctx.measureText(label).width) + 20);
+            const bx = vp.x + (vp.w - bw) * 0.5;
             ctx.fillStyle = isAct ? "rgba(56, 189, 248, 0.20)" : "rgba(11, 15, 23, 0.72)";
             ctx.strokeStyle = isAct ? "rgba(56, 189, 248, 0.65)" : "rgba(56, 74, 110, 0.55)";
             ctx.lineWidth = 1;
             ctx.beginPath();
-            ctx.roundRect(bx, by, 40, 19, 9);
+            ctx.roundRect(bx, by, bw, 19, 9);
             ctx.fill();
             ctx.stroke();
-            ctx.font = "bold 10.5px ui-monospace, monospace";
             ctx.fillStyle = isAct ? "#7dd3fc" : "#94a3b8";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.fillText(label, bx + 20, by + 9.5);
+            ctx.fillText(label, bx + bw * 0.5, by + 9.5);
             ctx.restore();
           }
 
@@ -4544,7 +4759,7 @@
                 vp.w,
                 vp.h
               );
-              return s ? [vp.x + s[0], s[1]] : null;
+              return s ? [vp.x + s[0], vp.y + s[1]] : null;
             });
 
             ctx.save();
@@ -4594,7 +4809,7 @@
                 vp.w,
                 vp.h
               );
-              return s ? [vp.x + s[0], s[1]] : null;
+              return s ? [vp.x + s[0], vp.y + s[1]] : null;
             });
             ctx.save();
             ctx.strokeStyle = "#34d399";
@@ -4648,7 +4863,7 @@
               );
               if (s) {
                 const px = vp.x + s[0];
-                const py = s[1];
+                const py = vp.y + s[1];
                 ctx.save();
                 ctx.beginPath();
                 ctx.arc(px, py, 9, 0, Math.PI * 2);
@@ -4686,7 +4901,7 @@
                 );
                 if (!s) continue;
                 const px = vp.x + s[0];
-                const py = s[1];
+                const py = vp.y + s[1];
                 const isAct = i === H.selectedWaypointIdx;
                 ctx.save();
                 ctx.beginPath();
@@ -4720,7 +4935,7 @@
             );
             if (s) {
               const px = vp.x + s[0];
-              const py = s[1];
+              const py = vp.y + s[1];
               ctx.save();
               ctx.strokeStyle = "#ff3df0";
               ctx.fillStyle = "#ff3df0";
@@ -4762,7 +4977,7 @@
           hud.height = pixH;
         }
 
-        const vps = getSubViewports(cssW, cssH);
+        const vps = get3DViewports(cssW, cssH);
         if (gl) {
           gl.disable(gl.SCISSOR_TEST);
           gl.viewport(0, 0, pixW, pixH);
@@ -4771,8 +4986,9 @@
 
           gl.enable(gl.SCISSOR_TEST);
           for (const vp of vps) {
-            const H = hemis[vp.hemi];
+            const H = vp.surf;
             if (H && H.loaded) {
+              if (H.isFolded) flushFoldedUploads(H);
               renderHemi3DInViewport(gl, H, vp, cssH, dpr);
             }
           }
@@ -4906,8 +5122,8 @@
         const canvas = el.glCanvas;
         const cssW = canvas.clientWidth || 1;
         const cssH = canvas.clientHeight || 1;
-        const vp = findSubViewportAt(cssX, cssW, cssH);
-        const H = hemis[vp.hemi];
+        const vp = find3DViewportAt(cssX, cssY, cssW, cssH);
+        const H = vp.surf;
         if (!H || !H.loaded || !H.renderVertsInf || !H.renderFaces) return null;
         updateHemiCameraMatrices(H, vp.w, vp.h);
         if (!H.cam.invPvMat) return null;
@@ -7827,8 +8043,8 @@
         const canvas = el.glCanvas;
         const cssW = canvas.clientWidth || 1;
         const cssH = canvas.clientHeight || 1;
-        const vp = findSubViewportAt(cssX, cssW, cssH);
-        const H = hemis[vp.hemi];
+        const vp = find3DViewportAt(cssX, cssY, cssW, cssH);
+        const H = vp.surf;
         if (!H || !H.renderVertsInf) return null;
         updateHemiCameraMatrices(H, vp.w, vp.h);
 
@@ -8407,6 +8623,8 @@
           off += nCoarse * 4;
           const fineMwBorder = new Uint32Array(buf, off, nMwBorder);
           off += nMwBorder * 4;
+          const foldedVerts = new Float32Array(buf, off, nFine * 3);
+          off += nFine * 12;
           const fineMwMask = new Uint8Array(buf, off, nFine);
 
           // Always store index maps even if WebGL1 lacks OES_element_index_uint for 3D rendering
@@ -8443,6 +8661,9 @@
           if (H.mwall) {
             ingestMwallPayload(H, H.mwall);
           }
+
+          H.foldedVerts = foldedVerts;
+          if (H.folded) setFoldedGeometry(H.folded, foldedVerts);
 
           buildSpatialGrid3D(H);
           buildFineCsr(H);
@@ -8670,6 +8891,7 @@
             }
 
             H.loaded = true;
+            H.foldedName = msg.folded_surface || "fiducial";
             H.canAutoloadCuts = !!msg.can_autoload_cuts;
             H.nFineVerts = msg.n_fine_verts || 0;
             H.nCoarseVerts = msg.n_coarse_verts || (msg.vertices_inf ? msg.vertices_inf.length : 0);
@@ -10408,7 +10630,6 @@
 
         // --- 3D Canvas Orbit / Pan / Zoom / Handle Drag / Native Fine Ray Picking ---
         const glCanvas = el.glCanvas;
-        let drag3d = null;
         let hover3dRaf = false;
         let pendingHover3dCoords = null;
 
@@ -11696,7 +11917,7 @@
           body:
             "Explore the full-resolution inflated cortex and colored cut paths. Left-drag to orbit, scroll to zoom, or use the <b>Medial / Lateral / Ventral / Occipital</b> camera presets.",
           tip:
-            "Click either hemisphere to make it active, or switch between <b>Both / LH / RH</b> in the top bar.",
+            "Click either hemisphere to make it active, or switch between <b>Both / LH / RH</b> in the top bar. A single hemisphere also shows its <b>folded surface</b>, to check where cuts run relative to the sulci.",
         },
         {
           target: "#pane2d",
@@ -11965,6 +12186,18 @@
         el.btnToggleQc.onclick = () => {
           ui.qcVisible = !ui.qcVisible;
           updateQcCard();
+        };
+      }
+      if (el.btnToggleFolded) {
+        el.btnToggleFolded.onclick = () => {
+          if (visibleHemis().length > 1) {
+            ui.foldedVisible = true;
+            setHemiViewMode(ui.activeHemi);
+            return;
+          }
+          ui.foldedVisible = !ui.foldedVisible;
+          updateFoldedToggle();
+          request3DRender();
         };
       }
       if (el.btnQcBackLive) {

@@ -42,6 +42,10 @@ Simple Mode is designed for reviewing and tweaking automatic AutoFlatten results
 1. **Clean startup & resuming existing patches**: When the editor connects, it starts cleanly from the 5 default AutoFlatten template cuts via `sphere.reg` (falling back to `{hemi}.autoflatten.patch.3d` or saved `*_cuts.json` only if `sphere.reg` is absent) and runs an initial coarse flatten. To resume an existing patch or saved cuts, pass `--patch <file>` on the CLI or click **Load Patch…** in the sidebar.
 2. **Side-by-side LH + RH & full-resolution 3D views**:
     - **Both | LH | RH view switch**: By default, both hemispheres are displayed side-by-side in 3D (with mirrored anatomical cameras so **Medial** shows both medial walls at once without occlusion) and side-by-side in 2D at matched physical millimeter scale. Clicking on either hemisphere focuses it for editing, or use the topbar **Both | LH | RH** toggle to expand a single hemisphere full-width.
+    - **Inflated + folded surfaces (single hemisphere)**: With **LH** or **RH** selected, the 3D pane also shows the folded surface, to check where cuts run relative to the sulci. The folded surface is `{hemi}.fiducial`, or the average of `smoothwm` and `pial` if that file is missing. Both surfaces share the camera, cursor, cuts, and parcellation, and cuts can be drawn and edited on either one. Parts of a cut that lie inside a sulcus are drawn faintly through the cortex. The **Folded** button hides or shows this view; from **Both**, it opens the active hemisphere with its folded surface.
+
+        ![Inflated and folded surfaces in the LH view, with the calcarine cut selected](gui-folded-surface.jpg)
+
     - **Left pane (3D Inflated Surface — Full Native Resolution)**: Renders the full-resolution FreeSurfer inflated mesh (~130k–170k vertices per hemisphere) so parcellation borders and geodesic cuts have zero decimation distortion. Drag to orbit, scroll to zoom, right-drag to pan, or click camera presets (**Medial**, **Lateral**, **Ventral**, **Occipital**, **Reset**).
     - **Right pane (2D Flatmap)**: Drag to pan, scroll to zoom, and hover over either pane to see a cross-linked cursor on both surfaces.
 3. **Drag-to-edit cuts**: Click any cut in the **Cuts** list (or click its handle on the 3D surface) to select it, then drag its numbered waypoint handles directly on the 3D cortex. Releasing a handle reroutes the geodesic cut in milliseconds and warm-starts the RIGA solver to update the 2D flatmap in ~0.1–0.4 s with zero flipped triangles.
@@ -74,7 +78,10 @@ To guide cut placement along anatomical landmarks (such as calcarine sulcus / V1
 
 - The editor automatically discovers FreeSurfer `.annot` files in the subject's `label/` directory (e.g., `aparc`, `aparc.a2009s`, `aparc.DKTatlas`) as well as `fsaverage/label/` (projected to the subject via `sphere.reg`).
 - Check **Show Parcellation (3D & 2D)** and choose an atlas from the dropdown (or pass `--parcellation aparc` on launch).
-- Regions are rendered simultaneously on both the 3D inflated surface and 2D flatmap using official FreeSurfer ColorLUT colors. Hovering over the surface displays the parcel name under the cursor.
+- Regions are rendered simultaneously on the 3D surfaces and 2D flatmap using official FreeSurfer ColorLUT colors. Hovering over the surface displays the parcel name under the cursor.
+
+    ![Desikan-Killiany parcellation on the inflated, folded, and flat surfaces](gui-folded-surface-aparc.jpg)
+
 - In **Advanced Mode**, you can also adjust **LUT Opacity**, toggle **Show Parcel Borders**, and expand the **FreeSurfer LUT Regions** legend.
 
 ---

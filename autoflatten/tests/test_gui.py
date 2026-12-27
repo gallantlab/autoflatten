@@ -254,6 +254,7 @@ def test_gui_engine_init_and_fallbacks(tmp_path):
     )
     assert eng_dec.v_max < len(eng_dec.pts_inf)
     assert eng_dec.f_max <= 750
+    assert eng_dec.get_init_payload()["folded_surface"] == "fiducial"
 
     # Fallback: remove lh.fiducial and fsaverage sphere -> smoothwm+pial & Medial_wall.label
     surf_dir = sub_dir / "surf"
@@ -279,6 +280,7 @@ def test_gui_engine_init_and_fallbacks(tmp_path):
         template_path=str(tpl_path),
     )
     np.testing.assert_allclose(eng_fb.pts_fid, pts_fid, atol=1e-4)
+    assert eng_fb.get_init_payload()["folded_surface"] == "mid-cortical"
     assert len(eng_fb.mwall) == len(mwall)
     with pytest.raises(RuntimeError, match="sphere.reg missing"):
         eng_fb.load_template_cuts()
@@ -923,10 +925,19 @@ def test_dual_hemisphere_and_fine_mesh_binary(tmp_path):
                 assert nc == eng.v_max
                 assert nb == len(eng.mwall_border_fine)
                 assert hcode == (0 if h == "lh" else 1)
-                expected_len = (
-                    32 + nf * 12 + ff * 12 + nf * 4 + nf * 4 + nc * 4 + nb * 4 + nf
+                folded_off = 32 + nf * 12 + ff * 12 + nf * 4 + nf * 4 + nc * 4 + nb * 4
+                assert len(resp.body) == folded_off + nf * 12 + nf
+
+                # Folded surface: same vertex order, centered on its bounding box
+                folded = np.frombuffer(
+                    resp.body, dtype="<f4", count=nf * 3, offset=folded_off
+                ).reshape(-1, 3)
+                np.testing.assert_allclose(
+                    folded - folded[0], eng.pts_fid - eng.pts_fid[0], atol=1e-3
                 )
-                assert len(resp.body) == expected_len
+                np.testing.assert_allclose(
+                    folded.min(axis=0), -folded.max(axis=0), atol=1e-3
+                )
 
                 bresp = await http_client.fetch(
                     f"http://127.0.0.1:{port}/api/bary-map?hemi={h}"
