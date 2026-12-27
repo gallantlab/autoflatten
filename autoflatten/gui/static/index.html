@@ -2783,6 +2783,9 @@
         hasUnsavedEdits: false,
       };
 
+      // Active drag in the 3D pane; also read when cut updates arrive from the server
+      let drag3d = null;
+
       function activeH() {
         return hemis[ui.activeHemi] || hemis.lh;
       }
@@ -10408,7 +10411,6 @@
 
         // --- 3D Canvas Orbit / Pan / Zoom / Handle Drag / Native Fine Ray Picking ---
         const glCanvas = el.glCanvas;
-        let drag3d = null;
         let hover3dRaf = false;
         let pendingHover3dCoords = null;
 
